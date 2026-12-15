@@ -1,9 +1,10 @@
 [package]
 name = "arklight"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+emojis = "0.9.1"
 fasteval = "0.2.4"
 global-hotkey = "0.11.0"
 gpui = "=0.3.0"

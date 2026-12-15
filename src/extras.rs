@@ -223,6 +223,77 @@ pub fn snippets_path() -> Option<PathBuf> {
     snippets_file()
 }
 
+/// Text faces: (face, words to find it by).
+pub const TEXTMOJI: &[(&str, &str)] = &[
+    (r"¯\_(ツ)_/¯", "shrug whatever idk"),
+    ("(╯°□°)╯︵ ┻━┻", "table flip angry rage"),
+    ("┬─┬ノ( º _ ºノ)", "put table back calm"),
+    ("( ͡° ͜ʖ ͡°)", "lenny face smirk"),
+    ("ಠ_ಠ", "look of disapproval stare"),
+    ("(ಥ﹏ಥ)", "crying sad tears"),
+    ("(◕‿◕)", "happy smile cute"),
+    ("ʕ•ᴥ•ʔ", "bear cute"),
+    ("(づ｡◕‿‿◕｡)づ", "hug cuddle"),
+    ("(ง'̀-'́)ง", "fight me fists"),
+    ("ᕦ(ò_óˇ)ᕤ", "flex strong muscles"),
+    ("(☞ﾟヮﾟ)☞", "point finger guns"),
+    ("( •_•)>⌐■-■", "sunglasses deal with it cool"),
+    ("(⌐■_■)", "cool sunglasses"),
+    ("(¬‿¬)", "smug sly"),
+    ("(￣ω￣)", "content pleased"),
+    ("(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧", "sparkles magic excited yay"),
+    ("ヽ(´▽`)/", "yay happy cheer"),
+    ("\\(^o^)/", "yay cheer celebrate"),
+    ("(•_•)", "neutral blank stare"),
+    ("(°ロ°)", "shocked surprised"),
+    ("(⊙_⊙)", "shocked stare wide eyes"),
+    ("(╥_╥)", "crying sad"),
+    ("(；一_一)", "annoyed unimpressed"),
+    ("(¬_¬)", "suspicious side eye"),
+    ("(=^･ω･^=)", "cat"),
+    ("ฅ^•ﻌ•^ฅ", "cat paws"),
+    ("(◠‿◠✿)", "flower cute happy"),
+    ("♥‿♥", "love heart eyes"),
+    ("(っ˘ڡ˘ς)", "yummy food delicious"),
+    ("(｡•́︿•̀｡)", "sad pout"),
+    ("(´・_・`)", "awkward unsure"),
+    ("(>_<)", "frustrated ugh"),
+    ("(^_^;)", "nervous sweat"),
+    ("(￣▽￣)ノ", "wave hi hello bye"),
+    ("(^_^)b", "thumbs up good"),
+    ("ᕕ( ᐛ )ᕗ", "happy walk strut"),
+    ("(ノ°益°)ノ", "rage angry"),
+    ("༼ つ ◕_◕ ༽つ", "give gimme take my energy"),
+    ("(☉_☉)", "wide eyes shocked"),
+    ("( ˘ ³˘)♥", "kiss love"),
+    ("(￢з￢)", "kiss smug"),
+    ("(-_-)zzz", "sleep sleepy tired"),
+    ("¯\\(°_o)/¯", "confused shrug"),
+    ("(ʘ‿ʘ)", "creepy smile"),
+    ("ლ(ಠ益ಠლ)", "why angry"),
+    ("(ㆆ _ ㆆ)", "annoyed suspicious"),
+    ("→_→", "side eye look"),
+];
+
+/// Every emoji as (emoji, name, its GitHub shortcodes), in Unicode's order.
+pub fn emoji() -> impl Iterator<Item = (&'static str, &'static str, Vec<&'static str>)> {
+    emojis::iter().map(|e| (e.as_str(), e.name(), e.shortcodes().collect()))
+}
+
+/// Paste the clipboard into the app behind Arklight, once Arklight's window has closed.
+pub fn paste() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYBD_EVENT_FLAGS, VK_CONTROL, VK_V, keybd_event};
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        unsafe {
+            keybd_event(VK_CONTROL.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(VK_V.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(VK_V.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(VK_CONTROL.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+    });
+}
+
 pub fn google_url(query: &str) -> String {
     format!("https://www.google.com/search?q={}", percent_encode(query))
 }

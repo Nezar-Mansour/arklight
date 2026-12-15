@@ -45,6 +45,8 @@ enum Target {
     ArkeCommand(String),
     /// Put text on the clipboard (calculator results, snippets, clipboard history).
     Copy(String),
+    /// Copy text and paste it into the app behind Arklight (emoji, textmoji).
+    Paste(String),
     Url(String),
     /// A top-level window and the program behind it (for its icon).
     Window(isize, String),
@@ -268,6 +270,7 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Switch window", "Type win and a title", "win "));
     entries.push(mode("Clipboard history", "Type clip", "clip "));
     entries.push(mode("Snippets", "Type ; and a name", ";"));
+    entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     if let Some(path) = extras::snippets_path() {
         entries.push(Entry { label: "Edit snippets".into(), detail: path.display().to_string().into(), target: Target::Open(path) });
     }
@@ -300,6 +303,10 @@ fn launch(target: &Target, cx: &mut App) {
                 .detach();
         }
         Target::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        Target::Paste(text) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            extras::paste();
+        }
         Target::Url(url) => cx.open_url(&url),
         Target::Window(hwnd, _) => extras::focus_window(hwnd),
         Target::System(cmd) => cmd.run(),
@@ -320,6 +327,8 @@ fn launch(target: &Target, cx: &mut App) {
 fn reveal(target: &Target, cx: &mut App) {
     if let Target::Project(path) = target {
         let _ = Process::new("wt.exe").arg("-d").arg(path).spawn();
+    } else if let Target::Paste(text) = target {
+        launch(&Target::Copy(text.clone()), cx);
     } else if let Target::Open(path) | Target::Folder(path) = target {
         launch(&Target::Folder(path.clone()), cx);
     } else {
@@ -336,6 +345,7 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::Open(_) => ("File", IconName::File, tint(32.)),
         Target::ArkeCommand(_) => ("Arke", IconName::Search, tint(265.)),
         Target::Copy(_) => ("Copy", IconName::Copy, tint(150.)),
+        Target::Paste(_) => ("Emoji", IconName::Star, tint(48.)),
         Target::Url(_) => ("Web", IconName::Globe, tint(190.)),
         Target::Window(..) => ("Window", IconName::PanelLeft, tint(330.)),
         Target::System(_) | Target::Quit => ("System", IconName::Settings, hsla(0., 0., 0.7, 1.)),
@@ -406,6 +416,41 @@ fn hint(label: &'static str, key: &'static str, cx: &App) -> gpui::Div {
     div().flex().items_center().gap_1p5().child(label).child(kbd(key, cx))
 }
 
+/// How well `words` match `q`: 2 when a word starts with it, 1 when it's inside, 0 otherwise.
+fn word_score(words: &str, q: &str) -> u8 {
+    if words.split([' ', '_', '-']).any(|w| w.starts_with(q)) {
+        2
+    } else {
+        u8::from(words.contains(q))
+    }
+}
+
+/// Textmoji and emoji rows for `q` (lowercase), best first; everything popular when `q` is empty.
+fn emoji_rows(q: &str) -> (Vec<Entry>, Vec<Entry>) {
+    let mut faces: Vec<(u8, Entry)> = extras::TEXTMOJI
+        .iter()
+        .map(|(face, words)| (if q.is_empty() { 1 } else { word_score(words, q) }, (face, words)))
+        .filter(|(s, _)| *s > 0)
+        .map(|(s, (face, words))| (s, Entry { label: (*face).into(), detail: (*words).into(), target: Target::Paste(face.to_string()) }))
+        .collect();
+    let mut emoji: Vec<(u8, Entry)> = extras::emoji()
+        .map(|(e, name, code)| {
+            let score = if q.is_empty() { 1 } else { word_score(name, q).max(code.iter().map(|c| word_score(c, q)).max().unwrap_or(0)) };
+            (score, (e, name, code))
+        })
+        .filter(|(s, _)| *s > 0)
+        .map(|(s, (e, name, code))| {
+            let detail = code.first().map(|c| format!(":{c}:")).unwrap_or_default();
+            (s, Entry { label: format!("{e}   {name}").into(), detail: detail.into(), target: Target::Paste(e.to_string()) })
+        })
+        .collect();
+    // Stable sorts: equal scores keep Unicode's order, which puts common smileys first.
+    faces.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    emoji.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    let take = |v: Vec<(u8, Entry)>, n| v.into_iter().take(n).map(|(_, e)| e).collect::<Vec<_>>();
+    (take(faces, if q.is_empty() { 8 } else { 12 }), take(emoji, 60))
+}
+
 /// One line for a clipboard or snippet row.
 fn one_line(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -456,6 +501,8 @@ impl Launcher {
             Some("Snippets")
         } else if query.starts_with('?') {
             Some("Ask your local LLM")
+        } else if query.starts_with(':') {
+            Some("Emoji")
         } else if lower.starts_with("notify ") {
             Some("PhoneBox")
         } else if lower.starts_with("proj") {
@@ -503,6 +550,15 @@ impl Launcher {
             let projects: Vec<Entry> =
                 cx.global::<Catalog>().0.iter().filter(|e| matches!(e.target, Target::Project(_))).cloned().collect();
             if rest.trim().is_empty() { projects } else { rank(rest.trim(), &projects, 30).into_iter().map(|(e, _)| e).collect() }
+        } else if let Some(rest) = lower.strip_prefix(':') {
+            let (faces, emoji) = emoji_rows(rest.trim());
+            self.shown = faces.iter().chain(&emoji).cloned().collect();
+            self.groups = [("Textmoji", faces), ("Emoji", emoji)]
+                .into_iter()
+                .filter(|(_, rows)| !rows.is_empty())
+                .map(|(title, rows)| (title.into(), rows))
+                .collect();
+            return;
         } else if let Some(rest) = query.strip_prefix(';') {
             let snippets: Vec<Entry> = extras::snippets()
                 .into_iter()
@@ -605,7 +661,7 @@ impl Launcher {
         cx.notify();
         self.search = None;
         let lower = query.trim_start().to_lowercase();
-        let is_mode = lower.starts_with(';') || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
+        let is_mode = lower.starts_with(';') || lower.starts_with(':') || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
             || lower.starts_with('?') || lower.starts_with("notify ") || lower.starts_with("proj");
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
             return;
@@ -973,6 +1029,17 @@ mod tests {
         let top = rank("vscode", &apps, 3);
         assert_eq!(top[0].0.label.as_ref(), "Visual Studio Code");
         assert!(rank("zzzz", &apps, 3).is_empty());
+    }
+
+    #[test]
+    fn finds_emoji_and_textmoji_by_word() {
+        let (faces, emoji) = emoji_rows("shrug");
+        assert_eq!(faces[0].target, Target::Paste(r"¯\_(ツ)_/¯".into()));
+        assert!(emoji.iter().any(|e| e.target == Target::Paste("🤷".into())));
+        let (_, emoji) = emoji_rows("thumbsup");
+        assert_eq!(emoji[0].target, Target::Paste("👍".into()));
+        let (faces, emoji) = emoji_rows("");
+        assert!(!faces.is_empty() && emoji.len() == 60);
     }
 
     #[test]

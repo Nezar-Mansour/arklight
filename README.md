@@ -10,6 +10,7 @@ It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file 
 - **`win`** switches between open windows
 - **`clip`** shows your clipboard history (while Arklight runs)
 - **`;`** snippets from `%APPDATA%\arklight\snippets.json`
+- **`:`** emoji and textmoji: type a word (`:shrug`, `:fire`), Enter pastes it into the app you were in, Ctrl+Enter only copies
 - **Games**: your Steam and Epic games, launched directly
 - **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there
 - **Spotify**: play/pause, next, previous
