@@ -15,7 +15,7 @@ use windows::Win32::{
         Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{
-        Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY},
+        Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT},
         WindowsAndMessaging::GetWindowThreadProcessId,
     },
 };
@@ -24,11 +24,20 @@ use windows::core::{HSTRING, PWSTR};
 /// The icon Windows shows for `parsing_name`: a path, or `shell:AppsFolder\<app id>`.
 /// Blocking (a few ms, more on a cold disk): call off the UI thread.
 pub fn load(parsing_name: &str, px: i32) -> Option<Arc<RenderImage>> {
+    shell_image(parsing_name, px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+}
+
+/// A picture's thumbnail from Windows' thumbnail cache, fitted inside `px` × `px`.
+pub fn thumbnail(path: &str, px: i32) -> Option<Arc<RenderImage>> {
+    shell_image(path, px, SIIGBF_RESIZETOFIT)
+}
+
+fn shell_image(parsing_name: &str, px: i32, flags: SIIGBF) -> Option<Arc<RenderImage>> {
     unsafe {
         // Once per thread; later calls just return S_FALSE.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(parsing_name), None).ok()?;
-        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
 
         let mut bm = BITMAP::default();
         GetObjectW(hbmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _));

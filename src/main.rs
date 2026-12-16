@@ -20,7 +20,7 @@ use global_hotkey::{
 };
 use gpui::{
     AnyWindowHandle, App, prelude::FluentBuilder, AppContext, Bounds, ClipboardItem, Context, Entity, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, StatefulInteractiveElement, ParentElement, QuitMode, Render, SharedString,
+    InteractiveElement, IntoElement, StatefulInteractiveElement, ParentElement, QuitMode, Render, SharedString,
     Styled, Task, Window, WindowBounds, WindowKind, WindowOptions, Hsla, ImageSource, RenderImage, img, WindowBackgroundAppearance, div, hsla, px, size,
 };
 use gpui_component::{
@@ -122,7 +122,18 @@ fn load_icons<V: 'static>(keys: Vec<String>, view: gpui::WeakEntity<V>, cx: &mut
             let chunk = chunk.to_vec();
             let loaded = cx
                 .background_executor()
-                .spawn(async move { chunk.into_iter().filter_map(|k| Some((k.clone(), icons::load(&k, ICON_PX)?))).collect::<Vec<_>>() })
+                .spawn(async move {
+                    chunk
+                        .into_iter()
+                        .filter_map(|k| {
+                            let image = match k.strip_prefix("thumb:") {
+                                Some(path) => icons::thumbnail(path, 320),
+                                None => icons::load(&k, ICON_PX),
+                            };
+                            Some((k, image?))
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = cx.update(|cx| {
                 cx.global_mut::<IconCache>().loaded.extend(loaded);
@@ -271,6 +282,7 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Clipboard history", "Type clip", "clip "));
     entries.push(mode("Snippets", "Type ; and a name", ";"));
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
+    entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
     if let Some(path) = extras::snippets_path() {
         entries.push(Entry { label: "Edit snippets".into(), detail: path.display().to_string().into(), target: Target::Open(path) });
     }
@@ -302,7 +314,10 @@ fn launch(target: &Target, cx: &mut App) {
                 .spawn(async move { arke_api(json!({"v": 1, "cmd": "run", "id": id})) })
                 .detach();
         }
-        Target::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        Target::Copy(text) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            toast("Copied", cx);
+        }
         Target::Paste(text) => {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             extras::paste();
@@ -470,6 +485,12 @@ struct Launcher {
     chat: Option<Arc<std::sync::Mutex<integrations::Chat>>>,
     chat_task: Option<Task<()>>,
     chat_scroll: gpui::ScrollHandle,
+    /// The screenshots grid, while the query starts with "screenshot".
+    shots: Option<Vec<PathBuf>>,
+    shot_sel: usize,
+    shots_scroll: gpui::ScrollHandle,
+    /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
+    _keys: gpui::Subscription,
 }
 
 impl Launcher {
@@ -483,7 +504,11 @@ impl Launcher {
             }
         })
         .detach();
-        let mut this = Self { state, query: String::new(), files: Vec::new(), shown: Vec::new(), groups: Vec::new(), search: None, armed: None, chat: None, chat_task: None, chat_scroll: gpui::ScrollHandle::new() };
+        let view = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let _ = view.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
+        });
+        let mut this = Self { state, query: String::new(), files: Vec::new(), shown: Vec::new(), groups: Vec::new(), search: None, armed: None, chat: None, chat_task: None, chat_scroll: gpui::ScrollHandle::new(), shots: None, shot_sel: 0, shots_scroll: gpui::ScrollHandle::new(), _keys: keys };
         this.rebuild(cx);
         this
     }
@@ -491,6 +516,22 @@ impl Launcher {
     fn rebuild(&mut self, cx: &App) {
         let query = self.query.trim_start();
         let lower = query.to_lowercase();
+        self.shots = None;
+        if let Some(rest) = lower.strip_prefix("screenshot") {
+            let rest = rest.trim_start_matches('s').trim();
+            // shortcut: newest 120 only (thumbnails stay in memory), page or virtualize if people need older ones.
+            self.shots = Some(
+                extras::screenshots()
+                    .into_iter()
+                    .filter(|p| rest.is_empty() || p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(rest)))
+                    .take(120)
+                    .collect(),
+            );
+            self.shot_sel = 0;
+            self.shown.clear();
+            self.groups.clear();
+            return;
+        }
         let mode = if query.is_empty() {
             Some("Suggestions")
         } else if lower.starts_with("win") {
@@ -619,6 +660,51 @@ impl Launcher {
         cx.notify();
     }
 
+    /// Copy the picked screenshot and close; the copy finishes in the background.
+    fn copy_shot(&self, ix: usize, window: &mut Window, cx: &mut App) {
+        if let Some(path) = self.shots.as_ref().and_then(|s| s.get(ix)).cloned() {
+            std::thread::spawn(move || extras::copy_image(&path));
+            window.remove_window();
+            toast("Screenshot copied", cx);
+        }
+    }
+
+    /// Enter and arrows for the screenshots grid and the chat, Ctrl+Enter for rows.
+    fn on_key(&mut self, k: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(count) = self.shots.as_ref().map(|s| s.len()).filter(|n| *n > 0) {
+            const COLS: usize = 4;
+            let sel = self.shot_sel;
+            let next = match k.key.as_str() {
+                "left" => sel.saturating_sub(1),
+                "right" => (sel + 1).min(count - 1),
+                "up" => sel.saturating_sub(COLS),
+                "down" => (sel + COLS).min(count - 1),
+                "enter" => {
+                    cx.stop_propagation();
+                    self.copy_shot(sel, window, cx);
+                    return;
+                }
+                _ => return,
+            };
+            self.shot_sel = next;
+            self.shots_scroll.scroll_to_item(next);
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.chat.is_some() && k.key == "enter" {
+            let question = self.query.trim().to_string();
+            if !question.is_empty() {
+                self.send(question, window, cx);
+            }
+            cx.stop_propagation();
+        } else if k.key == "enter" && k.modifiers.control {
+            if let Some(entry) = self.state.read(cx).selected_index().and_then(|ix| self.entry_at(ix)) {
+                reveal(&entry.target, cx);
+                window.remove_window();
+            }
+            cx.stop_propagation();
+        }
+    }
+
     fn entry_at(&self, ix: IndexPath) -> Option<Entry> {
         self.groups.get(ix.section)?.1.get(ix.row).cloned()
     }
@@ -661,7 +747,7 @@ impl Launcher {
         cx.notify();
         self.search = None;
         let lower = query.trim_start().to_lowercase();
-        let is_mode = lower.starts_with(';') || lower.starts_with(':') || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
+        let is_mode = lower.starts_with(';') || lower.starts_with(':') || lower.starts_with("screenshot") || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
             || lower.starts_with('?') || lower.starts_with("notify ") || lower.starts_with("proj");
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
             return;
@@ -759,7 +845,6 @@ impl Render for Launcher {
             })
         };
         let (on_query, on_confirm) = (cx.weak_entity(), cx.weak_entity());
-        let state = self.state.clone();
         let mut palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
@@ -805,6 +890,8 @@ impl Render for Launcher {
                             .gap_4()
                             .children(if chatting {
                                 vec![hint("Send", "↵", cx), hint("New chat", "reopen", cx)]
+                            } else if self.shots.is_some() {
+                                vec![hint("Move", "← → ↑ ↓", cx), hint("Copy", "↵", cx)]
                             } else {
                                 vec![hint("Open", "↵", cx), hint("Show in Arke", "Ctrl ↵", cx)]
                             })
@@ -855,6 +942,62 @@ impl Render for Launcher {
                     }))
             });
         }
+        if let Some(shots) = &self.shots {
+            let keys: Vec<String> = shots.iter().map(|p| format!("thumb:{}", p.display())).collect();
+            let cache = cx.global::<IconCache>();
+            let missing: Vec<String> = keys.iter().filter(|k| !cache.tried.contains(*k)).cloned().collect();
+            let thumbs: Vec<Option<Arc<RenderImage>>> = keys.iter().map(|k| cache.loaded.get(k).cloned()).collect();
+            load_icons(missing, cx.weak_entity(), cx);
+            let (sel, scroll, view) = (self.shot_sel, self.shots_scroll.clone(), cx.weak_entity());
+            let names: Vec<SharedString> =
+                shots.iter().map(|p| p.file_stem().unwrap_or_default().to_string_lossy().to_string().into()).collect();
+            palette = palette.empty(move |_, _, cx| {
+                let (muted, accent) = (cx.theme().muted_foreground, cx.theme().primary);
+                if names.is_empty() {
+                    return div().p_6().text_sm().text_color(muted).child("No screenshots found");
+                }
+                div().child(
+                    div()
+                        .id("shots")
+                        .max_h(px(372.))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .p_3()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(thumbs.iter().zip(&names).enumerate().map(|(i, (thumb, name))| {
+                            let view = view.clone();
+                            div()
+                                .id(("shot", i))
+                                .w(px(162.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| this.copy_shot(i, window, cx));
+                                })
+                                .child(
+                                    div()
+                                        .h(px(100.))
+                                        .rounded(px(8.))
+                                        .overflow_hidden()
+                                        .border_2()
+                                        .border_color(if i == sel { accent } else { hsla(0., 0., 1., 0.06) })
+                                        .bg(hsla(0., 0., 1., 0.04))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .children(thumb.clone().map(|t| {
+                                            gpui::StyledImage::object_fit(img(ImageSource::Render(t)).size_full(), gpui::ObjectFit::Contain)
+                                        })),
+                                )
+                                .child(div().text_xs().truncate().text_color(if i == sel { fg } else { muted }).child(name.clone()))
+                        })),
+                )
+            });
+        }
         let groups_to_show = if self.chat.is_some() { 0 } else { self.groups.len() };
         for ((title, _), entries) in self.groups.iter().zip(&rows).take(groups_to_show) {
             palette = palette.group(CommandGroup::new().label(title.clone()).items(entries.iter().map(row)));
@@ -866,25 +1009,56 @@ impl Render for Launcher {
             .bg(hsla(235. / 360., 0.12, 0.085, 0.78))
             .overflow_hidden()
             .text_color(fg)
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let k = &event.keystroke;
-                if this.chat.is_some() && k.key == "enter" {
-                    let question = this.query.trim().to_string();
-                    if !question.is_empty() {
-                        this.send(question, window, cx);
-                    }
-                    cx.stop_propagation();
-                } else if k.key == "enter" && k.modifiers.control {
-                    if let Some(entry) = state.read(cx).selected_index().and_then(|ix| this.entry_at(ix)) {
-                        reveal(&entry.target, cx);
-                        window.remove_window();
-                    }
-                    cx.stop_propagation();
-                }
-            }))
             .child(div().flex_1().min_h_0().child(palette))
             .child(footer)
     }
+}
+
+/// A small "Copied" note near the bottom of the screen that fades after a second.
+struct Toast(&'static str);
+
+impl Render for Toast {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .bg(hsla(235. / 360., 0.12, 0.085, 0.9))
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .child(div().text_color(cx.theme().primary).child(IconName::Check))
+            .child(self.0)
+    }
+}
+
+fn toast(text: &'static str, cx: &mut App) {
+    let Some(display) = cx.primary_display() else { return };
+    let screen = display.bounds();
+    let size = size(px(210.), px(44.));
+    let origin = gpui::point(screen.center().x - size.width / 2., screen.bottom() - px(150.));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        // Shown without taking focus, so the app behind keeps it for pasting.
+        focus: false,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Blurred,
+        ..Default::default()
+    };
+    let handle = cx.open_window(options, move |_, cx| cx.new(|_| Toast(text)));
+    cx.spawn(async move |cx| {
+        let Ok(handle) = handle.await else { return };
+        let _ = cx.update(|_| extras::round_corners());
+        cx.background_executor().timer(Duration::from_millis(1100)).await;
+        let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
+    })
+    .detach();
 }
 
 fn toggle(cx: &mut App) {

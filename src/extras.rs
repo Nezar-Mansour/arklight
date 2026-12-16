@@ -325,6 +325,29 @@ pub fn is_noise(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screenshots_come_newest_first_with_thumbnails() {
+        let shots = super::screenshots();
+        let time = |p: &std::path::PathBuf| p.metadata().unwrap().modified().unwrap();
+        assert!(shots.windows(2).all(|w| time(&w[0]) >= time(&w[1])));
+        if let Some(first) = shots.first() {
+            assert!(crate::icons::thumbnail(&first.display().to_string(), 320).is_some());
+        }
+    }
+
+    /// Replaces whatever is on the clipboard, so it only runs when asked.
+    #[test]
+    #[ignore]
+    fn copies_a_screenshot_as_bitmap_and_png() {
+        use windows::Win32::System::{DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Ole::CF_DIB};
+        let first = super::screenshots().into_iter().next().expect("a screenshot");
+        assert!(super::copy_image(&first).is_some());
+        unsafe {
+            assert!(IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok());
+            assert!(IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("PNG"))).is_ok());
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -352,5 +375,84 @@ mod tests {
     #[test]
     fn google_url_encodes() {
         assert_eq!(google_url("c++ & rust"), "https://www.google.com/search?q=c%2B%2B+%26+rust");
+    }
+}
+
+/// Pictures in the user's Screenshots folder, newest first.
+pub fn screenshots() -> Vec<PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Screenshots, KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
+    let dir = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DEFAULT, None).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            PathBuf::from(s)
+        })
+    };
+    let Some(Ok(entries)) = dir.map(std::fs::read_dir) else { return Vec::new() };
+    let mut shots: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let ext = e.path().extension().map(|x| x.to_ascii_lowercase());
+            ext.is_some_and(|x| x == "png" || x == "jpg" || x == "jpeg")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    shots.sort_by(|a, b| b.0.cmp(&a.0));
+    shots.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Put a picture on the clipboard as a bitmap (Paint, Word, games) and as PNG (browsers, Discord).
+pub fn copy_image(path: &std::path::Path) -> Option<()> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_DIB,
+        },
+    };
+    let bytes = std::fs::read(path).ok()?;
+    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let png = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+        bytes
+    } else {
+        let mut out = Vec::new();
+        rgba.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        out
+    };
+    let (w, h) = rgba.dimensions();
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: h as i32, // bottom-up rows: the layout every app reads
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: w * h * 4,
+        ..Default::default()
+    };
+    let mut dib = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + (w * h * 4) as usize);
+    dib.extend_from_slice(unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, size_of::<BITMAPINFOHEADER>()) });
+    for row in rgba.rows().rev() {
+        for p in row {
+            dib.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+    unsafe {
+        let global = |data: &[u8]| -> Option<HANDLE> {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
+            let ptr = GlobalLock(mem);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+            let _ = GlobalUnlock(mem);
+            Some(HANDLE(mem.0))
+        };
+        OpenClipboard(None).ok()?;
+        let _ = EmptyClipboard();
+        let png_format = RegisterClipboardFormatW(windows::core::w!("PNG"));
+        let ok = global(&dib).is_some_and(|m| SetClipboardData(CF_DIB.0 as u32, Some(m)).is_ok())
+            & global(&png).is_some_and(|m| SetClipboardData(png_format, Some(m)).is_ok());
+        let _ = CloseClipboard();
+        ok.then_some(())
     }
 }
