@@ -387,6 +387,24 @@ pub fn post(url: &str, body: &str) {
 
 // ---------- games ----------
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub elevated: bool,
+    pub exe_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameInfo {
+    pub launch_url: String,
+    pub icon: Option<PathBuf>,
+    pub install_dir: Option<PathBuf>,
+    pub store_url: Option<String>,
+    pub library_url: Option<String>,
+    pub source: &'static str,
+}
+
 /// Installed Steam games, with the small icon Steam keeps in its library cache.
 pub fn steam_games() -> Vec<Entry> {
     let steam = PathBuf::from(r"C:\Program Files (x86)\Steam");
@@ -409,8 +427,23 @@ pub fn steam_games() -> Vec<Entry> {
             if title.starts_with("Steamworks") || title.contains("Redistributable") || title.starts_with("Proton") {
                 continue;
             }
+            let install_dir = vdf_values(&acf, "installdir")
+                .pop()
+                .map(|d| Path::new(&lib).join("steamapps").join("common").join(d))
+                .filter(|p| p.exists());
             let icon = steam_icon(&steam, &id);
-            games.push(entry(title, "Steam", Target::Game(format!("steam://rungameid/{id}"), icon)));
+            games.push(entry(
+                title,
+                "Steam",
+                Target::Game(GameInfo {
+                    launch_url: format!("steam://rungameid/{id}"),
+                    icon,
+                    install_dir,
+                    store_url: Some(format!("https://store.steampowered.com/app/{id}")),
+                    library_url: Some(format!("steam://nav/games/details/{id}")),
+                    source: "Steam",
+                }),
+            ));
         }
     }
     games
@@ -448,8 +481,21 @@ pub fn epic_games() -> Vec<Entry> {
                 "com.epicgames.launcher://apps/{}%3A{}%3A{}?action=launch&silent=true",
                 v["CatalogNamespace"].as_str()?, v["CatalogItemId"].as_str()?, v["AppName"].as_str()?
             );
-            let exe = Path::new(v["InstallLocation"].as_str()?).join(v["LaunchExecutable"].as_str()?);
-            Some(entry(v["DisplayName"].as_str()?, "Epic Games", Target::Game(url, Some(exe))))
+            let install_location = PathBuf::from(v["InstallLocation"].as_str()?);
+            let exe = install_location.join(v["LaunchExecutable"].as_str()?);
+            let install_dir = install_location.exists().then_some(install_location);
+            Some(entry(
+                v["DisplayName"].as_str()?,
+                "Epic Games",
+                Target::Game(GameInfo {
+                    launch_url: url,
+                    icon: Some(exe),
+                    install_dir,
+                    store_url: None,
+                    library_url: None,
+                    source: "Epic Games",
+                }),
+            ))
         })
         .collect()
 }
@@ -520,10 +566,10 @@ mod tests {
     fn lists_processes_from_running_argus() {
         let rows = process_entries("mem");
         assert!(rows[0].label.starts_with("CPU "), "{:?}", rows[0]);
-        assert!(rows.len() > 5 && matches!(rows[1].target, Target::Kill(..)));
+        assert!(rows.len() > 5 && matches!(rows[1].target, Target::Process(..)));
         eprintln!("{}\n{} | {}", rows[0].label, rows[1].label, rows[1].detail);
-        let Target::Kill(pid, _) = rows[1].target else { unreachable!() };
-        assert!(process_path(pid).is_some());
+        let Target::Process(ref info) = rows[1].target else { unreachable!() };
+        assert!(process_path(info.pid).is_some());
     }
 
     #[test]
@@ -533,11 +579,39 @@ mod tests {
             {"pid": 7, "name": "idle.exe", "cpuPercent": 0.0, "memoryMiB": 3.0, "gpuPercent": 0.2, "flags": ["elevated"]},
             {"name": "no pid"}
         ]});
-        let rows = parse_processes(&list);
+        let rows = parse_processes(&list, false);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].target, Target::Kill(42, "chrome.exe".into()));
+        let Target::Process(ref p0) = rows[0].target else { panic!("expected Process") };
+        assert_eq!((p0.pid, p0.name.as_str(), p0.elevated), (42, "chrome.exe", false));
         assert_eq!(rows[0].detail.as_ref(), "12.3% CPU · 2.0 GB · 5% GPU · PID 42");
+        let Target::Process(ref p1) = rows[1].target else { panic!("expected Process") };
+        assert_eq!((p1.pid, p1.name.as_str(), p1.elevated), (7, "idle.exe", true));
         assert_eq!(rows[1].detail.as_ref(), "0.0% CPU · 3 MB · PID 7 · admin");
+    }
+
+    #[test]
+    fn formats_process_details() {
+        let detail = json!({
+            "pid": 1234,
+            "name": "chrome.exe",
+            "path": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "publisher": "Google LLC",
+            "version": "130.0",
+            "cpuPercent": 4.2,
+            "memoryMiB": 512.0,
+            "gpuPercent": 1.5,
+            "threads": 28,
+            "handles": 900,
+            "parentPid": 100,
+            "children": [{"pid": 2}, {"pid": 3}],
+            "windows": ["Example - Google Chrome"],
+            "flags": ["elevated"]
+        });
+        let text = format_process_details(&detail, "chrome.exe", 1234);
+        assert!(text.contains("chrome.exe"));
+        assert!(text.contains("1234"));
+        assert!(text.contains("Google LLC"));
+        assert!(text.contains("Example - Google Chrome"));
     }
 
     #[test]
@@ -595,10 +669,27 @@ pub fn argus_exe() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-/// One read-only query to the running Argus through its MCP bridge (`argus.exe --mcp`, JSON lines on stdio).
+/// Launch the Argus GUI window if installed.
+pub fn open_argus() {
+    if let Some(exe) = argus_exe() {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+}
+
+/// Send one or more read-only tool calls to Argus over a single MCP process, with a 4-second deadline.
 /// Blocking: call off the UI thread.
-pub fn argus(tool: &str, arguments: Value) -> Result<Value, String> {
-    use std::{io::Write, os::windows::process::CommandExt, process::Stdio};
+pub fn argus_batch(calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>, String> {
+    use std::{
+        collections::HashMap,
+        io::Write,
+        os::windows::process::CommandExt,
+        process::Stdio,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
     let exe = argus_exe().ok_or("Argus isn't installed")?;
     let mut child = std::process::Command::new(exe)
         .arg("--mcp")
@@ -609,34 +700,86 @@ pub fn argus(tool: &str, arguments: Value) -> Result<Value, String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let requests = [
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+
+    let mut requests = vec![
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "arklight", "version": env!("CARGO_PKG_VERSION")}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
     ];
+    for (i, (tool, arguments)) in calls.iter().enumerate() {
+        requests.push(json!({
+            "jsonrpc": "2.0",
+            "id": (i + 2) as u64,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }));
+    }
     for r in requests {
         writeln!(stdin, "{r}").map_err(|e| e.to_string())?;
     }
     stdin.flush().map_err(|e| e.to_string())?;
-    // shortcut: no read timeout; the bridge answers or exits at once when Argus is down. Add one if it ever hangs.
-    let reply = BufReader::new(child.stdout.take().ok_or("no stdout")?)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .find(|v| v["id"] == 2);
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut replies: HashMap<u64, Value> = HashMap::new();
+    let expected = calls.len();
+    while replies.len() < expected {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(v) => {
+                if let Some(id) = v["id"].as_u64() {
+                    if id >= 2 && id < 2 + expected as u64 {
+                        replies.insert(id, v);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let reply = reply.ok_or("Argus didn't answer")?;
-    if let Some(message) = reply["error"]["message"].as_str() {
-        return Err(message.to_string());
+
+    let mut out = Vec::with_capacity(expected);
+    for i in 0..expected {
+        let id = (i + 2) as u64;
+        let Some(reply) = replies.remove(&id) else {
+            out.push(Err("Argus didn't answer in time".to_string()));
+            continue;
+        };
+        if let Some(message) = reply["error"]["message"].as_str() {
+            out.push(Err(message.to_string()));
+            continue;
+        }
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        if reply["result"]["isError"] == true {
+            out.push(Err(text.to_string()));
+            continue;
+        }
+        out.push(serde_json::from_str(text).map_err(|_| format!("Unexpected answer from Argus: {text}")));
     }
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
-    if reply["result"]["isError"] == true {
-        return Err(text.to_string());
-    }
-    serde_json::from_str(text).map_err(|_| format!("Unexpected answer from Argus: {text}"))
+    Ok(out)
+}
+
+/// One read-only query to the running Argus through its MCP bridge (`argus.exe --mcp`, JSON lines on stdio).
+/// Blocking: call off the UI thread.
+pub fn argus(tool: &str, arguments: Value) -> Result<Value, String> {
+    let mut results = argus_batch(&[(tool, arguments)])?;
+    results.pop().unwrap_or_else(|| Err("Argus didn't answer".to_string()))
 }
 
 fn mib(v: &Value) -> String {
@@ -645,27 +788,61 @@ fn mib(v: &Value) -> String {
 }
 
 /// The `ps` mode: a system line, then processes from Argus, heaviest first.
-/// `query` is what follows `ps`: an optional sort word (cpu, mem, gpu, disk, net) and a name filter.
+/// `query` is what follows `ps`: optional `group` and sort word (cpu, mem, gpu, disk, net), then a name filter.
 pub fn process_entries(query: &str) -> Vec<Entry> {
-    let mut words = query.split_whitespace().peekable();
-    let sort = match words.peek().copied() {
-        Some("cpu") => Some("cpu"),
-        Some("mem" | "memory" | "ram") => Some("memory"),
-        Some("gpu") => Some("gpu"),
-        Some("disk") => Some("disk"),
-        Some("net" | "network") => Some("network"),
-        _ => None,
-    };
-    if sort.is_some() {
-        words.next();
+    let mut by_name = false;
+    let mut sort: Option<&str> = None;
+    let mut name_parts: Vec<&str> = Vec::new();
+    for word in query.split_whitespace() {
+        if name_parts.is_empty() {
+            match word {
+                "group" | "grouped" => {
+                    by_name = true;
+                    continue;
+                }
+                "cpu" if sort.is_none() => {
+                    sort = Some("cpu");
+                    continue;
+                }
+                "mem" | "memory" | "ram" if sort.is_none() => {
+                    sort = Some("memory");
+                    continue;
+                }
+                "gpu" if sort.is_none() => {
+                    sort = Some("gpu");
+                    continue;
+                }
+                "disk" if sort.is_none() => {
+                    sort = Some("disk");
+                    continue;
+                }
+                "net" | "network" if sort.is_none() => {
+                    sort = Some("network");
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        name_parts.push(word);
     }
-    let name: String = words.collect::<Vec<_>>().join(" ");
+    let name = name_parts.join(" ");
     let open_argus = || argus_exe().map(|exe| Target::Run(exe.display().to_string(), Vec::new())).unwrap_or(Target::Quit);
     let mut args = json!({"sortBy": sort.unwrap_or("cpu"), "limit": 40});
+    if by_name {
+        args["byName"] = json!(true);
+    }
     if !name.is_empty() {
         args["nameContains"] = json!(name);
     }
-    let list = match argus("list_processes", args) {
+    let batch = match argus_batch(&[("list_processes", args), ("get_overview", json!({}))]) {
+        Ok(b) => b,
+        Err(e) => return vec![entry(format!("Argus: {e}"), "Enter opens Argus", open_argus())],
+    };
+    let mut iter = batch.into_iter();
+    let list_res = iter.next().unwrap_or_else(|| Err("Argus didn't answer".into()));
+    let overview_res = iter.next().unwrap_or_else(|| Err("no overview".into()));
+
+    let list = match list_res {
         Ok(list) => list,
         Err(e) => {
             let hint = if e.contains("turned off") {
@@ -677,7 +854,7 @@ pub fn process_entries(query: &str) -> Vec<Entry> {
         }
     };
     let mut out = Vec::new();
-    if let Ok(o) = argus("get_overview", json!({})) {
+    if let Ok(o) = overview_res {
         let gpu = o["gpus"][0]["usagePercent"].as_f64().map(|g| format!(" · GPU {g:.0}%")).unwrap_or_default();
         out.push(entry(
             format!(
@@ -691,35 +868,183 @@ pub fn process_entries(query: &str) -> Vec<Entry> {
             open_argus(),
         ));
     }
-    out.extend(parse_processes(&list));
+    out.extend(parse_processes(&list, by_name));
     out
 }
 
-fn parse_processes(list: &Value) -> Vec<Entry> {
+fn parse_processes(list: &Value, by_name: bool) -> Vec<Entry> {
     let rows = list["processes"].as_array().or_else(|| list.as_array()).cloned().unwrap_or_default();
     rows.iter()
         .filter_map(|p| {
-            let pid = p["pid"].as_u64()? as u32;
             let name = p["name"].as_str()?.to_string();
+            let pid = p["pid"]
+                .as_u64()
+                .or_else(|| p["pids"].as_array().and_then(|a| a.first()).and_then(Value::as_u64))
+                .or(if by_name { Some(0) } else { None })? as u32;
+            let elevated = p["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == "elevated"));
             let mut detail = format!("{:.1}% CPU · {}", p["cpuPercent"].as_f64().unwrap_or(0.), mib(&p["memoryMiB"]));
             if let Some(g) = p["gpuPercent"].as_f64().filter(|g| *g >= 1.) {
                 detail += &format!(" · {g:.0}% GPU");
             }
-            detail += &format!(" · PID {pid}");
+            if let Some(count) = p["count"].as_u64().filter(|c| *c > 1) {
+                detail += &format!(" · {count} procs");
+            } else if pid != 0 {
+                detail += &format!(" · PID {pid}");
+            }
             // Elevated processes refuse to end unless Arklight itself runs as admin.
-            if p["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == "elevated")) {
+            if elevated {
                 detail += " · admin";
             }
-            Some(entry(name.clone(), detail, Target::Kill(pid, name)))
+            let exe_path = if pid != 0 { process_exe_fast(pid) } else { None };
+            Some(Entry {
+                label: name.clone().into(),
+                detail: detail.into(),
+                target: Target::Process(ProcessInfo { pid, name, elevated, exe_path }),
+            })
         })
         .collect()
 }
 
+/// Fast in-process executable path lookup via Win32.
+pub fn process_exe_fast(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
 /// Where a process's program lives, for "Show in Arke".
 pub fn process_path(pid: u32) -> Option<PathBuf> {
+    if let Some(p) = process_exe_fast(pid) {
+        return Some(p);
+    }
     let detail = argus("get_process", json!({"pid": pid})).ok()?;
     let path = detail["path"].as_str().or_else(|| detail["process"]["path"].as_str())?;
     Some(PathBuf::from(path))
+}
+
+/// Formatted Argus `get_process` details for the inline Inspector panel.
+pub fn process_details_text(pid: u32, name: &str) -> String {
+    match argus("get_process", json!({"pid": pid})) {
+        Ok(detail) => format_process_details(&detail, name, pid),
+        Err(e) => {
+            let mut s = format!("Process: {name} (PID {pid})\n");
+            if let Some(path) = process_exe_fast(pid) {
+                s.push_str(&format!("Path: {}\n", path.display()));
+            }
+            s.push_str(&format!("\nArgus details unavailable: {e}"));
+            s
+        }
+    }
+}
+
+fn format_process_details(detail: &Value, fallback_name: &str, fallback_pid: u32) -> String {
+    let p = if detail["process"].is_object() { &detail["process"] } else { detail };
+    let name = p["name"].as_str().unwrap_or(fallback_name);
+    let pid = p["pid"].as_u64().unwrap_or(fallback_pid as u64);
+    let mut lines = vec![format!("{name}  (PID {pid})")];
+
+    if let Some(path) = p["path"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Path:      {path}"));
+    }
+    if let Some(pub_name) = p["publisher"].as_str().filter(|s| !s.is_empty()) {
+        let ver = p["version"].as_str().filter(|s| !s.is_empty()).map(|v| format!("  (v{v})")).unwrap_or_default();
+        lines.push(format!("Publisher: {pub_name}{ver}"));
+    } else if let Some(ver) = p["version"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Version:   {ver}"));
+    }
+
+    lines.push(String::new());
+    lines.push(format!("CPU:       {:.1}%", p["cpuPercent"].as_f64().unwrap_or(0.)));
+    lines.push(format!("Memory:    {}", mib(&p["memoryMiB"])));
+    if let Some(gpu) = p["gpuPercent"].as_f64() {
+        lines.push(format!("GPU:       {gpu:.1}%"));
+    }
+    if let Some(disk) = p["diskBytesPerSec"].as_f64().or_else(|| p["diskMiBPerSec"].as_f64()) {
+        lines.push(format!("Disk:      {disk:.1}"));
+    }
+    if let Some(net) = p["networkBytesPerSec"].as_f64().or_else(|| p["networkKbps"].as_f64()) {
+        lines.push(format!("Network:   {net:.1}"));
+    }
+    if let Some(threads) = p["threads"].as_u64() {
+        let handles = p["handles"].as_u64().map(|h| format!("   Handles: {h}")).unwrap_or_default();
+        lines.push(format!("Threads:   {threads}{handles}"));
+    } else if let Some(handles) = p["handles"].as_u64() {
+        lines.push(format!("Handles:   {handles}"));
+    }
+
+    if let Some(flags) = p["flags"].as_array().filter(|a| !a.is_empty()) {
+        let f: Vec<&str> = flags.iter().filter_map(Value::as_str).collect();
+        if !f.is_empty() {
+            lines.push(format!("Flags:     {}", f.join(", ")));
+        }
+    }
+
+    if let Some(ppid) = p["parentPid"].as_u64() {
+        let children = p["children"].as_array().map(|a| a.len()).unwrap_or(0);
+        lines.push(format!("Parent PID: {ppid}   Children: {children}"));
+    }
+
+    if let Some(wins) = p["windows"].as_array().filter(|a| !a.is_empty()) {
+        lines.push(String::new());
+        lines.push("Windows:".into());
+        for w in wins {
+            if let Some(title) = w.as_str().or_else(|| w["title"].as_str()) {
+                lines.push(format!("  • {title}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Find the first visible top-level window owned by `pid`.
+pub fn process_window(pid: u32) -> Option<isize> {
+    if pid == 0 {
+        return None;
+    }
+    crate::extras::open_windows()
+        .into_iter()
+        .find(|(hwnd, _)| crate::extras::window_pid(*hwnd) == Some(pid))
+        .map(|(hwnd, _)| hwnd)
+}
+
+/// Snapshot all running processes as `(pid, parent_pid, exe_name)`.
+fn snapshot_processes() -> Result<Vec<(u32, u32, String)>, String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| e.to_string())?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        Ok(out)
+    }
 }
 
 /// End a process, checking first that `pid` still belongs to `name` (PIDs get reused).
@@ -742,5 +1067,107 @@ pub fn kill(pid: u32, name: &str) -> Result<(), String> {
         };
         let _ = CloseHandle(handle);
         result
+    }
+}
+
+/// End `pid` and all its descendant processes (children bottom-up, then root).
+pub fn kill_tree(pid: u32, name: &str) -> Result<usize, String> {
+    use std::collections::{HashMap, HashSet};
+    let procs = snapshot_processes()?;
+    if !procs.iter().any(|(p, _, n)| *p == pid && n.eq_ignore_ascii_case(name)) {
+        return Err("it already ended".to_string());
+    }
+    let mut children_map: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    for (p, ppid, n) in &procs {
+        children_map.entry(*ppid).or_default().push((*p, n.clone()));
+    }
+    let mut order: Vec<(u32, String)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    fn visit(
+        cur: u32,
+        cur_name: &str,
+        map: &HashMap<u32, Vec<(u32, String)>>,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<(u32, String)>,
+    ) {
+        if !seen.insert(cur) {
+            return;
+        }
+        if let Some(kids) = map.get(&cur) {
+            for (kp, kn) in kids {
+                visit(*kp, kn, map, seen, out);
+            }
+        }
+        out.push((cur, cur_name.to_string()));
+    }
+    visit(pid, name, &children_map, &mut seen, &mut order);
+    let mut killed = 0usize;
+    let mut last_err = None;
+    for (p, n) in order {
+        match kill(p, &n) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if killed == 0 {
+        Err(last_err.unwrap_or_else(|| "Couldn't end process tree".into()))
+    } else {
+        Ok(killed)
+    }
+}
+
+/// End every running instance whose executable filename matches `name` (case-insensitive).
+pub fn kill_all_by_name(name: &str) -> Result<usize, String> {
+    let procs = snapshot_processes()?;
+    let matches: Vec<(u32, String)> = procs
+        .into_iter()
+        .filter(|(_, _, n)| n.eq_ignore_ascii_case(name))
+        .map(|(p, _, n)| (p, n))
+        .collect();
+    if matches.is_empty() {
+        return Err("no matching processes found".into());
+    }
+    let mut killed = 0usize;
+    let mut last_err = None;
+    for (p, n) in matches {
+        match kill(p, &n) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if killed == 0 {
+        Err(last_err.unwrap_or_else(|| "Windows refused to end them".into()))
+    } else {
+        Ok(killed)
+    }
+}
+
+/// End a process with UAC elevation using `taskkill /F /PID <pid>`.
+pub fn kill_as_admin(pid: u32) -> Result<(), String> {
+    crate::extras::run_as_admin(Path::new("taskkill.exe"), Some(&format!("/F /PID {pid}")))
+}
+
+/// Terminate `pid` and relaunch its executable.
+pub fn restart_process(pid: u32, name: &str) -> Result<(), String> {
+    let exe = process_path(pid).ok_or_else(|| "Couldn't find executable path".to_string())?;
+    kill(pid, name)?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::process::Command::new(&exe).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Set a process's Windows priority class (`HIGH_PRIORITY_CLASS`, `NORMAL_PRIORITY_CLASS`, `IDLE_PRIORITY_CLASS`, etc.).
+pub fn set_process_priority(pid: u32, priority_class: u32) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_SET_INFORMATION, SetPriorityClass},
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
+            .map_err(|_| "Windows says no: it may need admin rights".to_string())?;
+        let res = SetPriorityClass(handle, PROCESS_CREATION_FLAGS(priority_class))
+            .map_err(|_| "Couldn't change priority".to_string());
+        let _ = CloseHandle(handle);
+        res
     }
 }

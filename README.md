@@ -5,20 +5,29 @@ A Raycast-style launcher for Windows, built in Rust on [GPUI](https://www.gpui.r
 It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file search, and adds:
 
 - **Apps**: everything in your Start menu, including Store apps, with their real icons
-- **Files and folders** from Arke's index. Enter opens them, Ctrl+Enter shows them in Arke
-- **Calculator**: type `12*7+3` and Enter copies the result
-- **`win`** switches between open windows
-- **`clip`** shows your clipboard history (while Arklight runs)
+- **Files, folders & archives** from Arke's index (and your current Arke selection at the top on empty query). Enter opens them, Ctrl+Enter shows them in Arke, **Ctrl+K** (or **Alt+Enter** / right-click) opens contextual actions including **Open With** per file type, archive browsing (`pack.zip\`) and extraction in Arke 0.14+, copy file, rename, recycle bin, properties, and LLM explain/summarize
+- **`arke`** jumps to your open Arke tabs (folders, archives, FTP/SFTP/WebDAV remotes) and selected items
+- **Calculator & units**: type `12*7+3`, `5 km in mi`, `72 f in c`, or `2048 mib in gib` — Enter copies the result
+- **`win`** switches between open windows (Ctrl+K adds close, snap left/right/center, always-on-top, minimize/maximize, end process)
+- **`clip`** shows your clipboard history while Arklight runs (skips password-manager excluded items; supports pinning, transforms, save as snippet, delete)
 - **`;`** snippets from `%APPDATA%\arklight\snippets.json`
 - **`:`** emoji and textmoji: type a word (`:shrug`, `:fire`), Enter pastes it into the app you were in, Ctrl+Enter only copies
-- **`screenshots`** shows your Screenshots folder as a grid: arrows or scroll to browse, Enter or a click copies the picture
-- **`ps`** (or `kill`) lists running processes from [Argus](https://github.com/Ray-lea/Argus) with live CPU, RAM and GPU: `ps mem`, `ps gpu`, `ps chrome` to sort or search. Enter twice ends a process, Ctrl+Enter shows its program in Arke. Needs Argus running with Settings → AI access → Allow AI client access turned on
-- **Games**: your Steam and Epic games, launched directly
-- **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there
+- **`screenshots`** shows your Screenshots folder as a grid: arrows or scroll to browse, Enter or a click copies, Ctrl+Enter copies & pastes, Ctrl+K / right-click for more
+- **`ps`** (or `kill`) lists running processes from [Argus](https://github.com/Ray-lea/Argus) with live CPU, RAM, GPU and real app icons: `ps mem`, `ps gpu`, `ps group`, `ps chrome` to sort, group or search. Enter twice ends a process, Ctrl+Enter shows its program in Arke, **Ctrl+K** opens Argus, inspects details inline, focuses its window, restarts, changes priority, or ends the tree / all matching / as admin. Needs Argus running with Settings → AI access → Allow AI client access turned on
+- **Games**: your Steam and Epic games, launched directly (Ctrl+K opens install folder in Arke, Steam library, store page, or PCGamingWiki)
+- **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there (Ctrl+K adds editors, Claude Code, git status/pull, remote repo)
 - **Spotify**: play/pause, next, previous
 - **System**: lock, sleep, restart, shut down, sign out, empty Recycle Bin (restart and shut down ask for a second Enter)
 - **`? question`** chats with a local LLM that can search the web. See below
-- Anything else falls back to a Google search
+- Anything else falls back to a Google search (Ctrl+K offers Ask LLM, Search in Arke, GitHub, YouTube, Reddit, Wikipedia)
+
+## Shortcuts
+
+- **Automatic updates**: Arklight checks GitHub Releases on startup and every 24 hours. When a new version is out, a row and footer badge (`vX.Y.Z available`) appear — press **Enter** to download, verify, swap in place, and relaunch automatically, or **Ctrl+K** to view release notes, open on GitHub, or skip that version. You can also run **`Check for updates`** anytime.
+- **Enter**: primary action for the selected row
+- **Ctrl+Enter**: quick secondary action (shown in the footer)
+- **Ctrl+K** / **Alt+Enter** / **Right-click** / footer **Actions** pill: open the contextual Action Panel with live filtering
+- **Esc**: layered back — closes Action Panel / Inspector / Rename prompt, disarms confirmation, exits chat, or closes Arklight
 
 ## Install
 

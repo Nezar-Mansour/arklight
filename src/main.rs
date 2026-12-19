@@ -1,16 +1,18 @@
 // Arklight: a Raycast-style launcher that uses Arke's index for file search.
 #![windows_subsystem = "windows"]
 
+mod actions;
+mod arke;
 mod extras;
 mod icons;
 mod integrations;
+mod updater;
 
 use std::{
-    io::Write,
-    sync::Arc,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command as Process, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -19,20 +21,22 @@ use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
 };
 use gpui::{
-    AnyWindowHandle, App, prelude::FluentBuilder, AppContext, Bounds, ClipboardItem, Context, Entity, Global,
-    InteractiveElement, IntoElement, StatefulInteractiveElement, ParentElement, QuitMode, Render, SharedString,
-    Styled, Task, Window, WindowBounds, WindowKind, WindowOptions, Hsla, ImageSource, RenderImage, img, WindowBackgroundAppearance, div, hsla, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, Global, Hsla,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, QuitMode, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, hsla, img,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
-    text::TextView,
     ActiveTheme, IconName, IndexPath, Root, Sizable, StyledExt, Theme, ThemeMode,
     command::{Command, CommandGroup, CommandItem, CommandState},
+    text::TextView,
 };
 use nucleo_matcher::{
     Config, Matcher,
     pattern::{CaseMatching, Normalization, Pattern},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -43,11 +47,10 @@ enum Target {
     Open(PathBuf),
     Folder(PathBuf),
     ArkeCommand(String),
-    /// Put text on the clipboard (calculator results, snippets, clipboard history).
-    Copy(String),
+    /// An open Arke v0.14.0 tab/pane location (folder, archive folder, or FTP/SFTP/WebDAV remote).
+    ArkeLocation(arke::ArkeLocation),
     /// Copy text and paste it into the app behind Arklight (emoji, textmoji).
     Paste(String),
-    Url(String),
     /// A top-level window and the program behind it (for its icon).
     Window(isize, String),
     System(extras::System),
@@ -57,14 +60,26 @@ enum Target {
     Run(String, Vec<String>),
     /// POST a text body to a local URL (PhoneBox).
     Post(String, String),
-    /// A game: its launch URL and an icon (Steam's cached .jpg or the game's exe).
-    Game(String, Option<PathBuf>),
+    /// A Steam or Epic game with rich metadata (install dir, store/library URLs, icon).
+    Game(integrations::GameInfo),
     /// A git folder: Enter opens it in Arke, Ctrl+Enter opens a terminal there.
     Project(PathBuf),
     /// Ask the local LLM.
     Ask(String),
-    /// A running process (pid, exe name), listed by Argus: Enter twice ends it.
-    Kill(u32, String),
+    /// A running process listed by Argus: Enter ends it (after confirm), Ctrl+K opens contextual actions.
+    Process(integrations::ProcessInfo),
+    /// A clipboard history entry.
+    ClipboardItem { text: String, pinned: bool },
+    /// A snippet from snippets.json.
+    Snippet { name: String, text: String },
+    /// A calculator or unit conversion result.
+    Calc { expr: String, result: String },
+    /// A fallback web search query.
+    WebSearch { query: String, url: String },
+    /// An available Arklight update from GitHub Releases.
+    Update(updater::UpdateInfo),
+    /// Manual check for updates command.
+    CheckUpdate,
     Quit,
 }
 
@@ -85,12 +100,80 @@ impl AsRef<str> for Entry {
 struct Catalog(Vec<Entry>);
 impl Global for Catalog {}
 
-/// Text copied while Arklight runs, newest first. Memory only: never written to disk.
-/// shortcut: it also keeps text password managers copy, upgrade to honour
-/// ExcludeClipboardContentFromMonitorProcessing if that matters.
+#[derive(Clone, Debug)]
+struct ClipEntry {
+    text: String,
+    pinned: bool,
+}
+
+/// Text copied while Arklight runs, pinned first then newest first. Memory only: never written to disk.
 #[derive(Default)]
-struct ClipHistory(Vec<String>);
+struct ClipHistory(Vec<ClipEntry>);
 impl Global for ClipHistory {}
+
+impl ClipHistory {
+    fn insert(&mut self, text: String) {
+        if let Some(pos) = self.0.iter().position(|c| c.text == text) {
+            let existing = self.0.remove(pos);
+            if existing.pinned {
+                self.0.insert(0, existing);
+                return;
+            }
+            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+            self.0.insert(pinned_count, existing);
+            return;
+        }
+        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+        self.0.insert(pinned_count, ClipEntry { text, pinned: false });
+        // Keep all pinned items plus at most 200 unpinned items.
+        let mut unpinned = 0usize;
+        self.0.retain(|c| {
+            if c.pinned {
+                true
+            } else {
+                unpinned += 1;
+                unpinned <= 200
+            }
+        });
+    }
+
+    fn toggle_pin(&mut self, text: &str) -> bool {
+        let Some(pos) = self.0.iter().position(|c| c.text == text) else {
+            return false;
+        };
+        let mut item = self.0.remove(pos);
+        item.pinned = !item.pinned;
+        let now_pinned = item.pinned;
+        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+        if now_pinned {
+            self.0.insert(0, item);
+        } else {
+            self.0.insert(pinned_count, item);
+        }
+        now_pinned
+    }
+
+    fn remove(&mut self, text: &str) {
+        self.0.retain(|c| c.text != text);
+    }
+
+    fn clear_unpinned(&mut self) {
+        self.0.retain(|c| c.pinned);
+    }
+}
+
+/// Frecency scores persisted to `%APPDATA%\arklight\frecency.json`.
+#[derive(Default)]
+struct FrecencyState(extras::Frecency);
+impl Global for FrecencyState {}
+
+/// Available GitHub Release update, if any, and whether a download is in progress.
+#[derive(Default, Clone)]
+struct UpdateState {
+    available: Option<updater::UpdateInfo>,
+    installing: bool,
+}
+impl Global for UpdateState {}
 
 /// Icons loaded so far, by shell parsing name, and the names already tried.
 #[derive(Default)]
@@ -107,8 +190,15 @@ fn icon_key(target: &Target) -> Option<String> {
     match target {
         Target::App(id) => Some(format!(r"shell:AppsFolder\{id}")),
         Target::Open(path) | Target::Folder(path) => Some(path.display().to_string()),
+        Target::ArkeLocation(arke::ArkeLocation::Folder(path)) => Some(path.display().to_string()),
+        Target::ArkeLocation(arke::ArkeLocation::Archive { path, .. }) => Some(path.display().to_string()),
         Target::Window(_, exe) if !exe.is_empty() => Some(exe.clone()),
-        Target::Game(_, Some(icon)) if icon.extension().is_some_and(|e| e == "exe") => Some(icon.display().to_string()),
+        Target::Process(p) => p.exe_path.as_ref().map(|e| e.display().to_string()),
+        Target::Game(g) => g
+            .icon
+            .as_ref()
+            .filter(|icon| icon.extension().is_some_and(|e| e == "exe"))
+            .map(|icon| icon.display().to_string()),
         _ => None,
     }
 }
@@ -151,69 +241,16 @@ fn load_icons<V: 'static>(keys: Vec<String>, view: gpui::WeakEntity<V>, cx: &mut
 struct OpenWindow(Option<AnyWindowHandle>);
 impl Global for OpenWindow {}
 
-fn arke_exe() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Programs\Arke\arke.exe");
-    p.exists().then_some(p)
-}
-
-/// One request to Arke's integration API (`arke.exe --api -`). Blocking: call off the UI thread.
-fn arke_api(request: Value) -> Option<Value> {
-    let mut child = Process::new(arke_exe()?)
-        .args(["--api", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(request.to_string().as_bytes()).ok()?;
-    serde_json::from_slice(&child.wait_with_output().ok()?.stdout).ok()
-}
-
-fn arke_search(query: &str) -> Vec<Entry> {
-    let reply = arke_api(json!({"v": 1, "cmd": "search", "query": query, "limit": 80, "scope": "computer"}));
-    let Some(hits) = reply.as_ref().and_then(|r| r["hits"].as_array()) else {
-        return Vec::new();
-    };
-    hits.iter()
-        .filter(|h| !h["path"].as_str().is_some_and(extras::is_noise))
-        .take(8)
-        .filter_map(|h| {
-            let path = PathBuf::from(h["path"].as_str()?);
-            let label = path.file_name()?.to_string_lossy().to_string();
-            let detail = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let target = if h["is_dir"].as_bool() == Some(true) {
-                Target::Folder(path)
-            } else {
-                Target::Open(path)
-            };
-            Some(Entry { label: label.into(), detail: detail.into(), target })
-        })
-        .collect()
-}
-
-fn arke_commands() -> Vec<Entry> {
-    let reply = arke_api(json!({"v": 1, "cmd": "commands"}));
-    let Some(cmds) = reply.as_ref().and_then(|r| r["commands"].as_array()) else {
-        return Vec::new();
-    };
-    cmds.iter()
-        .filter_map(|c| {
-            Some(Entry {
-                label: format!("Arke: {}", c["name"].as_str()?).into(),
-                detail: "Arke command".into(),
-                target: Target::ArkeCommand(c["id"].as_str()?.to_string()),
-            })
-        })
-        .collect()
-}
-
 /// Every app in the Start menu, Store apps included, from Windows' own list (`Get-StartApps`).
 /// Blocking (about a second): call off the UI thread.
 fn installed_apps() -> Vec<Entry> {
     let out = Process::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress",
+        ])
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -257,14 +294,17 @@ fn tier(label: &str, query: &str) -> u8 {
     }
 }
 
-/// Best matches of `query` in `entries` with their tier: direct matches first, then fuzzy score.
-fn rank(query: &str, entries: &[Entry], limit: usize) -> Vec<(Entry, u8)> {
+/// Best matches of `query` in `entries` with their tier: direct matches first, then fuzzy score + frecency bonus.
+fn rank(query: &str, entries: &[Entry], limit: usize, frecency: Option<&extras::Frecency>) -> Vec<(Entry, u8)> {
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut hits: Vec<(Entry, u8, u32)> = pattern
         .match_list(entries.iter(), &mut matcher)
         .into_iter()
-        .map(|(e, score)| (e.clone(), tier(&e.label, query), score))
+        .map(|(e, score)| {
+            let bonus = frecency.map(|f| f.bonus(e.label.as_ref())).unwrap_or(0);
+            (e.clone(), tier(&e.label, query), score.saturating_add(bonus))
+        })
         .collect();
     hits.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
     hits.into_iter().take(limit).map(|(e, t, _)| (e, t)).collect()
@@ -285,84 +325,22 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Snippets", "Type ; and a name", ";"));
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
+    if arke::arke_exe().is_some() {
+        entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
+    }
     if integrations::argus_exe().is_some() {
-        entries.push(mode("Processes", "Type ps, ps mem or ps chrome", "ps "));
+        entries.push(mode("Processes", "Type ps, ps mem, ps group or ps chrome", "ps "));
     }
     if let Some(path) = extras::snippets_path() {
         entries.push(Entry { label: "Edit snippets".into(), detail: path.display().to_string().into(), target: Target::Open(path) });
     }
+    entries.push(Entry {
+        label: "Check for updates".into(),
+        detail: format!("Currently v{}", updater::CURRENT_VERSION).into(),
+        target: Target::CheckUpdate,
+    });
     entries.push(Entry { label: "Quit Arklight".into(), detail: "Arklight".into(), target: Target::Quit });
     entries
-}
-
-fn launch(target: &Target, cx: &mut App) {
-    match target.clone() {
-        Target::Open(path) => cx.open_with_system(&path),
-        Target::App(id) => {
-            let _ = Process::new("explorer.exe").arg(format!("shell:AppsFolder\\{id}")).spawn();
-        }
-        Target::Folder(path) => {
-            let fallback = path.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let ok = arke_api(json!({"v": 1, "cmd": "open", "path": path}))
-                        .is_some_and(|r| r["ok"] == true);
-                    // No Arke: open the folder with the system's file manager instead.
-                    if !ok {
-                        let _ = Process::new("explorer.exe").arg(fallback).spawn();
-                    }
-                })
-                .detach();
-        }
-        Target::ArkeCommand(id) => {
-            cx.background_executor()
-                .spawn(async move { arke_api(json!({"v": 1, "cmd": "run", "id": id})) })
-                .detach();
-        }
-        Target::Copy(text) => {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            toast("Copied", cx);
-        }
-        Target::Paste(text) => {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            extras::paste();
-        }
-        Target::Url(url) => cx.open_url(&url),
-        Target::Window(hwnd, _) => extras::focus_window(hwnd),
-        Target::System(cmd) => cmd.run(),
-        Target::Mode(_) | Target::Ask(_) => {}
-        Target::Kill(pid, name) => match integrations::kill(pid, &name) {
-            Ok(()) => toast(format!("Ended {name}"), cx),
-            Err(e) => toast(format!("Couldn't end {name}: {e}"), cx),
-        },
-        Target::Run(program, args) => {
-            let _ = Process::new(program).args(args).creation_flags(CREATE_NO_WINDOW).spawn();
-        }
-        Target::Post(url, body) => {
-            cx.background_executor().spawn(async move { integrations::post(&url, &body) }).detach();
-        }
-        Target::Game(url, _) => cx.open_url(&url),
-        Target::Project(path) => launch(&Target::Folder(path), cx),
-        Target::Quit => cx.quit(),
-    }
-}
-
-/// Ctrl+Enter: show a file or folder in Arke instead of opening it.
-fn reveal(target: &Target, cx: &mut App) {
-    if let Target::Project(path) = target {
-        let _ = Process::new("wt.exe").arg("-d").arg(path).spawn();
-    } else if let Target::Kill(pid, _) = target {
-        // Show the program's file in Arke.
-        if let Some(path) = integrations::process_path(*pid) {
-            launch(&Target::Folder(path), cx);
-        }
-    } else if let Target::Paste(text) = target {
-        launch(&Target::Copy(text.clone()), cx);
-    } else if let Target::Open(path) | Target::Folder(path) = target {
-        launch(&Target::Folder(path.clone()), cx);
-    } else {
-        launch(target, cx);
-    }
 }
 
 /// How a row looks: its tag on the right, its icon and the tint of its icon chip.
@@ -371,11 +349,18 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
     match &e.target {
         Target::App(_) => ("Application", IconName::SquareTerminal, tint(222.)),
         Target::Folder(_) => ("Folder", IconName::Folder, tint(40.)),
+        Target::Open(p) if arke::is_archive(p) => ("Archive", IconName::FolderOpen, tint(28.)),
         Target::Open(_) => ("File", IconName::File, tint(32.)),
         Target::ArkeCommand(_) => ("Arke", IconName::Search, tint(265.)),
-        Target::Copy(_) => ("Copy", IconName::Copy, tint(150.)),
+        Target::ArkeLocation(arke::ArkeLocation::Archive { .. }) => ("Archive", IconName::FolderOpen, tint(265.)),
+        Target::ArkeLocation(arke::ArkeLocation::Remote(_)) => ("Remote", IconName::Network, tint(200.)),
+        Target::ArkeLocation(arke::ArkeLocation::Folder(_)) => ("Tab", IconName::Folder, tint(265.)),
+        Target::Calc { .. } => ("Copy", IconName::Copy, tint(150.)),
+        Target::ClipboardItem { pinned: true, .. } => ("Pinned", IconName::StarFill, tint(48.)),
+        Target::ClipboardItem { .. } => ("Clip", IconName::Copy, tint(150.)),
+        Target::Snippet { .. } => ("Snippet", IconName::FileText, tint(170.)),
         Target::Paste(_) => ("Emoji", IconName::Star, tint(48.)),
-        Target::Url(_) => ("Web", IconName::Globe, tint(190.)),
+        Target::WebSearch { .. } => ("Web", IconName::Globe, tint(190.)),
         Target::Window(..) => ("Window", IconName::PanelLeft, tint(330.)),
         Target::System(_) | Target::Quit => ("System", IconName::Settings, hsla(0., 0., 0.7, 1.)),
         Target::Mode(_) => ("Mode", IconName::ChevronRight, tint(265.)),
@@ -384,7 +369,9 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::Game(..) => ("Game", IconName::SquareTerminal, tint(10.)),
         Target::Project(_) => ("Project", IconName::Folder, tint(200.)),
         Target::Ask(_) => ("Ask", IconName::Bot, tint(280.)),
-        Target::Kill(..) => ("Process", IconName::Cpu, tint(0.)),
+        Target::Process(..) => ("Process", IconName::Cpu, tint(0.)),
+        Target::Update(..) => ("Update", IconName::RefreshCw, tint(145.)),
+        Target::CheckUpdate => ("Arklight", IconName::RefreshCw, tint(232.)),
     }
 }
 
@@ -397,10 +384,24 @@ fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(SharedString,
     let Some(top) = rows.next() else { return Vec::new() };
     let rest: Vec<Entry> = rows.collect();
     let mut out: Vec<(SharedString, Vec<Entry>)> = vec![("Top hit".into(), vec![top])];
-    const ORDER: [(&str, &str); 13] = [
-        ("Ask", "Ask"), ("Copy", "Calculator"), ("Application", "Applications"), ("Game", "Games"),
-        ("LLM", "Commands"), ("Arke", "Commands"), ("System", "Commands"), ("Mode", "Commands"),
-        ("PhoneBox", "PhoneBox"), ("Project", "Projects"), ("Folder", "Files"), ("File", "Files"), ("Web", "Web"),
+    const ORDER: [(&str, &str); 17] = [
+        ("Update", "Update"),
+        ("Ask", "Ask"),
+        ("Copy", "Calculator"),
+        ("Application", "Applications"),
+        ("Game", "Games"),
+        ("LLM", "Commands"),
+        ("Arke", "Commands"),
+        ("System", "Commands"),
+        ("Mode", "Commands"),
+        ("PhoneBox", "PhoneBox"),
+        ("Project", "Projects"),
+        ("Tab", "Arke"),
+        ("Remote", "Arke"),
+        ("Archive", "Files"),
+        ("Folder", "Files"),
+        ("File", "Files"),
+        ("Web", "Web"),
     ];
     for (tag, title) in ORDER {
         let group: Vec<Entry> = rest.iter().filter(|e| kind(e).0 == tag).cloned().collect();
@@ -438,12 +439,25 @@ fn apply_theme(cx: &mut App) {
     t.radius_lg = px(12.);
 }
 
-fn kbd(key: &'static str, cx: &App) -> gpui::Div {
-    div().px_1p5().rounded(px(4.)).bg(hsla(0., 0., 1., 0.08)).text_color(cx.theme().foreground).child(key)
+fn kbd(key: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    div()
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(hsla(0., 0., 1., 0.08))
+        .text_color(cx.theme().foreground)
+        .child(key.into())
 }
 
-fn hint(label: &'static str, key: &'static str, cx: &App) -> gpui::Div {
-    div().flex().items_center().gap_1p5().child(label).child(kbd(key, cx))
+fn hint(label: impl Into<SharedString>, key: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    div().flex().items_center().gap_1p5().child(label.into()).child(kbd(key, cx))
+}
+
+fn short_hint_label(label: &str) -> SharedString {
+    if label.chars().count() > 18 {
+        format!("{}…", label.chars().take(17).collect::<String>()).into()
+    } else {
+        label.to_string().into()
+    }
 }
 
 /// How well `words` match `q`: 2 when a word starts with it, 1 when it's inside, 0 otherwise.
@@ -465,7 +479,11 @@ fn emoji_rows(q: &str) -> (Vec<Entry>, Vec<Entry>) {
         .collect();
     let mut emoji: Vec<(u8, Entry)> = extras::emoji()
         .map(|(e, name, code)| {
-            let score = if q.is_empty() { 1 } else { word_score(name, q).max(code.iter().map(|c| word_score(c, q)).max().unwrap_or(0)) };
+            let score = if q.is_empty() {
+                1
+            } else {
+                word_score(name, q).max(code.iter().map(|c| word_score(c, q)).max().unwrap_or(0))
+            };
             (score, (e, name, code))
         })
         .filter(|(s, _)| *s > 0)
@@ -483,13 +501,63 @@ fn emoji_rows(q: &str) -> (Vec<Entry>, Vec<Entry>) {
 
 /// What follows `ps` or `kill` when the query is in processes mode.
 fn ps_query(lower: &str) -> Option<&str> {
-    ["ps", "kill"].iter().find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
+    ["ps", "kill"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
 }
 
 /// One line for a clipboard or snippet row.
 fn one_line(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > 90 { format!("{}…", line.chars().take(90).collect::<String>()) } else { line }
+    if line.chars().count() > 90 {
+        format!("{}…", line.chars().take(90).collect::<String>())
+    } else {
+        line
+    }
+}
+
+struct ActionPanelState {
+    title: SharedString,
+    actions: Vec<actions::ContextAction>,
+    filter: String,
+    selected: usize,
+    armed: Option<usize>,
+    scroll: gpui::ScrollHandle,
+}
+
+impl ActionPanelState {
+    fn new(title: impl Into<SharedString>, actions: Vec<actions::ContextAction>) -> Self {
+        Self {
+            title: title.into(),
+            actions,
+            filter: String::new(),
+            selected: 0,
+            armed: None,
+            scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
+    fn filtered(&self) -> Vec<(usize, &actions::ContextAction)> {
+        let q = self.filter.trim().to_lowercase();
+        self.actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| q.is_empty() || a.label.to_lowercase().contains(&q) || a.section.to_lowercase().contains(&q))
+            .collect()
+    }
+}
+
+struct InspectorState {
+    title: SharedString,
+    body: String,
+    loading: bool,
+    scroll: gpui::ScrollHandle,
+}
+
+struct RenameState {
+    path: PathBuf,
+    input: String,
+    error: Option<String>,
 }
 
 struct Launcher {
@@ -499,7 +567,7 @@ struct Launcher {
     shown: Vec<Entry>,
     groups: Vec<(SharedString, Vec<Entry>)>,
     search: Option<Task<()>>,
-    /// The restart/shut down/sign out row waiting for its second Enter.
+    /// The restart/shut down/sign out/process row waiting for its second Enter.
     armed: Option<SharedString>,
     /// The chat with the local LLM, once a `?` question has been asked.
     chat: Option<Arc<std::sync::Mutex<integrations::Chat>>>,
@@ -509,6 +577,18 @@ struct Launcher {
     shots: Option<Vec<PathBuf>>,
     shot_sel: usize,
     shots_scroll: gpui::ScrollHandle,
+    /// Arke v0.14.0 active selection and open tabs snapshot.
+    arke_state: arke::ArkeState,
+    /// Contextual Action Panel overlay (`Ctrl+K` / `Alt+Enter` / right-click).
+    action_panel: Option<ActionPanelState>,
+    /// Inline Argus process detail inspector.
+    inspector: Option<InspectorState>,
+    /// Inline file/folder rename prompt.
+    rename_prompt: Option<RenameState>,
+    /// Restore selection after `ps` auto-refresh.
+    pending_select: Option<IndexPath>,
+    /// True while waiting for the first Argus reply in `ps` mode.
+    ps_loading: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
 }
@@ -528,18 +608,78 @@ impl Launcher {
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let _ = view.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
         });
-        let mut this = Self { state, query: String::new(), files: Vec::new(), shown: Vec::new(), groups: Vec::new(), search: None, armed: None, chat: None, chat_task: None, chat_scroll: gpui::ScrollHandle::new(), shots: None, shot_sel: 0, shots_scroll: gpui::ScrollHandle::new(), _keys: keys };
+        let mut this = Self {
+            state,
+            query: String::new(),
+            files: Vec::new(),
+            shown: Vec::new(),
+            groups: Vec::new(),
+            search: None,
+            armed: None,
+            chat: None,
+            chat_task: None,
+            chat_scroll: gpui::ScrollHandle::new(),
+            shots: None,
+            shot_sel: 0,
+            shots_scroll: gpui::ScrollHandle::new(),
+            arke_state: arke::ArkeState::default(),
+            action_panel: None,
+            inspector: None,
+            rename_prompt: None,
+            pending_select: None,
+            ps_loading: false,
+            _keys: keys,
+        };
         this.rebuild(cx);
+        // Fetch Arke v0.14.0 state in background so active selection & open tabs appear quickly.
+        cx.spawn(async move |this, cx| {
+            let st = cx.background_executor().spawn(async { arke::state(true) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.arke_state = st;
+                let q = this.query.trim_start().to_lowercase();
+                if q.is_empty() || q.starts_with("arke") {
+                    this.rebuild(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         this
+    }
+
+    fn arke_selection_entries(&self) -> Vec<Entry> {
+        self.arke_state
+            .selection
+            .iter()
+            .take(5)
+            .map(|p| {
+                let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                let detail = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                let target = if p.is_dir() { Target::Folder(p.clone()) } else { Target::Open(p.clone()) };
+                Entry { label: label.into(), detail: detail.into(), target }
+            })
+            .collect()
+    }
+
+    fn arke_tab_entries(&self) -> Vec<Entry> {
+        self.arke_state
+            .tabs
+            .iter()
+            .map(|loc| Entry {
+                label: loc.label().into(),
+                detail: loc.detail().into(),
+                target: Target::ArkeLocation(loc.clone()),
+            })
+            .collect()
     }
 
     fn rebuild(&mut self, cx: &App) {
         let query = self.query.trim_start();
         let lower = query.to_lowercase();
+        let frecency = cx.try_global::<FrecencyState>().map(|f| &f.0);
         self.shots = None;
         if let Some(rest) = lower.strip_prefix("screenshot") {
             let rest = rest.trim_start_matches('s').trim();
-            // shortcut: newest 120 only (thumbnails stay in memory), page or virtualize if people need older ones.
             self.shots = Some(
                 extras::screenshots()
                     .into_iter()
@@ -552,9 +692,66 @@ impl Launcher {
             self.groups.clear();
             return;
         }
-        let mode = if query.is_empty() {
-            Some("Suggestions")
-        } else if lower.starts_with("win") {
+        if query.is_empty() {
+            let sel = self.arke_selection_entries();
+            let modes: Vec<Entry> = cx
+                .global::<Catalog>()
+                .0
+                .iter()
+                .filter(|e| matches!(e.target, Target::Mode(_)))
+                .cloned()
+                .collect();
+            self.shown = Vec::new();
+            self.groups = Vec::new();
+            if let Some(upd) = cx.try_global::<UpdateState>() {
+                if let Some(info) = &upd.available {
+                    let row = Entry {
+                        label: format!("Update Arklight to v{}", info.version).into(),
+                        detail: if upd.installing {
+                            "Downloading & installing…".into()
+                        } else {
+                            "Enter to install · Ctrl+K for notes or skip".into()
+                        },
+                        target: Target::Update(info.clone()),
+                    };
+                    self.shown.push(row.clone());
+                    self.groups.push(("Update".into(), vec![row]));
+                }
+            }
+            if !sel.is_empty() {
+                self.shown.extend(sel.iter().cloned());
+                self.groups.push(("Selected in Arke".into(), sel));
+            }
+            if !modes.is_empty() {
+                self.shown.extend(modes.iter().cloned());
+                self.groups.push(("Suggestions".into(), modes));
+            }
+            return;
+        }
+        if let Some(rest) = lower.strip_prefix("arke").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            let rest = rest.trim();
+            let sel = self.arke_selection_entries();
+            let tabs = self.arke_tab_entries();
+            let filter_vec = |v: Vec<Entry>| {
+                if rest.is_empty() {
+                    v
+                } else {
+                    rank(rest, &v, 30, frecency).into_iter().map(|(e, _)| e).collect()
+                }
+            };
+            let sel = filter_vec(sel);
+            let tabs = filter_vec(tabs);
+            self.shown = sel.iter().chain(&tabs).cloned().collect();
+            self.groups = Vec::new();
+            if !sel.is_empty() {
+                self.groups.push(("Selected in Arke".into(), sel));
+            }
+            if !tabs.is_empty() {
+                self.groups.push(("Open Arke tabs".into(), tabs));
+            }
+            return;
+        }
+        let mode = if lower.starts_with("win") {
             Some("Windows")
         } else if lower.starts_with("clip") {
             Some("Clipboard history")
@@ -573,10 +770,7 @@ impl Launcher {
         } else {
             None
         };
-        self.shown = if query.is_empty() {
-            // Nothing typed yet: offer the modes so they're discoverable.
-            cx.global::<Catalog>().0.iter().filter(|e| matches!(e.target, Target::Mode(_))).cloned().collect()
-        } else if let Some(rest) = lower.strip_prefix("win").filter(|r| r.is_empty() || r.starts_with(' ')) {
+        self.shown = if let Some(rest) = lower.strip_prefix("win").filter(|r| r.is_empty() || r.starts_with(' ')) {
             let windows: Vec<Entry> = extras::open_windows()
                 .into_iter()
                 .map(|(hwnd, title)| Entry {
@@ -585,21 +779,33 @@ impl Launcher {
                     target: Target::Window(hwnd, icons::window_exe(hwnd).unwrap_or_default()),
                 })
                 .collect();
-            if rest.trim().is_empty() { windows } else { rank(rest.trim(), &windows, 30).into_iter().map(|(e, _)| e).collect() }
+            if rest.trim().is_empty() {
+                windows
+            } else {
+                rank(rest.trim(), &windows, 30, frecency).into_iter().map(|(e, _)| e).collect()
+            }
         } else if let Some(rest) = lower.strip_prefix("clip").filter(|r| r.is_empty() || r.starts_with(' ')) {
             let rest = rest.trim();
             cx.global::<ClipHistory>()
                 .0
                 .iter()
-                .filter(|t| rest.is_empty() || t.to_lowercase().contains(rest))
+                .filter(|c| rest.is_empty() || c.text.to_lowercase().contains(rest))
                 .take(50)
-                .map(|t| Entry { label: one_line(t).into(), detail: "Copy".into(), target: Target::Copy(t.clone()) })
+                .map(|c| Entry {
+                    label: one_line(&c.text).into(),
+                    detail: if c.pinned { "Pinned".into() } else { "Enter pastes".into() },
+                    target: Target::ClipboardItem { text: c.text.clone(), pinned: c.pinned },
+                })
                 .collect()
         } else if let Some(q) = query.strip_prefix('?') {
             let q = q.trim();
             let off = integrations::game_mode_on();
             vec![Entry {
-                label: if q.is_empty() { "Type a question after ?".into() } else { format!("Ask Qwen: {q}").into() },
+                label: if q.is_empty() {
+                    "Type a question after ?".into()
+                } else {
+                    format!("Ask Qwen: {q}").into()
+                },
                 detail: if off { "Game mode is on: the LLM is off".into() } else { "Enter to ask".into() },
                 target: Target::Ask(q.to_string()),
             }]
@@ -613,9 +819,18 @@ impl Launcher {
                 target: integrations::notify_target(text.trim()),
             }]
         } else if let Some(rest) = lower.strip_prefix("proj") {
-            let projects: Vec<Entry> =
-                cx.global::<Catalog>().0.iter().filter(|e| matches!(e.target, Target::Project(_))).cloned().collect();
-            if rest.trim().is_empty() { projects } else { rank(rest.trim(), &projects, 30).into_iter().map(|(e, _)| e).collect() }
+            let projects: Vec<Entry> = cx
+                .global::<Catalog>()
+                .0
+                .iter()
+                .filter(|e| matches!(e.target, Target::Project(_)))
+                .cloned()
+                .collect();
+            if rest.trim().is_empty() {
+                projects
+            } else {
+                rank(rest.trim(), &projects, 30, frecency).into_iter().map(|(e, _)| e).collect()
+            }
         } else if let Some(rest) = lower.strip_prefix(':') {
             let (faces, emoji) = emoji_rows(rest.trim());
             self.shown = faces.iter().chain(&emoji).cloned().collect();
@@ -628,27 +843,39 @@ impl Launcher {
         } else if let Some(rest) = query.strip_prefix(';') {
             let snippets: Vec<Entry> = extras::snippets()
                 .into_iter()
-                .map(|(name, text)| Entry { label: format!(";{name}").into(), detail: one_line(&text).into(), target: Target::Copy(text) })
+                .map(|(name, text)| Entry {
+                    label: format!(";{name}").into(),
+                    detail: one_line(&text).into(),
+                    target: Target::Snippet { name, text },
+                })
                 .collect();
-            if rest.trim().is_empty() { snippets } else { rank(rest.trim(), &snippets, 20).into_iter().map(|(e, _)| e).collect() }
+            if rest.trim().is_empty() {
+                snippets
+            } else {
+                rank(rest.trim(), &snippets, 20, frecency).into_iter().map(|(e, _)| e).collect()
+            }
         } else {
             let mut shown = Vec::new();
             if let Some(result) = extras::calc(query) {
-                shown.push(Entry { label: format!("= {result}").into(), detail: "Enter copies the result".into(), target: Target::Copy(result) });
+                shown.push(Entry {
+                    label: format!("= {result}").into(),
+                    detail: "Enter copies the result".into(),
+                    target: Target::Calc { expr: query.trim().to_string(), result },
+                });
             }
-            // Apps and commands, then files; a stable sort by tier lifts exact and prefix matches
-            // of either kind above weaker ones, keeping apps first within a tier.
-            let mut ranked: Vec<(Entry, u8)> = rank(query, &cx.global::<Catalog>().0, 12);
+            let mut ranked: Vec<(Entry, u8)> = rank(query, &cx.global::<Catalog>().0, 12, frecency);
             let direct = ranked.iter().filter(|(_, t)| *t > 0).count();
             let mut fuzzy = 0;
             ranked.retain(|(_, t)| *t > 0 || { fuzzy += 1; fuzzy + direct <= 3 });
             ranked.extend(self.files.iter().map(|f| (f.clone(), tier(&f.label, query))));
             ranked.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
             shown.extend(ranked.into_iter().map(|(e, _)| e));
+            let trimmed = query.trim().to_string();
+            let url = extras::google_url(&trimmed);
             shown.push(Entry {
-                label: format!("Search Google for “{}”", query.trim()).into(),
+                label: format!("Search Google for “{trimmed}”").into(),
                 detail: "Web".into(),
-                target: Target::Url(extras::google_url(query)),
+                target: Target::WebSearch { query: trimmed, url },
             });
             shown
         };
@@ -662,6 +889,245 @@ impl Launcher {
         self.groups = sections(self.shown.clone(), mode);
     }
 
+    fn selected_entry(&self, cx: &App) -> Option<Entry> {
+        self.state.read(cx).selected_index().and_then(|ix| self.entry_at(ix))
+    }
+
+    fn record_frecency(label: &str, cx: &mut App) {
+        let f = &mut cx.global_mut::<FrecencyState>().0;
+        f.record(label);
+        f.save_async();
+    }
+
+    fn open_action_panel_for_current(&mut self, cx: &mut Context<Self>) {
+        if self.chat.is_some() {
+            self.action_panel = Some(ActionPanelState::new("Chat actions", actions::actions_for_chat()));
+            cx.notify();
+            return;
+        }
+        if let Some(path) = self.shots.as_ref().and_then(|s| s.get(self.shot_sel)).cloned() {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Screenshot".into());
+            self.action_panel = Some(ActionPanelState::new(name, actions::actions_for_screenshot(&path)));
+            cx.notify();
+            return;
+        }
+        if let Some(entry) = self.selected_entry(cx) {
+            let acts = actions::actions_for(&entry);
+            self.action_panel = Some(ActionPanelState::new(entry.label.clone(), acts));
+            cx.notify();
+        }
+    }
+
+    fn open_action_panel_for_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let acts = actions::actions_for(&entry);
+        self.action_panel = Some(ActionPanelState::new(entry.label, acts));
+        cx.notify();
+    }
+
+    fn open_action_panel_for_shot(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.shots.as_ref().and_then(|s| s.get(ix)).cloned() {
+            self.shot_sel = ix;
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Screenshot".into());
+            self.action_panel = Some(ActionPanelState::new(name, actions::actions_for_screenshot(&path)));
+            cx.notify();
+        }
+    }
+
+    fn run_action(&mut self, kind: &actions::ActionKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let outcome = actions::execute(kind, cx);
+        match outcome {
+            actions::ActionOutcome::Close => true,
+            actions::ActionOutcome::KeepOpen => false,
+            actions::ActionOutcome::StartChat(q) => {
+                self.action_panel = None;
+                if !q.is_empty() {
+                    self.send(q, window, cx);
+                }
+                false
+            }
+            actions::ActionOutcome::InspectProcess(pid, name) => {
+                self.action_panel = None;
+                self.inspector = Some(InspectorState {
+                    title: format!("{name} (PID {pid})").into(),
+                    body: "Loading process details from Argus…".into(),
+                    loading: true,
+                    scroll: gpui::ScrollHandle::new(),
+                });
+                cx.spawn(async move |this, cx| {
+                    let details = cx
+                        .background_executor()
+                        .spawn(async move { integrations::process_details_text(pid, &name) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(insp) = &mut this.inspector {
+                            insp.body = details;
+                            insp.loading = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::PromptRename(path) => {
+                self.action_panel = None;
+                let current = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.rename_prompt = Some(RenameState { path, input: current, error: None });
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::EnterMode(prefix) => {
+                self.action_panel = None;
+                self.state.update(cx, |state, cx| state.set_query(prefix, window, cx));
+                false
+            }
+            actions::ActionOutcome::TogglePinClipboard(text) => {
+                let pinned = cx.global_mut::<ClipHistory>().toggle_pin(&text);
+                toast(if pinned { "Pinned" } else { "Unpinned" }, cx);
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::DeleteClipboardItem(text) => {
+                cx.global_mut::<ClipHistory>().remove(&text);
+                toast("Deleted from history", cx);
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::ClearClipboardHistory => {
+                cx.global_mut::<ClipHistory>().clear_unpinned();
+                toast("Cleared unpinned history", cx);
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::CopyLastChatAnswer => {
+                if let Some(chat) = &self.chat {
+                    let answer = chat
+                        .lock()
+                        .unwrap()
+                        .turns
+                        .last()
+                        .map(|t| t.answer.clone())
+                        .unwrap_or_default();
+                    if !answer.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(answer));
+                        toast("Copied answer", cx);
+                    }
+                }
+                self.action_panel = None;
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::CopyFullChat => {
+                if let Some(chat) = &self.chat {
+                    let md = chat
+                        .lock()
+                        .unwrap()
+                        .turns
+                        .iter()
+                        .map(|t| format!("**You:** {}\n\n{}", t.question, t.answer))
+                        .collect::<Vec<_>>()
+                        .join("\n\n---\n\n");
+                    if !md.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(md));
+                        toast("Copied full chat", cx);
+                    }
+                }
+                self.action_panel = None;
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::ClearChat => {
+                self.chat = None;
+                self.chat_task = None;
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::InstallUpdate(info) => {
+                if cx.global::<UpdateState>().installing {
+                    return false;
+                }
+                cx.global_mut::<UpdateState>().installing = true;
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                toast(format!("Downloading v{}…", info.version), cx);
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { updater::install_update(&info) })
+                        .await;
+                    let _ = cx.update(|cx| match res {
+                        Ok(()) => cx.quit(),
+                        Err(e) => {
+                            cx.global_mut::<UpdateState>().installing = false;
+                            toast(format!("Update failed: {e}"), cx);
+                            let _ = this.update(cx, |this, cx| {
+                                this.rebuild(cx);
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+                .detach();
+                false
+            }
+            actions::ActionOutcome::ShowInspector { title, body } => {
+                self.action_panel = None;
+                self.inspector = Some(InspectorState {
+                    title,
+                    body,
+                    loading: false,
+                    scroll: gpui::ScrollHandle::new(),
+                });
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::SkipUpdate(version) => {
+                updater::skip_version(&version);
+                cx.global_mut::<UpdateState>().available = None;
+                self.action_panel = None;
+                self.rebuild(cx);
+                cx.notify();
+                toast(format!("Skipped v{version}"), cx);
+                false
+            }
+            actions::ActionOutcome::CheckForUpdates => {
+                self.action_panel = None;
+                toast("Checking for updates…", cx);
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async { updater::check_latest(true) })
+                        .await;
+                    let _ = cx.update(|cx| match res {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            cx.global_mut::<UpdateState>().available = Some(info);
+                            toast(format!("Update v{ver} available"), cx);
+                            let _ = this.update(cx, |this, cx| {
+                                this.rebuild(cx);
+                                cx.notify();
+                            });
+                        }
+                        Ok(None) => toast(format!("Arklight v{} is up to date", updater::CURRENT_VERSION), cx),
+                        Err(e) => toast(format!("Update check failed: {e}"), cx),
+                    });
+                })
+                .detach();
+                false
+            }
+        }
+    }
+
     /// Send `question` to the local LLM as the next chat turn, and clear the input for a follow-up.
     fn send(&mut self, question: String, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.chat.get_or_insert_with(Default::default).clone();
@@ -672,7 +1138,6 @@ impl Launcher {
         std::thread::spawn(move || integrations::ask(question, worker));
         self.state.update(cx, |state, cx| state.set_query("", window, cx));
         self.query.clear();
-        // Redraw a few times a second while tokens arrive, keeping the newest text in view.
         let scroll = self.chat_scroll.clone();
         self.chat_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(80)).await;
@@ -694,11 +1159,190 @@ impl Launcher {
         }
     }
 
-    /// Enter and arrows for the screenshots grid and the chat, Ctrl+Enter for rows.
+    /// All keyboard shortcuts handled before `CommandState` consumes keys.
     fn on_key(&mut self, k: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Inline rename prompt
+        if self.rename_prompt.is_some() {
+            cx.stop_propagation();
+            match k.key.as_str() {
+                "escape" => {
+                    self.rename_prompt = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    let (path, input) = {
+                        let r = self.rename_prompt.as_ref().unwrap();
+                        (r.path.clone(), r.input.clone())
+                    };
+                    match extras::rename_path(&path, &input) {
+                        Ok(dest) => {
+                            let name = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
+                            toast(format!("Renamed to {name}"), cx);
+                            self.rename_prompt = None;
+                            window.remove_window();
+                        }
+                        Err(e) => {
+                            if let Some(r) = &mut self.rename_prompt {
+                                r.error = Some(e);
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+                "backspace" => {
+                    if let Some(r) = &mut self.rename_prompt {
+                        if k.modifiers.control {
+                            r.input.clear();
+                        } else {
+                            r.input.pop();
+                        }
+                        r.error = None;
+                        cx.notify();
+                    }
+                }
+                _ if !k.modifiers.control && !k.modifiers.alt => {
+                    if let Some(ch) = k.key_char.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(r) = &mut self.rename_prompt {
+                            r.input.push_str(ch);
+                            r.error = None;
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Inline Argus process inspector
+        if self.inspector.is_some() {
+            cx.stop_propagation();
+            if k.key == "escape" {
+                self.inspector = None;
+                cx.notify();
+            } else if k.key == "c" && k.modifiers.control {
+                if let Some(insp) = &self.inspector {
+                    cx.write_to_clipboard(ClipboardItem::new_string(insp.body.clone()));
+                    toast("Copied details", cx);
+                }
+            }
+            return;
+        }
+
+        // 3. Contextual Action Panel
+        if self.action_panel.is_some() {
+            cx.stop_propagation();
+            match k.key.as_str() {
+                "escape" => {
+                    self.action_panel = None;
+                    cx.notify();
+                }
+                "up" => {
+                    if let Some(p) = &mut self.action_panel {
+                        p.selected = p.selected.saturating_sub(1);
+                        p.armed = None;
+                        p.scroll.scroll_to_item(p.selected);
+                    }
+                    cx.notify();
+                }
+                "down" => {
+                    if let Some(p) = &mut self.action_panel {
+                        let count = p.filtered().len();
+                        if count > 0 {
+                            p.selected = (p.selected + 1).min(count - 1);
+                            p.armed = None;
+                            p.scroll.scroll_to_item(p.selected);
+                        }
+                    }
+                    cx.notify();
+                }
+                "enter" => {
+                    let chosen = self.action_panel.as_ref().and_then(|p| {
+                        let list = p.filtered();
+                        list.get(p.selected).map(|(orig_ix, a)| (*orig_ix, a.destructive, a.kind.clone()))
+                    });
+                    if let Some((orig_ix, destructive, kind)) = chosen {
+                        if destructive && self.action_panel.as_ref().and_then(|p| p.armed) != Some(orig_ix) {
+                            if let Some(p) = &mut self.action_panel {
+                                p.armed = Some(orig_ix);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if self.run_action(&kind, window, cx) {
+                            window.remove_window();
+                        }
+                    }
+                }
+                "backspace" => {
+                    if let Some(p) = &mut self.action_panel {
+                        if k.modifiers.control {
+                            p.filter.clear();
+                        } else {
+                            p.filter.pop();
+                        }
+                        p.selected = 0;
+                        p.armed = None;
+                    }
+                    cx.notify();
+                }
+                _ if !k.modifiers.control && !k.modifiers.alt => {
+                    if let Some(ch) = k.key_char.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(p) = &mut self.action_panel {
+                            p.filter.push_str(ch);
+                            p.selected = 0;
+                            p.armed = None;
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 4. Open Action Panel (`Ctrl+K` or `Alt+Enter`)
+        if (k.key == "k" && k.modifiers.control) || (k.key == "enter" && k.modifiers.alt) {
+            cx.stop_propagation();
+            self.open_action_panel_for_current(cx);
+            return;
+        }
+
+        // 5. Layered `Esc` dismissal
+        if k.key == "escape" {
+            if self.armed.is_some() {
+                self.armed = None;
+                self.rebuild(cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.chat.is_some() {
+                self.chat = None;
+                self.chat_task = None;
+                self.rebuild(cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // 6. Screenshots grid
         if let Some(count) = self.shots.as_ref().map(|s| s.len()).filter(|n| *n > 0) {
             const COLS: usize = 4;
             let sel = self.shot_sel;
+            if k.key == "enter" && k.modifiers.control {
+                cx.stop_propagation();
+                if let Some(path) = self.shots.as_ref().and_then(|s| s.get(sel)).cloned() {
+                    let acts = actions::actions_for_screenshot(&path);
+                    if let Some(second) = acts.get(1) {
+                        if self.run_action(&second.kind, window, cx) {
+                            window.remove_window();
+                        }
+                    }
+                }
+                return;
+            }
             let next = match k.key.as_str() {
                 "left" => sel.saturating_sub(1),
                 "right" => (sel + 1).min(count - 1),
@@ -716,15 +1360,23 @@ impl Launcher {
             cx.stop_propagation();
             cx.notify();
         } else if self.chat.is_some() && k.key == "enter" {
+            // 7. Chat mode submit
             let question = self.query.trim().to_string();
             if !question.is_empty() {
                 self.send(question, window, cx);
             }
             cx.stop_propagation();
         } else if k.key == "enter" && k.modifiers.control {
-            if let Some(entry) = self.state.read(cx).selected_index().and_then(|ix| self.entry_at(ix)) {
-                reveal(&entry.target, cx);
-                window.remove_window();
+            // 8. List mode quick secondary action (`Ctrl+Enter` = 2nd contextual action)
+            if let Some(entry) = self.selected_entry(cx) {
+                let acts = actions::actions_for(&entry);
+                let chosen = acts.get(1).or_else(|| acts.first());
+                if let Some(act) = chosen {
+                    Self::record_frecency(entry.label.as_ref(), cx);
+                    if self.run_action(&act.kind, window, cx) {
+                        window.remove_window();
+                    }
+                }
             }
             cx.stop_propagation();
         }
@@ -734,33 +1386,55 @@ impl Launcher {
         self.groups.get(ix.section)?.1.get(ix.row).cloned()
     }
 
+    fn find_process_index(&self, pid: u32) -> Option<IndexPath> {
+        for (si, (_, rows)) in self.groups.iter().enumerate() {
+            for (ri, e) in rows.iter().enumerate() {
+                if let Target::Process(p) = &e.target {
+                    if p.pid == pid {
+                        return Some(IndexPath::default().section(si).row(ri));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Enter on a row. Returns whether the window should close.
     fn confirm(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some() {
+            return false;
+        }
         let Some(entry) = self.entry_at(ix) else { return false };
-        match entry.target {
+        match &entry.target {
             Target::Ask(question) if !question.is_empty() => {
-                self.send(question, window, cx);
-                false
+                self.send(question.clone(), window, cx);
+                return false;
             }
-            Target::Ask(_) => false,
+            Target::Ask(_) => return false,
             Target::Mode(prefix) => {
-                self.state.update(cx, |state, cx| state.set_query(prefix, window, cx));
-                false
+                self.state.update(cx, |state, cx| state.set_query(*prefix, window, cx));
+                return false;
             }
-            Target::System(_) | Target::Kill(..)
-                if (matches!(entry.target, Target::Kill(..)) || matches!(&entry.target, Target::System(c) if c.needs_confirm()))
-                    && self.armed.as_ref() != Some(&entry.label) =>
-            {
+            Target::System(c) if c.needs_confirm() && self.armed.as_ref() != Some(&entry.label) => {
                 self.armed = Some(entry.label.clone());
                 self.rebuild(cx);
                 cx.notify();
-                false
+                return false;
             }
-            target => {
-                launch(&target, cx);
-                true
+            Target::Process(_) if self.armed.as_ref() != Some(&entry.label) => {
+                self.armed = Some(entry.label.clone());
+                self.rebuild(cx);
+                cx.notify();
+                return false;
             }
+            _ => {}
         }
+        let acts = actions::actions_for(&entry);
+        if let Some(first) = acts.first() {
+            Self::record_frecency(entry.label.as_ref(), cx);
+            return self.run_action(&first.kind, window, cx);
+        }
+        true
     }
 
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -771,6 +1445,7 @@ impl Launcher {
         }
         self.armed = None;
         self.files.clear();
+        self.ps_loading = ps_query(&query.trim_start().to_lowercase()).is_some();
         self.rebuild(cx);
         cx.notify();
         self.search = None;
@@ -782,12 +1457,29 @@ impl Launcher {
                 let procs = cx.background_executor().spawn(async move { integrations::process_entries(&q) }).await;
                 let still_here = this.update(cx, |this, cx| {
                     let same = this.query == query;
-                    if same {
-                        this.files = procs;
-                        this.rebuild(cx);
-                        cx.notify();
+                    if !same {
+                        return false;
                     }
-                    same
+                    this.ps_loading = false;
+                    // Pause auto-refresh while an overlay or confirmation is active.
+                    if this.action_panel.is_some()
+                        || this.inspector.is_some()
+                        || this.rename_prompt.is_some()
+                        || this.armed.is_some()
+                    {
+                        return true;
+                    }
+                    let selected_pid = this.selected_entry(cx).and_then(|e| match e.target {
+                        Target::Process(p) if p.pid != 0 => Some(p.pid),
+                        _ => None,
+                    });
+                    this.files = procs;
+                    this.rebuild(cx);
+                    if let Some(pid) = selected_pid {
+                        this.pending_select = this.find_process_index(pid);
+                    }
+                    cx.notify();
+                    true
                 });
                 if !matches!(still_here, Ok(true)) {
                     break;
@@ -796,8 +1488,16 @@ impl Launcher {
             }));
             return;
         }
-        let is_mode = lower.starts_with(';') || lower.starts_with(':') || lower.starts_with("screenshot") || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
-            || lower.starts_with('?') || lower.starts_with("notify ") || lower.starts_with("proj");
+        let is_mode = lower.starts_with(';')
+            || lower.starts_with(':')
+            || lower.starts_with("screenshot")
+            || lower.starts_with("win ")
+            || lower == "win"
+            || lower.starts_with("clip")
+            || lower.starts_with("arke")
+            || lower.starts_with('?')
+            || lower.starts_with("notify ")
+            || lower.starts_with("proj");
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
             return;
         }
@@ -806,7 +1506,7 @@ impl Launcher {
             // Wait for a pause in typing: each Arke query starts a process.
             cx.background_executor().timer(Duration::from_millis(120)).await;
             let q = query.clone();
-            let files = cx.background_executor().spawn(async move { arke_search(&q) }).await;
+            let files = cx.background_executor().spawn(async move { arke::search(&q) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.query == query {
                     this.files = files;
@@ -816,10 +1516,255 @@ impl Launcher {
             });
         }));
     }
+
+    fn render_action_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let panel = self.action_panel.as_ref()?;
+        let (fg, muted, primary) = (cx.theme().foreground, cx.theme().muted_foreground, cx.theme().primary);
+        let filtered = panel.filtered();
+        let selected = panel.selected;
+        let armed = panel.armed;
+        let title = panel.title.clone();
+        let filter_display: SharedString = if panel.filter.is_empty() {
+            "Filter actions…".into()
+        } else {
+            panel.filter.clone().into()
+        };
+        let filter_is_empty = panel.filter.is_empty();
+        let scroll = panel.scroll.clone();
+        let view = cx.weak_entity();
+
+        let mut list_items: Vec<gpui::AnyElement> = Vec::new();
+        let mut last_section: Option<&'static str> = None;
+        for (pos, (orig_ix, act)) in filtered.iter().enumerate() {
+            if last_section != Some(act.section) {
+                last_section = Some(act.section);
+                list_items.push(
+                    div()
+                        .px_2p5()
+                        .pt_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(act.section)
+                        .into_any_element(),
+                );
+            }
+            let is_sel = pos == selected;
+            let is_armed = armed == Some(*orig_ix);
+            let danger_color = hsla(0.02, 0.85, 0.65, 1.);
+            let icon_color = if act.destructive { danger_color } else { fg };
+            let text_color = if act.destructive { danger_color } else { fg };
+            let label = if is_armed {
+                SharedString::from("Press Enter again to confirm")
+            } else {
+                act.label.clone()
+            };
+            let kind = act.kind.clone();
+            let destructive = act.destructive;
+            let orig_ix = *orig_ix;
+            let view = view.clone();
+            list_items.push(
+                div()
+                    .id(("act", pos))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .mx_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.bg(hsla(0., 0., 1., 0.1)))
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if destructive && this.action_panel.as_ref().and_then(|p| p.armed) != Some(orig_ix) {
+                                if let Some(p) = &mut this.action_panel {
+                                    p.selected = pos;
+                                    p.armed = Some(orig_ix);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            if this.run_action(&kind, window, cx) {
+                                window.remove_window();
+                            }
+                        });
+                    })
+                    .child(div().flex_none().text_color(icon_color).child(act.icon.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text_color).child(label))
+                    .children(act.detail.clone().map(|d| div().flex_none().text_xs().text_color(muted).child(d)))
+                    .children(act.shortcut.map(|s| div().flex_none().text_xs().child(kbd(s, cx))))
+                    .into_any_element(),
+            );
+        }
+
+        if list_items.is_empty() {
+            list_items.push(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("No matching actions")
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .absolute()
+                .right_3()
+                .bottom(px(46.))
+                .w(px(330.))
+                .max_h(px(340.))
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.12))
+                .bg(hsla(235. / 360., 0.14, 0.10, 0.96))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(hsla(0., 0., 1., 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().font_medium().truncate().text_color(fg).child(title))
+                        .child(div().size(px(6.)).rounded_full().bg(primary)),
+                )
+                .child(
+                    div()
+                        .id("action-panel-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .children(list_items),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(hsla(0., 0., 1., 0.08))
+                        .text_xs()
+                        .text_color(if filter_is_empty { muted } else { fg })
+                        .child(filter_display),
+                ),
+        )
+    }
+
+    fn render_inspector(&self, cx: &App) -> Option<gpui::Div> {
+        let insp = self.inspector.as_ref()?;
+        let (fg, muted, primary) = (cx.theme().foreground, cx.theme().muted_foreground, cx.theme().primary);
+        let scroll = insp.scroll.clone();
+        Some(
+            div()
+                .absolute()
+                .inset_4()
+                .bottom(px(52.))
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.12))
+                .bg(hsla(235. / 360., 0.14, 0.10, 0.97))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(hsla(0., 0., 1., 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_color(primary).child(IconName::Info))
+                                .child(div().text_sm().font_medium().text_color(fg).child(insp.title.clone())),
+                        )
+                        .child(div().text_xs().text_color(muted).child("Ctrl+C copy · Esc back")),
+                )
+                .child(
+                    div()
+                        .id("inspector-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .p_4()
+                        .text_sm()
+                        .text_color(if insp.loading { muted } else { fg })
+                        .child(insp.body.clone()),
+                ),
+        )
+    }
+
+    fn render_rename_prompt(&self, cx: &App) -> Option<gpui::Div> {
+        let rename = self.rename_prompt.as_ref()?;
+        let (fg, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+        let parent = rename.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(120.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(460.))
+                        .p_4()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(hsla(0., 0., 1., 0.14))
+                        .bg(hsla(235. / 360., 0.14, 0.10, 0.98))
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(div().text_sm().font_medium().text_color(fg).child("Rename"))
+                        .child(div().text_xs().truncate().text_color(muted).child(parent))
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(cx.theme().primary)
+                                .bg(hsla(0., 0., 1., 0.05))
+                                .text_sm()
+                                .text_color(fg)
+                                .child(rename.input.clone()),
+                        )
+                        .children(rename.error.clone().map(|e| {
+                            div().text_xs().text_color(hsla(0.02, 0.85, 0.65, 1.)).child(e)
+                        }))
+                        .child(div().text_xs().text_color(muted).child("Enter to rename · Esc to cancel")),
+                ),
+        )
+    }
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Restore selection after `ps` auto-refresh.
+        if let Some(ix) = self.pending_select.take() {
+            self.state.update(cx, |s, cx| s.set_selected_index(Some(ix), window, cx));
+        }
+
         let (muted, fg) = (cx.theme().muted_foreground, cx.theme().foreground);
         let cache = cx.global::<IconCache>();
         let missing: Vec<String> = self
@@ -829,13 +1774,20 @@ impl Render for Launcher {
             .filter(|k| !cache.tried.contains(k))
             .collect();
         let icon_of = |e: &Entry| icon_key(&e.target).and_then(|k| cache.loaded.get(&k).cloned());
-        let rows: Vec<Vec<(Entry, Option<Arc<RenderImage>>)>> =
-            self.groups.iter().map(|(_, g)| g.iter().map(|e| (e.clone(), icon_of(e))).collect()).collect();
+        let rows: Vec<Vec<(Entry, Option<Arc<RenderImage>>)>> = self
+            .groups
+            .iter()
+            .map(|(_, g)| g.iter().map(|e| (e.clone(), icon_of(e))).collect())
+            .collect();
         load_icons(missing, cx.weak_entity(), cx);
+
+        let view_for_rc = cx.weak_entity();
         let row = move |(e, real): &(Entry, Option<Arc<RenderImage>>)| {
             let real = real.clone();
+            let entry_rc = e.clone();
+            let view_rc = view_for_rc.clone();
             let art = match &e.target {
-                Target::Game(_, Some(p)) if p.extension().is_some_and(|x| x == "jpg") => Some(p.clone()),
+                Target::Game(g) => g.icon.as_ref().filter(|p| p.extension().is_some_and(|x| x == "jpg")).cloned(),
                 _ => None,
             };
             let (tag, icon, tint) = kind(e);
@@ -845,6 +1797,8 @@ impl Render for Launcher {
             }
             let armed = detail.as_ref() == "Press Enter again to confirm";
             CommandItem::new().label(e.label.clone()).child(move |_, _| {
+                let entry_rc = entry_rc.clone();
+                let view_rc = view_rc.clone();
                 div()
                     .flex()
                     .items_center()
@@ -852,6 +1806,10 @@ impl Render for Launcher {
                     .w_full()
                     .min_w_0()
                     .py_0p5()
+                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        let entry = entry_rc.clone();
+                        let _ = view_rc.update(cx, |this, cx| this.open_action_panel_for_entry(entry, cx));
+                    })
                     .child(match (real.clone(), art.clone()) {
                         (_, Some(path)) => div()
                             .flex_none()
@@ -861,23 +1819,23 @@ impl Render for Launcher {
                             .justify_center()
                             .child(img(path).size(px(24.)).rounded(px(5.))),
                         (real, None) => match real {
-                        Some(image) => div()
-                            .flex_none()
-                            .size(px(26.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img(ImageSource::Render(image)).size(px(24.))),
-                        None => div()
-                            .flex_none()
-                            .size(px(26.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(Hsla { a: 0.16, ..tint })
-                            .text_color(tint)
-                            .child(icon.clone()),
+                            Some(image) => div()
+                                .flex_none()
+                                .size(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(img(ImageSource::Render(image)).size(px(24.))),
+                            None => div()
+                                .flex_none()
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(Hsla { a: 0.16, ..tint })
+                                .text_color(tint)
+                                .child(icon.clone()),
                         },
                     })
                     .child(div().flex_none().text_color(fg).font_medium().child(label.clone()))
@@ -893,60 +1851,141 @@ impl Render for Launcher {
                     .child(div().flex_none().text_xs().text_color(muted).child(tag))
             })
         };
-        let (on_query, on_confirm) = (cx.weak_entity(), cx.weak_entity());
+
+        let (on_query, on_confirm, on_select) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        let empty_text: SharedString = if self.ps_loading {
+            "Loading processes from Argus…".into()
+        } else {
+            "No results".into()
+        };
         let mut palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
             .large()
             .max_h(px(372.))
-            .placeholder(if self.chat.is_some() { "Ask a follow-up…" } else { "Search apps, files and commands…" })
-            .empty(|_, _, cx| div().p_6().text_sm().text_color(cx.theme().muted_foreground).child("No results"))
+            .placeholder(if self.chat.is_some() {
+                "Ask a follow-up…"
+            } else {
+                "Search apps, files and commands…"
+            })
+            .empty(move |_, _, cx| div().p_6().text_sm().text_color(cx.theme().muted_foreground).child(empty_text.clone()))
             .on_query(move |q, _, cx| {
                 let _ = on_query.update(cx, |this, cx| this.set_query(q, cx));
             })
+            .on_select(move |_, _, cx| {
+                let _ = on_select.update(cx, |_, cx| cx.notify());
+            })
             .on_confirm(move |ix, window, cx| {
-                // Launch before closing, so a window switch still comes from the foreground app.
                 let close = on_confirm.update(cx, |this, cx| this.confirm(ix, window, cx));
                 if matches!(close, Ok(true)) {
                     window.remove_window();
                 }
             })
             .on_cancel(|window, _| window.remove_window());
+
+        // Dynamic footer hints from the currently selected item/mode
         let chatting = self.chat.is_some();
-        let footer = {
+        let has_overlay = self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some();
+        let selected_hints: Vec<gpui::Div> = if chatting {
+            vec![hint("Send", "↵", cx)]
+        } else if self.shots.is_some() {
+            vec![hint("Copy", "↵", cx), hint("Paste", "Ctrl ↵", cx)]
+        } else if let Some(entry) = self.selected_entry(cx) {
+            let acts = actions::actions_for(&entry);
+            let mut h = Vec::new();
+            if let Some(first) = acts.first() {
+                h.push(hint(short_hint_label(first.label.as_ref()), "↵", cx));
+            }
+            if let Some(second) = acts.get(1) {
+                h.push(hint(short_hint_label(second.label.as_ref()), "Ctrl ↵", cx));
+            }
+            h
+        } else {
+            vec![hint("Open", "↵", cx)]
+        };
+
+        let view_for_actions_btn = cx.weak_entity();
+        let actions_pill = div()
+            .id("footer-actions-btn")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+            .on_click(move |_, _, cx| {
+                let _ = view_for_actions_btn.update(cx, |this, cx| {
+                    if this.action_panel.is_some() {
+                        this.action_panel = None;
+                        cx.notify();
+                    } else {
+                        this.open_action_panel_for_current(cx);
+                    }
+                });
+            })
+            .child("Actions")
+            .child(kbd("Ctrl K", cx));
+
+        let esc_label = if has_overlay || chatting || self.armed.is_some() { "Back" } else { "Close" };
+
+        let update_pill = cx.try_global::<UpdateState>().and_then(|u| u.available.clone()).filter(|_| !has_overlay).map(|info| {
+            let view_upd = cx.weak_entity();
+            let ver = info.version.clone();
+            let entry = Entry {
+                label: format!("Update Arklight to v{ver}").into(),
+                detail: String::new().into(),
+                target: Target::Update(info),
+            };
+            div()
+                .id("footer-update-btn")
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .bg(Hsla { a: 0.16, ..cx.theme().primary })
+                .text_color(cx.theme().primary)
+                .hover(|s| s.bg(hsla(232. / 360., 0.9, 0.72, 0.24)))
+                .on_click(move |_, _, cx| {
+                    let e = entry.clone();
+                    let _ = view_upd.update(cx, |this, cx| this.open_action_panel_for_entry(e, cx));
+                })
+                .child(format!("v{ver} available"))
+        });
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(40.))
+            .px_4()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .h(px(40.))
-                    .px_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size(px(8.)).rounded_full().bg(cx.theme().primary))
-                            .child("Arklight"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .children(if chatting {
-                                vec![hint("Send", "↵", cx), hint("New chat", "reopen", cx)]
-                            } else if self.shots.is_some() {
-                                vec![hint("Move", "← → ↑ ↓", cx), hint("Copy", "↵", cx)]
-                            } else {
-                                vec![hint("Open", "↵", cx), hint("Show in Arke", "Ctrl ↵", cx)]
-                            })
-                            .child(hint("Close", "Esc", cx)),
-                    )
-            };
+                    .gap_2()
+                    .child(div().size(px(8.)).rounded_full().bg(cx.theme().primary))
+                    .child("Arklight")
+                    .children(update_pill),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .children(selected_hints)
+                    .child(actions_pill)
+                    .child(hint(esc_label, "Esc", cx)),
+            );
+
         if let Some(chat) = &self.chat {
             let turns = chat.lock().unwrap().turns.clone();
             let scroll = self.chat_scroll.clone();
@@ -966,7 +2005,9 @@ impl Render for Launcher {
                     .children(turns.iter().enumerate().map(|(i, t)| {
                         let status = match (&t.status, t.done, t.answer.is_empty()) {
                             (Some(s), _, _) => Some(s.clone()),
-                            (None, false, true) => Some("Thinking… (the first answer after a while loads the model, up to a minute)".into()),
+                            (None, false, true) => {
+                                Some("Thinking… (the first answer after a while loads the model, up to a minute)".into())
+                            }
                             _ => None,
                         };
                         div()
@@ -998,8 +2039,10 @@ impl Render for Launcher {
             let thumbs: Vec<Option<Arc<RenderImage>>> = keys.iter().map(|k| cache.loaded.get(k).cloned()).collect();
             load_icons(missing, cx.weak_entity(), cx);
             let (sel, scroll, view) = (self.shot_sel, self.shots_scroll.clone(), cx.weak_entity());
-            let names: Vec<SharedString> =
-                shots.iter().map(|p| p.file_stem().unwrap_or_default().to_string_lossy().to_string().into()).collect();
+            let names: Vec<SharedString> = shots
+                .iter()
+                .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().to_string().into())
+                .collect();
             palette = palette.empty(move |_, _, cx| {
                 let (muted, accent) = (cx.theme().muted_foreground, cx.theme().primary);
                 if names.is_empty() {
@@ -1016,7 +2059,8 @@ impl Render for Launcher {
                         .flex_wrap()
                         .gap_3()
                         .children(thumbs.iter().zip(&names).enumerate().map(|(i, (thumb, name))| {
-                            let view = view.clone();
+                            let view_l = view.clone();
+                            let view_r = view.clone();
                             div()
                                 .id(("shot", i))
                                 .w(px(162.))
@@ -1025,7 +2069,10 @@ impl Render for Launcher {
                                 .gap_1()
                                 .cursor_pointer()
                                 .on_click(move |_, window, cx| {
-                                    let _ = view.update(cx, |this, cx| this.copy_shot(i, window, cx));
+                                    let _ = view_l.update(cx, |this, cx| this.copy_shot(i, window, cx));
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                    let _ = view_r.update(cx, |this, cx| this.open_action_panel_for_shot(i, cx));
                                 })
                                 .child(
                                     div()
@@ -1039,7 +2086,10 @@ impl Render for Launcher {
                                         .items_center()
                                         .justify_center()
                                         .children(thumb.clone().map(|t| {
-                                            gpui::StyledImage::object_fit(img(ImageSource::Render(t)).size_full(), gpui::ObjectFit::Contain)
+                                            gpui::StyledImage::object_fit(
+                                                img(ImageSource::Render(t)).size_full(),
+                                                gpui::ObjectFit::Contain,
+                                            )
                                         })),
                                 )
                                 .child(div().text_xs().truncate().text_color(if i == sel { fg } else { muted }).child(name.clone()))
@@ -1049,9 +2099,30 @@ impl Render for Launcher {
         }
         let groups_to_show = if self.chat.is_some() { 0 } else { self.groups.len() };
         for ((title, _), entries) in self.groups.iter().zip(&rows).take(groups_to_show) {
-            palette = palette.group(CommandGroup::new().label(title.clone()).items(entries.iter().map(row)));
+            palette = palette.group(CommandGroup::new().label(title.clone()).items(entries.iter().map(row.clone())));
         }
+
+        let action_panel_el = self.render_action_panel(cx);
+        let inspector_el = self.render_inspector(cx);
+        let rename_el = self.render_rename_prompt(cx);
+        let backdrop = has_overlay.then(|| {
+            let view_bg = cx.weak_entity();
+            div()
+                .id("overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .on_click(move |_, _, cx| {
+                    let _ = view_bg.update(cx, |this, cx| {
+                        this.action_panel = None;
+                        this.inspector = None;
+                        this.rename_prompt = None;
+                        cx.notify();
+                    });
+                })
+        });
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1060,6 +2131,10 @@ impl Render for Launcher {
             .text_color(fg)
             .child(div().flex_1().min_h_0().child(palette))
             .child(footer)
+            .children(backdrop)
+            .children(inspector_el)
+            .children(rename_el)
+            .children(action_panel_el)
     }
 }
 
@@ -1148,11 +2223,13 @@ fn toggle(cx: &mut App) {
 }
 
 fn main() {
-    // Already running: that copy opens the launcher instead.
-    let Some(show_signal) = extras::single_instance() else { return };
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    // Already running: that copy opens the launcher instead (wait briefly after a self-update relaunch).
+    let Some(show_signal) = extras::single_instance(after_update) else { return };
+    std::thread::spawn(updater::cleanup_old_binary);
     // The desktop shortcut passes --show; the logon shortcut starts quietly.
     let show_now = std::env::args().any(|a| a == "--show");
-    let mut catalog = arke_commands();
+    let mut catalog = arke::commands();
     catalog.extend(system_entries());
 
     // Alt+Space like Raycast; Ctrl+Alt+Space if another launcher already holds it.
@@ -1170,19 +2247,41 @@ fn main() {
             cx.set_global(Catalog(catalog));
             cx.set_global(OpenWindow::default());
             cx.set_global(ClipHistory::default());
+            cx.set_global(FrecencyState(extras::Frecency::load()));
+            cx.set_global(UpdateState::default());
             cx.set_global(IconCache::default());
-            // Clipboard history: check for new text a few times a second.
+            if after_update {
+                toast(format!("Updated to Arklight v{}", updater::CURRENT_VERSION), cx);
+            }
+            // Background update check on startup (after 5 s) and once every 24 hours.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                loop {
+                    let found = cx
+                        .background_executor()
+                        .spawn(async { updater::check_latest(false) })
+                        .await;
+                    if let Ok(Some(info)) = found {
+                        let _ = cx.update(|cx| {
+                            cx.global_mut::<UpdateState>().available = Some(info);
+                        });
+                    }
+                    cx.background_executor().timer(Duration::from_secs(86_400)).await;
+                }
+            })
+            .detach();
+            // Clipboard history: skip items password managers mark excluded.
             cx.spawn(async move |cx| loop {
                 cx.background_executor().timer(Duration::from_millis(700)).await;
                 let _ = cx.update(|cx| {
-                    let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
-                    let history = &mut cx.global_mut::<ClipHistory>().0;
-                    if text.trim().is_empty() || history.first() == Some(&text) {
+                    if extras::clipboard_is_excluded() {
                         return;
                     }
-                    history.retain(|t| t != &text);
-                    history.insert(0, text);
-                    history.truncate(200);
+                    let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+                    if text.trim().is_empty() {
+                        return;
+                    }
+                    cx.global_mut::<ClipHistory>().insert(text);
                 });
             })
             .detach();
@@ -1266,9 +2365,9 @@ mod tests {
     #[test]
     fn rank_puts_the_best_fuzzy_match_first() {
         let apps = [app("Notepad"), app("Visual Studio Code"), app("Command Prompt")];
-        let top = rank("vscode", &apps, 3);
+        let top = rank("vscode", &apps, 3, None);
         assert_eq!(top[0].0.label.as_ref(), "Visual Studio Code");
-        assert!(rank("zzzz", &apps, 3).is_empty());
+        assert!(rank("zzzz", &apps, 3, None).is_empty());
     }
 
     #[test]
@@ -1294,7 +2393,7 @@ mod tests {
     #[test]
     fn direct_matches_beat_fuzzy_ones() {
         let apps = [app("Quit Arklight"), app("Arke"), app("Spotify")];
-        let top = rank("ark", &apps, 3);
+        let top = rank("ark", &apps, 3, None);
         assert_eq!(top[0].0.label.as_ref(), "Arke");
         assert_eq!(tier("Quit Arklight", "arklight"), 1);
         assert_eq!(tier("arklight", "arklight"), 3);
@@ -1314,4 +2413,3 @@ mod tests {
         assert!(installed_apps().iter().any(|a| a.label.as_ref() == "Spotify"));
     }
 }
-

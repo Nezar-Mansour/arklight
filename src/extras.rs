@@ -1,6 +1,10 @@
 //! The Raycast basics: calculator, open windows, system commands, snippets, web search.
 
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};
 use windows::Win32::{
@@ -12,17 +16,21 @@ use windows::Win32::{
     UI::{
         Shell::SHEmptyRecycleBinW,
         WindowsAndMessaging::{
-            BringWindowToTop, EnumWindows, GW_OWNER, GetForegroundWindow, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
-            ShowWindow, WS_EX_TOOLWINDOW, FindWindowW, GWL_STYLE, PostMessageW, SetWindowLongW, WM_KEYDOWN, WM_KEYUP, WS_SYSMENU,
+            BringWindowToTop, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow,
+            GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            PostMessageW, SW_RESTORE, SetForegroundWindow, SetWindowLongW, ShowWindow, WM_KEYDOWN, WM_KEYUP,
+            WS_EX_TOOLWINDOW, WS_SYSMENU,
         },
     },
 };
 use windows::core::{BOOL, PCWSTR};
 
-/// `12*7.5` → `90`. None unless the query is arithmetic, so plain numbers and words stay searches.
+/// `12*7.5` → `90`, `5 km in mi` → `3.1069 mi`. None unless the query is arithmetic or a unit conversion.
 pub fn calc(query: &str) -> Option<String> {
     let q = query.trim();
+    if let Some(conv) = unit_convert(q) {
+        return Some(conv);
+    }
     let has_op = q.chars().any(|c| "+-*/^%(".contains(c));
     if !has_op || !q.chars().any(|c| c.is_ascii_digit()) || q.starts_with('-') && q[1..].parse::<f64>().is_ok() {
         return None;
@@ -31,9 +39,117 @@ pub fn calc(query: &str) -> Option<String> {
     if !v.is_finite() {
         return None;
     }
+    Some(format_num(v))
+}
+
+fn format_num(v: f64) -> String {
     // Round away float noise (0.1+0.2) and drop a trailing ".0".
-    let s = format!("{:.10}", v);
-    Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    let s = if v.abs() >= 1e9 || (v != 0. && v.abs() < 1e-4) {
+        format!("{v:.6}")
+    } else {
+        format!("{v:.4}")
+    };
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+/// Convert `<num> <from> in|to <to>` across length, mass, temperature, data, and time.
+pub fn unit_convert(query: &str) -> Option<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let (lhs, rhs) = q
+        .split_once(" in ")
+        .or_else(|| q.split_once(" to "))?;
+    let lhs = lhs.trim();
+    let to_unit = rhs.trim();
+    let num_end = lhs
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(lhs.len());
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = lhs[..num_end].parse().ok()?;
+    let from_unit = lhs[num_end..].trim();
+    if from_unit.is_empty() || to_unit.is_empty() {
+        return None;
+    }
+
+    // Temperature
+    let temp = |u: &str| match u {
+        "c" | "celsius" | "°c" => Some('c'),
+        "f" | "fahrenheit" | "°f" => Some('f'),
+        "k" | "kelvin" => Some('k'),
+        _ => None,
+    };
+    if let (Some(f), Some(t)) = (temp(from_unit), temp(to_unit)) {
+        let c = match f {
+            'c' => val,
+            'f' => (val - 32.) * 5. / 9.,
+            'k' => val - 273.15,
+            _ => unreachable!(),
+        };
+        let out = match t {
+            'c' => c,
+            'f' => c * 9. / 5. + 32.,
+            'k' => c + 273.15,
+            _ => unreachable!(),
+        };
+        let label = match t {
+            'c' => "°C",
+            'f' => "°F",
+            'k' => "K",
+            _ => unreachable!(),
+        };
+        return Some(format!("{} {label}", format_num(out)));
+    }
+
+    // Linear unit groups: (category, factor_to_base, canonical_label)
+    let linear = |u: &str| -> Option<(&'static str, f64, &'static str)> {
+        match u {
+            // Length (base: meter)
+            "mm" => Some(("len", 0.001, "mm")),
+            "cm" => Some(("len", 0.01, "cm")),
+            "m" | "meter" | "meters" => Some(("len", 1., "m")),
+            "km" | "kilometer" | "kilometers" => Some(("len", 1000., "km")),
+            "in" | "inch" | "inches" => Some(("len", 0.0254, "in")),
+            "ft" | "foot" | "feet" => Some(("len", 0.3048, "ft")),
+            "yd" | "yard" | "yards" => Some(("len", 0.9144, "yd")),
+            "mi" | "mile" | "miles" => Some(("len", 1609.344, "mi")),
+            // Mass (base: gram)
+            "mg" => Some(("mass", 0.001, "mg")),
+            "g" | "gram" | "grams" => Some(("mass", 1., "g")),
+            "kg" | "kilogram" | "kilograms" => Some(("mass", 1000., "kg")),
+            "oz" | "ounce" | "ounces" => Some(("mass", 28.349_523_125, "oz")),
+            "lb" | "lbs" | "pound" | "pounds" => Some(("mass", 453.592_37, "lb")),
+            // Data (base: byte)
+            "b" | "byte" | "bytes" => Some(("data", 1., "B")),
+            "kb" => Some(("data", 1_000., "KB")),
+            "mb" => Some(("data", 1_000_000., "MB")),
+            "gb" => Some(("data", 1_000_000_000., "GB")),
+            "tb" => Some(("data", 1_000_000_000_000., "TB")),
+            "kib" => Some(("data", 1024., "KiB")),
+            "mib" => Some(("data", 1024. * 1024., "MiB")),
+            "gib" => Some(("data", 1024. * 1024. * 1024., "GiB")),
+            "tib" => Some(("data", 1024. * 1024. * 1024. * 1024., "TiB")),
+            // Time (base: second)
+            "ms" => Some(("time", 0.001, "ms")),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(("time", 1., "s")),
+            "min" | "mins" | "minute" | "minutes" => Some(("time", 60., "min")),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(("time", 3600., "h")),
+            "d" | "day" | "days" => Some(("time", 86400., "d")),
+            _ => None,
+        }
+    };
+
+    let (fc, ff, _) = linear(from_unit)?;
+    let (tc, tf, label) = linear(to_unit)?;
+    if fc != tc {
+        return None;
+    }
+    let out = val * ff / tf;
+    Some(format!("{} {label}", format_num(out)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,6 +339,37 @@ pub fn snippets_path() -> Option<PathBuf> {
     snippets_file()
 }
 
+pub fn save_snippet(name: &str, text: &str) -> Result<(), String> {
+    let path = snippets_file().ok_or("No APPDATA folder")?;
+    let clean = name.trim().trim_start_matches(';').to_string();
+    if clean.is_empty() {
+        return Err("Snippet name is empty".into());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut map = match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+    {
+        Some(m) => m,
+        None => serde_json::Map::new(),
+    };
+    map.insert(clean, serde_json::Value::String(text.to_string()));
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+}
+
+pub fn delete_snippet(name: &str) -> Result<(), String> {
+    let path = snippets_file().ok_or("No APPDATA folder")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    map.remove(name.trim().trim_start_matches(';'));
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+}
+
 /// Text faces: (face, words to find it by).
 pub const TEXTMOJI: &[(&str, &str)] = &[
     (r"¯\_(ツ)_/¯", "shrug whatever idk"),
@@ -376,6 +523,43 @@ mod tests {
     fn google_url_encodes() {
         assert_eq!(google_url("c++ & rust"), "https://www.google.com/search?q=c%2B%2B+%26+rust");
     }
+
+    #[test]
+    fn unit_conversions_work_and_ignore_non_conversions() {
+        assert_eq!(calc("5 km in mi").as_deref(), Some("3.1069 mi"));
+        assert_eq!(calc("72 f in c").as_deref(), Some("22.2222 °C"));
+        assert_eq!(calc("0 c to k").as_deref(), Some("273.15 K"));
+        assert_eq!(calc("2048 mib in gib").as_deref(), Some("2 GiB"));
+        assert_eq!(calc("2 h in min").as_deref(), Some("120 min"));
+        assert_eq!(calc("5 km in kg"), None);
+        assert_eq!(calc("open in arke"), None);
+    }
+
+    #[test]
+    fn parses_git_remote_urls() {
+        let ssh = parse_git_config_origin("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Nezar-Mansour/arklight.git\n");
+        assert_eq!(ssh.as_deref(), Some("https://github.com/Nezar-Mansour/arklight"));
+        let https = parse_git_config_origin("[remote \"origin\"]\n\turl = https://github.com/foo/bar.git\n");
+        assert_eq!(https.as_deref(), Some("https://github.com/foo/bar"));
+    }
+
+    #[test]
+    fn validates_rename_names() {
+        let tmp = std::env::temp_dir().join("arklight_rename_test.txt");
+        let _ = std::fs::write(&tmp, "hi");
+        assert!(rename_path(&tmp, "").is_err());
+        assert!(rename_path(&tmp, "a\\b.txt").is_err());
+        assert!(rename_path(&tmp, "..").is_err());
+        let renamed = rename_path(&tmp, "arklight_rename_test_2.txt").unwrap();
+        assert!(renamed.exists());
+        let _ = std::fs::remove_file(&renamed);
+    }
+
+    #[test]
+    fn discovers_open_with_apps_for_txt() {
+        let apps = open_with_apps(Path::new(r"C:\tmp\example.txt"));
+        assert!(!apps.is_empty());
+    }
 }
 
 /// Pictures in the user's Screenshots folder, newest first.
@@ -459,25 +643,785 @@ pub fn copy_image(path: &std::path::Path) -> Option<()> {
 
 /// One Arklight at a time. The first copy gets a "show" signal to watch (Some), and a later launch
 /// (the desktop shortcut, say) fires that signal so the running copy opens the launcher, and gets None.
-pub fn single_instance() -> Option<isize> {
+/// When `wait_for_exit` is true (after a self-update relaunch), retries briefly while the old copy exits.
+pub fn single_instance(wait_for_exit: bool) -> Option<isize> {
     use windows::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, SetEvent},
     };
-    unsafe {
-        let event = CreateEventW(None, false, false, windows::core::w!("Local\\ArklightShow")).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Windows lets only the program you just started take focus: pass that on to the running copy.
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
-            let _ = SetEvent(event);
-            return None;
+    let attempts = if wait_for_exit { 50 } else { 1 };
+    for _ in 0..attempts {
+        unsafe {
+            let event = CreateEventW(None, false, false, windows::core::w!("Local\\ArklightShow")).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if wait_for_exit {
+                    let _ = CloseHandle(event);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                // Windows lets only the program you just started take focus: pass that on to the running copy.
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+                return None;
+            }
+            return Some(event.0 as isize);
         }
-        Some(event.0 as isize)
     }
+    None
 }
 
 /// Whether another launch asked this copy to show itself since the last check.
 pub fn show_requested(event: isize) -> bool {
     use windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0}, System::Threading::WaitForSingleObject};
     unsafe { WaitForSingleObject(HANDLE(event as _), 0) == WAIT_OBJECT_0 }
+}
+
+// ---------- Open With & app discovery ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppHandler {
+    pub name: String,
+    pub exe: PathBuf,
+    pub extra_args: Vec<String>,
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn first_existing(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find(|p| p.exists()).cloned()
+}
+
+/// Installed code/text editors, cached once per run.
+pub fn detected_editors() -> Vec<AppHandler> {
+    static EDITORS: OnceLock<Vec<AppHandler>> = OnceLock::new();
+    EDITORS
+        .get_or_init(|| {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+            let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+            let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_default();
+            let mut out = Vec::new();
+            let mut add = |name: &str, exe: Option<PathBuf>| {
+                if let Some(exe) = exe {
+                    out.push(AppHandler { name: name.into(), exe, extra_args: Vec::new() });
+                }
+            };
+            add(
+                "VS Code",
+                find_in_path("code.cmd").or_else(|| {
+                    first_existing(&[
+                        local.join(r"Programs\Microsoft VS Code\Code.exe"),
+                        pf.join(r"Microsoft VS Code\Code.exe"),
+                    ])
+                }),
+            );
+            add(
+                "Cursor",
+                find_in_path("cursor.cmd").or_else(|| {
+                    first_existing(&[local.join(r"Programs\cursor\Cursor.exe")])
+                }),
+            );
+            add(
+                "Zed",
+                first_existing(&[local.join(r"Programs\Zed\Zed.exe")]),
+            );
+            add(
+                "Notepad++",
+                first_existing(&[
+                    pf.join(r"Notepad++\notepad++.exe"),
+                    pf86.join(r"Notepad++\notepad++.exe"),
+                ]),
+            );
+            add(
+                "Sublime Text",
+                first_existing(&[pf.join(r"Sublime Text\sublime_text.exe")]),
+            );
+            if let Some(windir) = std::env::var_os("WINDIR").map(PathBuf::from) {
+                let notepad = windir.join("notepad.exe");
+                if notepad.exists() {
+                    out.push(AppHandler { name: "Notepad".into(), exe: notepad, extra_args: Vec::new() });
+                }
+            }
+            out
+        })
+        .clone()
+}
+
+fn detected_browsers() -> Vec<AppHandler> {
+    static BROWSERS: OnceLock<Vec<AppHandler>> = OnceLock::new();
+    BROWSERS
+        .get_or_init(|| {
+            let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+            let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_default();
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+            let mut out = Vec::new();
+            let mut add = |name: &str, exe: Option<PathBuf>| {
+                if let Some(exe) = exe {
+                    out.push(AppHandler { name: name.into(), exe, extra_args: Vec::new() });
+                }
+            };
+            add("Zen", first_existing(&[pf.join(r"Zen Browser\zen.exe"), local.join(r"Programs\Zen Browser\zen.exe")]));
+            add("Chrome", first_existing(&[pf.join(r"Google\Chrome\Application\chrome.exe"), pf86.join(r"Google\Chrome\Application\chrome.exe")]));
+            add("Firefox", first_existing(&[pf.join(r"Mozilla Firefox\firefox.exe")]));
+            add("Edge", first_existing(&[pf86.join(r"Microsoft\Edge\Application\msedge.exe"), pf.join(r"Microsoft\Edge\Application\msedge.exe")]));
+            out
+        })
+        .clone()
+}
+
+pub fn claude_cli_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| find_in_path("claude.exe").is_some() || find_in_path("claude.cmd").is_some())
+}
+
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"))
+}
+
+pub fn is_text_like(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "txt" | "md" | "markdown" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp"
+                | "h" | "hpp" | "cs" | "java" | "kt" | "swift" | "json" | "toml" | "yaml" | "yml"
+                | "xml" | "html" | "css" | "scss" | "sql" | "sh" | "ps1" | "bat" | "cmd" | "log"
+                | "ini" | "cfg" | "conf" | "env" | "csv" | "svg"
+        )
+    })
+}
+
+pub fn is_executable_or_script(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(e.to_ascii_lowercase().as_str(), "exe" | "msi" | "ps1" | "bat" | "cmd")
+    })
+}
+
+fn is_media(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "mp3" | "wav" | "flac" | "ogg" | "m4a")
+    })
+}
+
+fn is_pdf_or_html(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "pdf" | "htm" | "html" | "svg"))
+}
+
+fn reg_read_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    use windows::core::HSTRING;
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), None, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let val_h = value_name.map(HSTRING::from);
+        let val_ptr = val_h.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut buf = vec![0u8; 1024];
+        let mut len = buf.len() as u32;
+        let ok = RegQueryValueExW(hkey, val_ptr, None, Some(&mut kind), Some(buf.as_mut_ptr()), Some(&mut len)).is_ok()
+            && kind == REG_SZ;
+        let _ = RegCloseKey(hkey);
+        if !ok || len < 2 {
+            return None;
+        }
+        let wide: &[u16] = std::slice::from_raw_parts(buf.as_ptr() as *const u16, (len as usize) / 2);
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        Some(String::from_utf16_lossy(&wide[..end]))
+    }
+}
+
+fn reg_value_names(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW};
+    use windows::core::{HSTRING, PWSTR};
+    let mut out = Vec::new();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), None, KEY_READ, &mut hkey).is_err() {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let status = RegEnumValueW(hkey, idx, Some(PWSTR(name_buf.as_mut_ptr())), &mut name_len, None, None, None, None);
+            if status.is_err() {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
+            idx += 1;
+        }
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+fn parse_command_exe(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let p = PathBuf::from(exe_str);
+    p.exists().then_some(p)
+}
+
+fn handler_from_progid(progid: &str) -> Option<AppHandler> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+    let cmd = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"{progid}\shell\open\command"), None)?;
+    let exe = parse_command_exe(&cmd)?;
+    let friendly = reg_read_string(HKEY_CLASSES_ROOT, progid, None)
+        .filter(|s| !s.is_empty() && !s.starts_with('@'))
+        .or_else(|| exe.file_stem().map(|s| s.to_string_lossy().to_string()))?;
+    Some(AppHandler { name: friendly, exe, extra_args: Vec::new() })
+}
+
+/// Registered + type-appropriate installed applications for `path`, deduplicated and capped.
+pub fn open_with_apps(path: &Path) -> Vec<AppHandler> {
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+    let mut out: Vec<AppHandler> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |h: AppHandler| {
+        let key = h.exe.display().to_string().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(h);
+        }
+    };
+
+    // 1. Curated type-appropriate installed apps first so labels are crisp.
+    if is_text_like(path) || is_executable_or_script(path) {
+        for e in detected_editors() {
+            push_unique(e);
+        }
+    }
+    if is_image(path) {
+        if let Some(windir) = std::env::var_os("WINDIR").map(PathBuf::from) {
+            let paint = windir.join(r"System32\mspaint.exe");
+            if paint.exists() {
+                push_unique(AppHandler { name: "Paint".into(), exe: paint, extra_args: Vec::new() });
+            }
+        }
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+        if let Some(gimp) = first_existing(&[pf.join(r"GIMP 2\bin\gimp-2.10.exe"), pf.join(r"GIMP 3\bin\gimp-3.exe")]) {
+            push_unique(AppHandler { name: "GIMP".into(), exe: gimp, extra_args: Vec::new() });
+        }
+        for b in detected_browsers().into_iter().take(2) {
+            push_unique(b);
+        }
+    }
+    if is_media(path) {
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+        let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_default();
+        if let Some(vlc) = first_existing(&[pf.join(r"VideoLAN\VLC\vlc.exe"), pf86.join(r"VideoLAN\VLC\vlc.exe")]) {
+            push_unique(AppHandler { name: "VLC".into(), exe: vlc, extra_args: Vec::new() });
+        }
+        if let Some(mpv) = find_in_path("mpv.exe") {
+            push_unique(AppHandler { name: "mpv".into(), exe: mpv, extra_args: Vec::new() });
+        }
+    }
+    if is_pdf_or_html(path) {
+        for b in detected_browsers() {
+            push_unique(b);
+        }
+    }
+    if crate::arke::is_archive(path) {
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+        if let Some(z) = first_existing(&[pf.join(r"7-Zip\7zFM.exe")]) {
+            push_unique(AppHandler { name: "7-Zip".into(), exe: z, extra_args: Vec::new() });
+        }
+        if let Some(r) = first_existing(&[pf.join(r"WinRAR\WinRAR.exe")]) {
+            push_unique(AppHandler { name: "WinRAR".into(), exe: r, extra_args: Vec::new() });
+        }
+    }
+
+    // 2. Windows Registry OpenWithProgids / OpenWithList for the extension.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+        for key in [
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{dot_ext}\OpenWithProgids"),
+        ] {
+            for progid in reg_value_names(HKEY_CURRENT_USER, &key) {
+                if let Some(h) = handler_from_progid(&progid) {
+                    push_unique(h);
+                }
+            }
+        }
+        for progid in reg_value_names(HKEY_CLASSES_ROOT, &format!(r"{dot_ext}\OpenWithProgids")) {
+            if let Some(h) = handler_from_progid(&progid) {
+                push_unique(h);
+            }
+        }
+        let ow_list = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{dot_ext}\OpenWithList");
+        for name in reg_value_names(HKEY_CURRENT_USER, &ow_list) {
+            if name.eq_ignore_ascii_case("MRUList") {
+                continue;
+            }
+            if let Some(exe_name) = reg_read_string(HKEY_CURRENT_USER, &ow_list, Some(&name)) {
+                if let Some(cmd) = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"Applications\{exe_name}\shell\open\command"), None) {
+                    if let Some(exe) = parse_command_exe(&cmd) {
+                        let friendly = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"Applications\{exe_name}"), Some("FriendlyAppName"))
+                            .or_else(|| exe.file_stem().map(|s| s.to_string_lossy().to_string()))
+                            .unwrap_or(exe_name);
+                        push_unique(AppHandler { name: friendly, exe, extra_args: Vec::new() });
+                    }
+                }
+            }
+        }
+    }
+
+    out.truncate(8);
+    out
+}
+
+pub fn open_with_app(path: &Path, handler: &AppHandler) {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(&handler.exe);
+    cmd.args(&handler.extra_args).arg(path);
+    if handler
+        .exe
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let _ = cmd.spawn();
+}
+
+pub fn open_with_dialog(path: &Path) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(path)
+        .spawn();
+}
+
+// ---------- File operations ----------
+
+/// Put file paths on the clipboard as `CF_HDROP` so they paste into Arke, Explorer, Discord, etc.
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Option<()> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_HDROP,
+        },
+        UI::Shell::DROPFILES,
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.display().to_string().encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0); // double-NUL terminator
+    let df = DROPFILES {
+        pFiles: size_of::<DROPFILES>() as u32,
+        pt: windows::Win32::Foundation::POINT { x: 0, y: 0 },
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    let mut buf = Vec::with_capacity(size_of::<DROPFILES>() + wide.len() * 2);
+    buf.extend_from_slice(unsafe { std::slice::from_raw_parts(&df as *const _ as *const u8, size_of::<DROPFILES>()) });
+    buf.extend_from_slice(unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) });
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return None;
+        }
+        let _ = EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, buf.len()).ok()?;
+        let ptr = GlobalLock(mem);
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr as *mut u8, buf.len());
+        let _ = GlobalUnlock(mem);
+        let ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(mem.0))).is_ok();
+        let _ = CloseClipboard();
+        ok.then_some(())
+    }
+}
+
+/// Move a file or folder to the Windows Recycle Bin (undoable).
+pub fn trash_path(path: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    let mut from: Vec<u16> = path.display().to_string().encode_utf16().collect();
+    from.push(0);
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else {
+        Err(format!("Couldn't move to Recycle Bin (code {code})"))
+    }
+}
+
+pub fn delete_permanently(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+    } else {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+pub fn rename_path(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Invalid name".into());
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+        return Err("Name cannot contain \\ / or :".into());
+    }
+    let parent = path.parent().ok_or("No parent folder")?;
+    let dest = parent.join(trimmed);
+    if dest.exists() && dest != path {
+        return Err("A file with that name already exists".into());
+    }
+    std::fs::rename(path, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+pub fn show_properties(path: &Path) {
+    use windows::Win32::UI::{
+        Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW},
+        WindowsAndMessaging::SW_SHOW,
+    };
+    use windows::core::HSTRING;
+    let verb = HSTRING::from("properties");
+    let file = HSTRING::from(path.display().to_string());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut info);
+    }
+}
+
+pub fn run_as_admin(path: &Path, args: Option<&str>) -> Result<(), String> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::HSTRING;
+    let verb = HSTRING::from("runas");
+    let file = HSTRING::from(path.display().to_string());
+    let params = args.map(HSTRING::from);
+    let params_ptr = params.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
+    let res = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), params_ptr, PCWSTR::null(), SW_SHOWNORMAL) };
+    if res.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("Windows refused elevation".into())
+    }
+}
+
+/// Extract an archive using Windows' built-in `tar.exe` (libarchive: zip, 7z, rar, tar).
+pub fn extract_archive(path: &Path, to_subfolder: bool) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    let parent = path.parent().ok_or("No parent folder")?;
+    let dest = if to_subfolder {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("extracted");
+        let d = parent.join(stem);
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        d
+    } else {
+        parent.to_path_buf()
+    };
+    let out = std::process::Command::new("tar.exe")
+        .arg("-xf")
+        .arg(path)
+        .arg("-C")
+        .arg(&dest)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(dest)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Compress a file or folder to a sibling `.zip` using Windows' built-in `tar.exe`.
+pub fn compress_to_zip(path: &Path) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    let parent = path.parent().ok_or("No parent folder")?;
+    let name = path.file_name().ok_or("Invalid path")?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("archive");
+    let mut dest = parent.join(format!("{stem}.zip"));
+    let mut i = 2;
+    while dest.exists() {
+        dest = parent.join(format!("{stem} ({i}).zip"));
+        i += 1;
+    }
+    let out = std::process::Command::new("tar.exe")
+        .args(["-a", "-c", "-f"])
+        .arg(&dest)
+        .arg("-C")
+        .arg(parent)
+        .arg(name)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(dest)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+// ---------- Git helpers ----------
+
+pub fn git_remote_url(repo: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(repo.join(r".git\config")).ok()?;
+    parse_git_config_origin(&config)
+}
+
+fn parse_git_config_origin(config: &str) -> Option<String> {
+    let mut in_origin = false;
+    for line in config.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_origin = t.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin {
+            if let Some(rest) = t.strip_prefix("url") {
+                let raw = rest.trim().strip_prefix('=')?.trim();
+                let https = if let Some(ssh) = raw.strip_prefix("git@") {
+                    if let Some((host, path)) = ssh.split_once(':') {
+                        format!("https://{host}/{path}")
+                    } else {
+                        return None;
+                    }
+                } else if raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_string()
+                } else {
+                    return None;
+                };
+                return Some(https.trim_end_matches(".git").to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn git_status_summary(repo: &Path) -> String {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["status", "-sb"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let Ok(out) = out else {
+        return "git not available".into();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let branch = lines
+        .next()
+        .and_then(|l| l.strip_prefix("## "))
+        .unwrap_or("unknown");
+    let dirty = lines.filter(|l| !l.trim().is_empty()).count();
+    if dirty == 0 {
+        format!("{branch} · clean")
+    } else {
+        format!("{branch} · {dirty} changed")
+    }
+}
+
+// ---------- Window management ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowSnap {
+    Left,
+    Right,
+    Center,
+}
+
+pub fn window_pid(hwnd: isize) -> Option<u32> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+pub fn close_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn minimize_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as _), SW_MINIMIZE);
+    }
+}
+
+pub fn toggle_maximize_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE};
+    let h = HWND(hwnd as _);
+    unsafe {
+        let cmd = if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+        let _ = ShowWindow(h, cmd);
+    }
+}
+
+/// Toggle `HWND_TOPMOST` and return the new pinned state.
+pub fn toggle_always_on_top(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
+    let h = HWND(hwnd as _);
+    unsafe {
+        let is_top = (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let insert = if is_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
+        let _ = SetWindowPos(h, Some(insert), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        !is_top
+    }
+}
+
+pub fn snap_window(hwnd: isize, snap: WindowSnap) {
+    use windows::Win32::{
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+        UI::WindowsAndMessaging::{IsZoomed, SWP_NOZORDER, SetWindowPos},
+    };
+    let h = HWND(hwnd as _);
+    unsafe {
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let work = info.rcWork;
+        let w = work.right - work.left;
+        let ht = work.bottom - work.top;
+        let (x, y, cw, ch) = match snap {
+            WindowSnap::Left => (work.left, work.top, w / 2, ht),
+            WindowSnap::Right => (work.left + w / 2, work.top, w / 2, ht),
+            WindowSnap::Center => {
+                let cw = (w * 72) / 100;
+                let ch = (ht * 80) / 100;
+                (work.left + (w - cw) / 2, work.top + (ht - ch) / 2, cw, ch)
+            }
+        };
+        let _ = SetWindowPos(h, None, x, y, cw, ch, SWP_NOZORDER);
+        focus_window(hwnd);
+    }
+}
+
+// ---------- Password-safe clipboard check ----------
+
+/// True when a password manager marked the current clipboard item as excluded from history.
+pub fn clipboard_is_excluded() -> bool {
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    unsafe {
+        let exclude = RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
+        exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok()
+    }
+}
+
+// ---------- Frecency store ----------
+
+fn frecency_file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\frecency.json"))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Default, Clone)]
+pub struct Frecency {
+    entries: HashMap<String, (u32, u64)>,
+}
+
+impl Frecency {
+    pub fn load() -> Self {
+        let Some(path) = frecency_file() else { return Self::default() };
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        let entries = serde_json::from_str::<HashMap<String, (u32, u64)>>(&text).unwrap_or_default();
+        Self { entries }
+    }
+
+    pub fn record(&mut self, key: &str) {
+        let now = unix_now();
+        let entry = self.entries.entry(key.to_lowercase()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+
+    /// Small ranking bonus so frequently/recently picked entries rise within the same match tier.
+    pub fn bonus(&self, key: &str) -> u32 {
+        let Some(&(count, last)) = self.entries.get(&key.to_lowercase()) else {
+            return 0;
+        };
+        let age_days = unix_now().saturating_sub(last) / 86_400;
+        let recency = match age_days {
+            0 => 40,
+            1..=3 => 25,
+            4..=14 => 12,
+            _ => 4,
+        };
+        count.min(20) * 6 + recency
+    }
+
+    pub fn save_async(&self) {
+        let Some(path) = frecency_file() else { return };
+        let snapshot = self.entries.clone();
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let _ = std::fs::write(path, json);
+            }
+        });
+    }
 }
