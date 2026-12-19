@@ -63,6 +63,8 @@ enum Target {
     Project(PathBuf),
     /// Ask the local LLM.
     Ask(String),
+    /// A running process (pid, exe name), listed by Argus: Enter twice ends it.
+    Kill(u32, String),
     Quit,
 }
 
@@ -283,6 +285,9 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Snippets", "Type ; and a name", ";"));
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
+    if integrations::argus_exe().is_some() {
+        entries.push(mode("Processes", "Type ps, ps mem or ps chrome", "ps "));
+    }
     if let Some(path) = extras::snippets_path() {
         entries.push(Entry { label: "Edit snippets".into(), detail: path.display().to_string().into(), target: Target::Open(path) });
     }
@@ -326,6 +331,10 @@ fn launch(target: &Target, cx: &mut App) {
         Target::Window(hwnd, _) => extras::focus_window(hwnd),
         Target::System(cmd) => cmd.run(),
         Target::Mode(_) | Target::Ask(_) => {}
+        Target::Kill(pid, name) => match integrations::kill(pid, &name) {
+            Ok(()) => toast(format!("Ended {name}"), cx),
+            Err(e) => toast(format!("Couldn't end {name}: {e}"), cx),
+        },
         Target::Run(program, args) => {
             let _ = Process::new(program).args(args).creation_flags(CREATE_NO_WINDOW).spawn();
         }
@@ -342,6 +351,11 @@ fn launch(target: &Target, cx: &mut App) {
 fn reveal(target: &Target, cx: &mut App) {
     if let Target::Project(path) = target {
         let _ = Process::new("wt.exe").arg("-d").arg(path).spawn();
+    } else if let Target::Kill(pid, _) = target {
+        // Show the program's file in Arke.
+        if let Some(path) = integrations::process_path(*pid) {
+            launch(&Target::Folder(path), cx);
+        }
     } else if let Target::Paste(text) = target {
         launch(&Target::Copy(text.clone()), cx);
     } else if let Target::Open(path) | Target::Folder(path) = target {
@@ -370,6 +384,7 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::Game(..) => ("Game", IconName::SquareTerminal, tint(10.)),
         Target::Project(_) => ("Project", IconName::Folder, tint(200.)),
         Target::Ask(_) => ("Ask", IconName::Bot, tint(280.)),
+        Target::Kill(..) => ("Process", IconName::Cpu, tint(0.)),
     }
 }
 
@@ -466,6 +481,11 @@ fn emoji_rows(q: &str) -> (Vec<Entry>, Vec<Entry>) {
     (take(faces, if q.is_empty() { 8 } else { 12 }), take(emoji, 60))
 }
 
+/// What follows `ps` or `kill` when the query is in processes mode.
+fn ps_query(lower: &str) -> Option<&str> {
+    ["ps", "kill"].iter().find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
+}
+
 /// One line for a clipboard or snippet row.
 fn one_line(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -548,6 +568,8 @@ impl Launcher {
             Some("PhoneBox")
         } else if lower.starts_with("proj") {
             Some("Projects")
+        } else if ps_query(&lower).is_some() {
+            Some("Processes")
         } else {
             None
         };
@@ -581,6 +603,9 @@ impl Launcher {
                 detail: if off { "Game mode is on: the LLM is off".into() } else { "Enter to ask".into() },
                 target: Target::Ask(q.to_string()),
             }]
+        } else if ps_query(&lower).is_some() {
+            // Filled in by set_query from Argus, and refreshed while the mode is open.
+            self.files.clone()
         } else if let Some(text) = query.strip_prefix("notify ").or_else(|| query.strip_prefix("Notify ")) {
             vec![Entry {
                 label: format!("Send to phone: {}", text.trim()).into(),
@@ -722,7 +747,10 @@ impl Launcher {
                 self.state.update(cx, |state, cx| state.set_query(prefix, window, cx));
                 false
             }
-            Target::System(cmd) if cmd.needs_confirm() && self.armed.as_ref() != Some(&entry.label) => {
+            Target::System(_) | Target::Kill(..)
+                if (matches!(entry.target, Target::Kill(..)) || matches!(&entry.target, Target::System(c) if c.needs_confirm()))
+                    && self.armed.as_ref() != Some(&entry.label) =>
+            {
                 self.armed = Some(entry.label.clone());
                 self.rebuild(cx);
                 cx.notify();
@@ -747,6 +775,27 @@ impl Launcher {
         cx.notify();
         self.search = None;
         let lower = query.trim_start().to_lowercase();
+        if let Some(rest) = ps_query(&lower) {
+            let (rest, query) = (rest.to_string(), query.to_string());
+            self.search = Some(cx.spawn(async move |this, cx| loop {
+                let q = rest.clone();
+                let procs = cx.background_executor().spawn(async move { integrations::process_entries(&q) }).await;
+                let still_here = this.update(cx, |this, cx| {
+                    let same = this.query == query;
+                    if same {
+                        this.files = procs;
+                        this.rebuild(cx);
+                        cx.notify();
+                    }
+                    same
+                });
+                if !matches!(still_here, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }));
+            return;
+        }
         let is_mode = lower.starts_with(';') || lower.starts_with(':') || lower.starts_with("screenshot") || lower.starts_with("win ") || lower == "win" || lower.starts_with("clip")
             || lower.starts_with('?') || lower.starts_with("notify ") || lower.starts_with("proj");
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
@@ -1015,7 +1064,7 @@ impl Render for Launcher {
 }
 
 /// A small "Copied" note near the bottom of the screen that fades after a second.
-struct Toast(&'static str);
+struct Toast(SharedString);
 
 impl Render for Toast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1029,14 +1078,15 @@ impl Render for Toast {
             .text_sm()
             .text_color(cx.theme().foreground)
             .child(div().text_color(cx.theme().primary).child(IconName::Check))
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
-fn toast(text: &'static str, cx: &mut App) {
+fn toast(text: impl Into<SharedString>, cx: &mut App) {
+    let text: SharedString = text.into();
     let Some(display) = cx.primary_display() else { return };
     let screen = display.bounds();
-    let size = size(px(210.), px(44.));
+    let size = size(px((90. + 7.5 * text.chars().count() as f32).clamp(210., 620.)), px(44.));
     let origin = gpui::point(screen.center().x - size.width / 2., screen.bottom() - px(150.));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
@@ -1203,6 +1253,15 @@ mod tests {
         let top = rank("vscode", &apps, 3);
         assert_eq!(top[0].0.label.as_ref(), "Visual Studio Code");
         assert!(rank("zzzz", &apps, 3).is_empty());
+    }
+
+    #[test]
+    fn ps_and_kill_start_processes_mode() {
+        assert_eq!(ps_query("ps"), Some(""));
+        assert_eq!(ps_query("ps mem chrome"), Some(" mem chrome"));
+        assert_eq!(ps_query("kill discord"), Some(" discord"));
+        assert_eq!(ps_query("pstools"), None);
+        assert_eq!(ps_query("killer"), None);
     }
 
     #[test]

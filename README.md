@@ -12,6 +12,7 @@ It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file 
 - **`;`** snippets from `%APPDATA%\arklight\snippets.json`
 - **`:`** emoji and textmoji: type a word (`:shrug`, `:fire`), Enter pastes it into the app you were in, Ctrl+Enter only copies
 - **`screenshots`** shows your Screenshots folder as a grid: arrows or scroll to browse, Enter or a click copies the picture
+- **`ps`** (or `kill`) lists running processes from [Argus](https://github.com/Ray-lea/Argus) with live CPU, RAM and GPU: `ps mem`, `ps gpu`, `ps chrome` to sort or search. Enter twice ends a process, Ctrl+Enter shows its program in Arke. Needs Argus running with Settings → AI access → Allow AI client access turned on
 - **Games**: your Steam and Epic games, launched directly
 - **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there
 - **Spotify**: play/pause, next, previous

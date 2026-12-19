@@ -514,6 +514,40 @@ mod tests {
         assert_eq!(today().len(), 10);
     }
 
+    /// Needs Argus running with AI access on.
+    #[test]
+    #[ignore]
+    fn lists_processes_from_running_argus() {
+        let rows = process_entries("mem");
+        assert!(rows[0].label.starts_with("CPU "), "{:?}", rows[0]);
+        assert!(rows.len() > 5 && matches!(rows[1].target, Target::Kill(..)));
+        eprintln!("{}\n{} | {}", rows[0].label, rows[1].label, rows[1].detail);
+        let Target::Kill(pid, _) = rows[1].target else { unreachable!() };
+        assert!(process_path(pid).is_some());
+    }
+
+    #[test]
+    fn parses_argus_processes() {
+        let list = json!({"processes": [
+            {"pid": 42, "name": "chrome.exe", "cpuPercent": 12.34, "memoryMiB": 2048.0, "gpuPercent": 5.0},
+            {"pid": 7, "name": "idle.exe", "cpuPercent": 0.0, "memoryMiB": 3.0, "gpuPercent": 0.2, "flags": ["elevated"]},
+            {"name": "no pid"}
+        ]});
+        let rows = parse_processes(&list);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target, Target::Kill(42, "chrome.exe".into()));
+        assert_eq!(rows[0].detail.as_ref(), "12.3% CPU · 2.0 GB · 5% GPU · PID 42");
+        assert_eq!(rows[1].detail.as_ref(), "0.0% CPU · 3 MB · PID 7 · admin");
+    }
+
+    #[test]
+    fn ends_a_process_only_if_the_name_still_matches() {
+        let mut child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(kill(child.id(), "notepad.exe").is_err());
+        assert_eq!(kill(child.id(), "PING.EXE"), Ok(()));
+        assert!(!child.wait().unwrap().success());
+    }
+
     #[test]
     fn maps_phonebox_shortcuts_and_pages() {
         let config = json!({
@@ -547,5 +581,166 @@ mod live {
         let page = super::fetch_page("https://www.rust-lang.org/");
         println!("{}", &page[..page.len().min(300)]);
         assert!(page.contains("Rust"));
+    }
+}
+
+// ---------- Argus task manager ----------
+
+/// argus.exe from the installer (per machine or per user), if Argus is installed.
+pub fn argus_exe() -> Option<PathBuf> {
+    ["ProgramFiles", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|base| [PathBuf::from(&base).join(r"Argus\argus.exe"), PathBuf::from(&base).join(r"Programs\Argus\argus.exe")])
+        .find(|p| p.exists())
+}
+
+/// One read-only query to the running Argus through its MCP bridge (`argus.exe --mcp`, JSON lines on stdio).
+/// Blocking: call off the UI thread.
+pub fn argus(tool: &str, arguments: Value) -> Result<Value, String> {
+    use std::{io::Write, os::windows::process::CommandExt, process::Stdio};
+    let exe = argus_exe().ok_or("Argus isn't installed")?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "arklight", "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
+    ];
+    for r in requests {
+        writeln!(stdin, "{r}").map_err(|e| e.to_string())?;
+    }
+    stdin.flush().map_err(|e| e.to_string())?;
+    // shortcut: no read timeout; the bridge answers or exits at once when Argus is down. Add one if it ever hangs.
+    let reply = BufReader::new(child.stdout.take().ok_or("no stdout")?)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find(|v| v["id"] == 2);
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let reply = reply.ok_or("Argus didn't answer")?;
+    if let Some(message) = reply["error"]["message"].as_str() {
+        return Err(message.to_string());
+    }
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    if reply["result"]["isError"] == true {
+        return Err(text.to_string());
+    }
+    serde_json::from_str(text).map_err(|_| format!("Unexpected answer from Argus: {text}"))
+}
+
+fn mib(v: &Value) -> String {
+    let m = v.as_f64().unwrap_or(0.);
+    if m >= 1024. { format!("{:.1} GB", m / 1024.) } else { format!("{m:.0} MB") }
+}
+
+/// The `ps` mode: a system line, then processes from Argus, heaviest first.
+/// `query` is what follows `ps`: an optional sort word (cpu, mem, gpu, disk, net) and a name filter.
+pub fn process_entries(query: &str) -> Vec<Entry> {
+    let mut words = query.split_whitespace().peekable();
+    let sort = match words.peek().copied() {
+        Some("cpu") => Some("cpu"),
+        Some("mem" | "memory" | "ram") => Some("memory"),
+        Some("gpu") => Some("gpu"),
+        Some("disk") => Some("disk"),
+        Some("net" | "network") => Some("network"),
+        _ => None,
+    };
+    if sort.is_some() {
+        words.next();
+    }
+    let name: String = words.collect::<Vec<_>>().join(" ");
+    let open_argus = || argus_exe().map(|exe| Target::Run(exe.display().to_string(), Vec::new())).unwrap_or(Target::Quit);
+    let mut args = json!({"sortBy": sort.unwrap_or("cpu"), "limit": 40});
+    if !name.is_empty() {
+        args["nameContains"] = json!(name);
+    }
+    let list = match argus("list_processes", args) {
+        Ok(list) => list,
+        Err(e) => {
+            let hint = if e.contains("turned off") {
+                "In Argus: Settings → AI access → turn on Allow AI client access"
+            } else {
+                "Enter opens Argus"
+            };
+            return vec![entry(format!("Argus: {e}"), hint, open_argus())];
+        }
+    };
+    let mut out = Vec::new();
+    if let Ok(o) = argus("get_overview", json!({})) {
+        let gpu = o["gpus"][0]["usagePercent"].as_f64().map(|g| format!(" · GPU {g:.0}%")).unwrap_or_default();
+        out.push(entry(
+            format!(
+                "CPU {:.0}% · RAM {} of {} ({:.0}%){gpu}",
+                o["cpu"]["usagePercent"].as_f64().unwrap_or(0.),
+                mib(&o["memory"]["usedMiB"]),
+                mib(&o["memory"]["totalMiB"]),
+                o["memory"]["usedPercent"].as_f64().unwrap_or(0.),
+            ),
+            "Enter opens Argus",
+            open_argus(),
+        ));
+    }
+    out.extend(parse_processes(&list));
+    out
+}
+
+fn parse_processes(list: &Value) -> Vec<Entry> {
+    let rows = list["processes"].as_array().or_else(|| list.as_array()).cloned().unwrap_or_default();
+    rows.iter()
+        .filter_map(|p| {
+            let pid = p["pid"].as_u64()? as u32;
+            let name = p["name"].as_str()?.to_string();
+            let mut detail = format!("{:.1}% CPU · {}", p["cpuPercent"].as_f64().unwrap_or(0.), mib(&p["memoryMiB"]));
+            if let Some(g) = p["gpuPercent"].as_f64().filter(|g| *g >= 1.) {
+                detail += &format!(" · {g:.0}% GPU");
+            }
+            detail += &format!(" · PID {pid}");
+            // Elevated processes refuse to end unless Arklight itself runs as admin.
+            if p["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == "elevated")) {
+                detail += " · admin";
+            }
+            Some(entry(name.clone(), detail, Target::Kill(pid, name)))
+        })
+        .collect()
+}
+
+/// Where a process's program lives, for "Show in Arke".
+pub fn process_path(pid: u32) -> Option<PathBuf> {
+    let detail = argus("get_process", json!({"pid": pid})).ok()?;
+    let path = detail["path"].as_str().or_else(|| detail["process"]["path"].as_str())?;
+    Some(PathBuf::from(path))
+}
+
+/// End a process, checking first that `pid` still belongs to `name` (PIDs get reused).
+pub fn kill(pid: u32, name: &str) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess},
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .map_err(|_| "Windows says no: it may need admin rights".to_string())?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let same = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
+            && String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().is_some_and(|exe| exe.eq_ignore_ascii_case(name));
+        let result = if !same {
+            Err("it already ended".to_string())
+        } else {
+            TerminateProcess(handle, 1).map_err(|_| "Windows says no: it may need admin rights".to_string())
+        };
+        let _ = CloseHandle(handle);
+        result
     }
 }
