@@ -1148,6 +1148,10 @@ fn toggle(cx: &mut App) {
 }
 
 fn main() {
+    // Already running: that copy opens the launcher instead.
+    let Some(show_signal) = extras::single_instance() else { return };
+    // The desktop shortcut passes --show; the logon shortcut starts quietly.
+    let show_now = std::env::args().any(|a| a == "--show");
     let mut catalog = arke_commands();
     catalog.extend(system_entries());
 
@@ -1184,8 +1188,20 @@ fn main() {
             .detach();
             cx.spawn(async move |cx| {
                 let _keep = hotkeys;
+                if show_now {
+                    let _ = cx.update(toggle);
+                }
                 loop {
                     cx.background_executor().timer(Duration::from_millis(30)).await;
+                    if extras::show_requested(show_signal) {
+                        // Open, never close: launching the app should always bring it up.
+                        let _ = cx.update(|cx| {
+                            let open = cx.global::<OpenWindow>().0.is_some_and(|h| h.update(cx, |_, _, _| ()).is_ok());
+                            if !open {
+                                toggle(cx);
+                            }
+                        });
+                    }
                     while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                         if event.state == HotKeyState::Pressed {
                             extras::close_stray_window_menu();

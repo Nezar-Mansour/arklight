@@ -456,3 +456,28 @@ pub fn copy_image(path: &std::path::Path) -> Option<()> {
         ok.then_some(())
     }
 }
+
+/// One Arklight at a time. The first copy gets a "show" signal to watch (Some), and a later launch
+/// (the desktop shortcut, say) fires that signal so the running copy opens the launcher, and gets None.
+pub fn single_instance() -> Option<isize> {
+    use windows::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::{CreateEventW, SetEvent},
+    };
+    unsafe {
+        let event = CreateEventW(None, false, false, windows::core::w!("Local\\ArklightShow")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Windows lets only the program you just started take focus: pass that on to the running copy.
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+            let _ = SetEvent(event);
+            return None;
+        }
+        Some(event.0 as isize)
+    }
+}
+
+/// Whether another launch asked this copy to show itself since the last check.
+pub fn show_requested(event: isize) -> bool {
+    use windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0}, System::Threading::WaitForSingleObject};
+    unsafe { WaitForSingleObject(HANDLE(event as _), 0) == WAIT_OBJECT_0 }
+}

@@ -18,5 +18,14 @@ $link.TargetPath = $exe
 $link.WorkingDirectory = $dir
 $link.Save()
 
+# Desktop shortcut: opens the launcher (starting Arklight first if it isn't running).
+$desk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Arklight.lnk'))
+$desk.TargetPath = $exe
+$desk.Arguments = '--show'
+$desk.WorkingDirectory = $dir
+$desk.IconLocation = "$exe,0"
+$desk.Description = 'Arklight launcher'
+$desk.Save()
+
 Start-Process $exe
-"Installed $exe, added it to Startup, and started it."
+"Installed $exe, added it to Startup and the desktop, and started it."
