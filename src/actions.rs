@@ -797,6 +797,10 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 .spawn(async move { arke::run_command(&id) })
                 .detach();
         }
+        ActionKind::RunSystem(extras::System::WinKey) => {
+            let on = extras::toggle_win_key();
+            toast(if on { "Windows key now opens Arklight" } else { "Windows key opens Start again" }, cx);
+        }
         ActionKind::RunSystem(cmd) => cmd.run(),
         ActionKind::RunProgram(program, args) => {
             let _ = Process::new(program).args(args).creation_flags(CREATE_NO_WINDOW).spawn();

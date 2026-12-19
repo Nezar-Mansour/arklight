@@ -14,6 +14,7 @@ It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file 
 - **`:`** emoji and textmoji: type a word (`:shrug`, `:fire`), Enter pastes it into the app you were in, Ctrl+Enter only copies
 - **`screenshots`** shows your Screenshots folder as a grid: arrows or scroll to browse, Enter or a click copies, Ctrl+Enter copies & pastes, Ctrl+K / right-click for more
 - **`ps`** (or `kill`) lists running processes from [Argus](https://github.com/Ray-lea/Argus) with live CPU, RAM, GPU and real app icons: `ps mem`, `ps gpu`, `ps group`, `ps chrome` to sort, group or search. Enter twice ends a process, Ctrl+Enter shows its program in Arke, **Ctrl+K** opens Argus, inspects details inline, focuses its window, restarts, changes priority, or ends the tree / all matching / as admin. Needs Argus running with Settings → AI access → Allow AI client access turned on
+- **Windows key**: run "Windows key opens Arklight (on/off)" and a lone Win tap opens Arklight instead of Start. Win shortcuts still work, Ctrl+Esc still opens Start. Off by default
 - **Games**: your Steam and Epic games, launched directly (Ctrl+K opens install folder in Arke, Steam library, store page, or PCGamingWiki)
 - **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there (Ctrl+K adds editors, Claude Code, git status/pull, remote repo)
 - **Spotify**: play/pause, next, previous

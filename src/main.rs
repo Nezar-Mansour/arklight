@@ -2233,6 +2233,7 @@ fn main() {
     catalog.extend(system_entries());
 
     // Alt+Space like Raycast; Ctrl+Alt+Space if another launcher already holds it.
+    extras::start_win_key_hook();
     let hotkeys = GlobalHotKeyManager::new().expect("hotkey manager");
     let _ = hotkeys
         .register(HotKey::new(Some(Modifiers::ALT), Code::Space))
@@ -2300,6 +2301,9 @@ fn main() {
                                 toggle(cx);
                             }
                         });
+                    }
+                    if extras::win_tapped() {
+                        let _ = cx.update(toggle);
                     }
                     while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                         if event.state == HotKeyState::Pressed {

@@ -163,10 +163,11 @@ pub enum System {
     PlayPause,
     NextTrack,
     PrevTrack,
+    WinKey,
 }
 
 impl System {
-    pub const ALL: [(System, &'static str); 9] = [
+    pub const ALL: [(System, &'static str); 10] = [
         (System::Lock, "Lock screen"),
         (System::Sleep, "Sleep"),
         (System::Restart, "Restart"),
@@ -177,6 +178,7 @@ impl System {
         (System::PlayPause, "Spotify: Play/pause"),
         (System::NextTrack, "Spotify: Next track"),
         (System::PrevTrack, "Spotify: Previous track"),
+        (System::WinKey, "Windows key opens Arklight (on/off)"),
     ];
 
     /// Restart, shut down and sign out close everything, so they take a second Enter.
@@ -203,6 +205,9 @@ impl System {
                 System::PlayPause => media_key(VK_MEDIA_PLAY_PAUSE),
                 System::NextTrack => media_key(VK_MEDIA_NEXT_TRACK),
                 System::PrevTrack => media_key(VK_MEDIA_PREV_TRACK),
+                System::WinKey => {
+                    toggle_win_key();
+                }
                 System::EmptyRecycleBin => {
                     let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
                 }
@@ -332,6 +337,89 @@ pub fn snippets() -> Vec<(String, String)> {
     match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
         Ok(map) => map.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+// ---------- Windows key ----------
+
+static WIN_KEY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIN_TAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn win_key_flag() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\win_key.on"))
+}
+
+pub fn win_key_enabled() -> bool {
+    WIN_KEY_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Flips the setting, saves it, and returns the new state.
+pub fn toggle_win_key() -> bool {
+    let on = !win_key_enabled();
+    if let Some(flag) = win_key_flag() {
+        if on {
+            let _ = std::fs::create_dir_all(flag.parent().unwrap());
+            let _ = std::fs::write(&flag, "");
+        } else {
+            let _ = std::fs::remove_file(&flag);
+        }
+    }
+    WIN_KEY_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// Whether the Windows key was tapped on its own since the last check.
+pub fn win_tapped() -> bool {
+    WIN_TAPPED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Watches the keyboard so a lone Windows-key tap opens Arklight instead of Start.
+/// Win+E, Win+D and the rest still work; Ctrl+Esc still opens Start.
+pub fn start_win_key_hook() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, SetWindowsHookExW, WH_KEYBOARD_LL};
+    WIN_KEY_ON.store(win_key_flag().is_some_and(|f| f.exists()), std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(|| unsafe {
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_proc), None, 0).is_err() {
+            return;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+    });
+}
+
+unsafe extern "system" fn win_key_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LWIN, VK_RWIN, keybd_event};
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN, WM_SYSKEYDOWN};
+    static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+    static OTHER: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        if code == HC_ACTION as i32 && win_key_enabled() {
+            let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if (k.flags & LLKHF_INJECTED).0 == 0 {
+                let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
+                let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+                if win && down {
+                    if !WIN_DOWN.swap(true, Relaxed) {
+                        OTHER.store(false, Relaxed);
+                    }
+                } else if win {
+                    if WIN_DOWN.swap(false, Relaxed) && !OTHER.load(Relaxed) {
+                        // A key between Win down and up stops Start from opening. 0xE8 is unassigned.
+                        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        WIN_TAPPED.store(true, Relaxed);
+                    }
+                } else if down && WIN_DOWN.load(Relaxed) {
+                    OTHER.store(true, Relaxed);
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
     }
 }
 
