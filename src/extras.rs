@@ -25,10 +25,10 @@ use windows::Win32::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-/// `12*7.5` → `90`, `5 km in mi` → `3.1069 mi`. None unless the query is arithmetic or a unit conversion.
+/// `12*7.5` → `90`, `5 km in mi` → `3.1069 mi`, `100 usd to egp`. None unless the query is arithmetic or a conversion.
 pub fn calc(query: &str) -> Option<String> {
     let q = query.trim();
-    if let Some(conv) = unit_convert(q) {
+    if let Some(conv) = unit_convert(q).or_else(|| currency_convert(q, &*RATES.read().ok()?)) {
         return Some(conv);
     }
     let has_op = q.chars().any(|c| "+-*/^%(".contains(c));
@@ -56,25 +56,42 @@ fn format_num(v: f64) -> String {
     }
 }
 
-/// Convert `<num> <from> in|to <to>` across length, mass, temperature, data, and time.
+/// `(amount, from, to)` out of `5 km in mi`, `$1,000 to egp` or `usd to egp` (no amount).
+fn parse_conversion(q: &str) -> Option<(Option<f64>, &str, &str)> {
+    // " to " first and the last " in ", because "in" is also inches: `5 in to cm`, `5 in in cm`.
+    let (lhs, to) = q.split_once(" to ").or_else(|| q.rsplit_once(" in "))?;
+    let (amount, from) = parse_amount(lhs)?;
+    let to = to.trim();
+    (!to.is_empty()).then_some((amount, from, to))
+}
+
+/// `5 km` → `(5, "km")`, `$100` → `(100, "$")`, `usd` → `(None, "usd")`.
+fn parse_amount(s: &str) -> Option<(Option<f64>, &str)> {
+    let s = s.trim();
+    let number = s.trim_start_matches(['$', '€', '£']);
+    let symbol = &s[..s.len() - number.len()];
+    let number = number.trim_start();
+    let end = number.find(|c: char| !(c.is_ascii_digit() || ".,-".contains(c))).unwrap_or(number.len());
+    let (digits, rest) = number.split_at(end);
+    let unit = if rest.trim().is_empty() { symbol } else { rest.trim() };
+    if unit.is_empty() {
+        return None;
+    }
+    if digits.is_empty() {
+        return Some((None, unit));
+    }
+    // Commas only as thousands separators: reading `1,5` as 15 would be wrong.
+    if digits.split(',').skip(1).any(|g| g.split('.').next().unwrap_or("").len() != 3) {
+        return None;
+    }
+    Some((Some(digits.replace(',', "").parse().ok()?), unit))
+}
+
+/// Convert `<num> <from> in|to <to>` between units of the same kind.
 pub fn unit_convert(query: &str) -> Option<String> {
-    let q = query.trim().to_ascii_lowercase();
-    let (lhs, rhs) = q
-        .split_once(" in ")
-        .or_else(|| q.split_once(" to "))?;
-    let lhs = lhs.trim();
-    let to_unit = rhs.trim();
-    let num_end = lhs
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
-        .unwrap_or(lhs.len());
-    if num_end == 0 {
-        return None;
-    }
-    let val: f64 = lhs[..num_end].parse().ok()?;
-    let from_unit = lhs[num_end..].trim();
-    if from_unit.is_empty() || to_unit.is_empty() {
-        return None;
-    }
+    let q = query.trim().to_lowercase();
+    let (amount, from_unit, to_unit) = parse_conversion(&q)?;
+    let val = amount?;
 
     // Temperature
     let temp = |u: &str| match u {
@@ -105,44 +122,6 @@ pub fn unit_convert(query: &str) -> Option<String> {
         return Some(format!("{} {label}", format_num(out)));
     }
 
-    // Linear unit groups: (category, factor_to_base, canonical_label)
-    let linear = |u: &str| -> Option<(&'static str, f64, &'static str)> {
-        match u {
-            // Length (base: meter)
-            "mm" => Some(("len", 0.001, "mm")),
-            "cm" => Some(("len", 0.01, "cm")),
-            "m" | "meter" | "meters" => Some(("len", 1., "m")),
-            "km" | "kilometer" | "kilometers" => Some(("len", 1000., "km")),
-            "in" | "inch" | "inches" => Some(("len", 0.0254, "in")),
-            "ft" | "foot" | "feet" => Some(("len", 0.3048, "ft")),
-            "yd" | "yard" | "yards" => Some(("len", 0.9144, "yd")),
-            "mi" | "mile" | "miles" => Some(("len", 1609.344, "mi")),
-            // Mass (base: gram)
-            "mg" => Some(("mass", 0.001, "mg")),
-            "g" | "gram" | "grams" => Some(("mass", 1., "g")),
-            "kg" | "kilogram" | "kilograms" => Some(("mass", 1000., "kg")),
-            "oz" | "ounce" | "ounces" => Some(("mass", 28.349_523_125, "oz")),
-            "lb" | "lbs" | "pound" | "pounds" => Some(("mass", 453.592_37, "lb")),
-            // Data (base: byte)
-            "b" | "byte" | "bytes" => Some(("data", 1., "B")),
-            "kb" => Some(("data", 1_000., "KB")),
-            "mb" => Some(("data", 1_000_000., "MB")),
-            "gb" => Some(("data", 1_000_000_000., "GB")),
-            "tb" => Some(("data", 1_000_000_000_000., "TB")),
-            "kib" => Some(("data", 1024., "KiB")),
-            "mib" => Some(("data", 1024. * 1024., "MiB")),
-            "gib" => Some(("data", 1024. * 1024. * 1024., "GiB")),
-            "tib" => Some(("data", 1024. * 1024. * 1024. * 1024., "TiB")),
-            // Time (base: second)
-            "ms" => Some(("time", 0.001, "ms")),
-            "s" | "sec" | "secs" | "second" | "seconds" => Some(("time", 1., "s")),
-            "min" | "mins" | "minute" | "minutes" => Some(("time", 60., "min")),
-            "h" | "hr" | "hrs" | "hour" | "hours" => Some(("time", 3600., "h")),
-            "d" | "day" | "days" => Some(("time", 86400., "d")),
-            _ => None,
-        }
-    };
-
     let (fc, ff, _) = linear(from_unit)?;
     let (tc, tf, label) = linear(to_unit)?;
     if fc != tc {
@@ -150,6 +129,250 @@ pub fn unit_convert(query: &str) -> Option<String> {
     }
     let out = val * ff / tf;
     Some(format!("{} {label}", format_num(out)))
+}
+
+/// `(kind, factor to the kind's base unit, label)`
+fn linear(u: &str) -> Option<(&'static str, f64, &'static str)> {
+    match u {
+        // Length (base: meter)
+        "mm" => Some(("len", 0.001, "mm")),
+        "cm" => Some(("len", 0.01, "cm")),
+        "m" | "meter" | "meters" => Some(("len", 1., "m")),
+        "km" | "kilometer" | "kilometers" => Some(("len", 1000., "km")),
+        "in" | "inch" | "inches" => Some(("len", 0.0254, "in")),
+        "ft" | "foot" | "feet" => Some(("len", 0.3048, "ft")),
+        "yd" | "yard" | "yards" => Some(("len", 0.9144, "yd")),
+        "mi" | "mile" | "miles" => Some(("len", 1609.344, "mi")),
+        // Mass (base: gram)
+        "mg" => Some(("mass", 0.001, "mg")),
+        "g" | "gram" | "grams" => Some(("mass", 1., "g")),
+        "kg" | "kilogram" | "kilograms" => Some(("mass", 1000., "kg")),
+        "oz" | "ounce" | "ounces" => Some(("mass", 28.349_523_125, "oz")),
+        "lb" | "lbs" | "pound" | "pounds" => Some(("mass", 453.592_37, "lb")),
+        "t" | "ton" | "tons" | "tonne" | "tonnes" => Some(("mass", 1_000_000., "t")),
+        "st" | "stone" => Some(("mass", 6350.293_18, "st")),
+        // Data (base: byte)
+        "b" | "byte" | "bytes" => Some(("data", 1., "B")),
+        "kb" => Some(("data", 1_000., "KB")),
+        "mb" => Some(("data", 1_000_000., "MB")),
+        "gb" => Some(("data", 1_000_000_000., "GB")),
+        "tb" => Some(("data", 1_000_000_000_000., "TB")),
+        "kib" => Some(("data", 1024., "KiB")),
+        "mib" => Some(("data", 1024. * 1024., "MiB")),
+        "gib" => Some(("data", 1024. * 1024. * 1024., "GiB")),
+        "tib" => Some(("data", 1024. * 1024. * 1024. * 1024., "TiB")),
+        // Time (base: second)
+        "ms" => Some(("time", 0.001, "ms")),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(("time", 1., "s")),
+        "min" | "mins" | "minute" | "minutes" => Some(("time", 60., "min")),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(("time", 3600., "h")),
+        "d" | "day" | "days" => Some(("time", 86400., "d")),
+        "w" | "wk" | "week" | "weeks" => Some(("time", 604_800., "weeks")),
+        "month" | "months" => Some(("time", 31_557_600. / 12., "months")),
+        "y" | "yr" | "yrs" | "year" | "years" => Some(("time", 31_557_600., "years")),
+        // Data speed (base: byte per second)
+        "kbps" => Some(("rate", 125., "Kbps")),
+        "mbps" => Some(("rate", 125_000., "Mbps")),
+        "gbps" => Some(("rate", 125_000_000., "Gbps")),
+        "kb/s" => Some(("rate", 1_000., "KB/s")),
+        "mb/s" => Some(("rate", 1_000_000., "MB/s")),
+        "gb/s" => Some(("rate", 1_000_000_000., "GB/s")),
+        // Volume (base: liter; US measures)
+        "ml" | "milliliter" | "milliliters" => Some(("vol", 0.001, "ml")),
+        "l" | "liter" | "liters" | "litre" | "litres" => Some(("vol", 1., "L")),
+        "m3" | "m³" => Some(("vol", 1000., "m³")),
+        "tsp" | "teaspoon" | "teaspoons" => Some(("vol", 0.004_928_921_593_75, "tsp")),
+        "tbsp" | "tablespoon" | "tablespoons" => Some(("vol", 0.014_786_764_781_25, "tbsp")),
+        "floz" | "fl oz" => Some(("vol", 0.029_573_529_562_5, "fl oz")),
+        "cup" | "cups" => Some(("vol", 0.236_588_236_5, "cups")),
+        "pt" | "pint" | "pints" => Some(("vol", 0.473_176_473, "pt")),
+        "qt" | "quart" | "quarts" => Some(("vol", 0.946_352_946, "qt")),
+        "gal" | "gallon" | "gallons" => Some(("vol", 3.785_411_784, "gal")),
+        // Area (base: square meter)
+        "cm2" | "cm²" | "sq cm" => Some(("area", 0.0001, "cm²")),
+        "m2" | "m²" | "sqm" | "sq m" => Some(("area", 1., "m²")),
+        "km2" | "km²" | "sq km" => Some(("area", 1e6, "km²")),
+        "ft2" | "ft²" | "sqft" | "sq ft" => Some(("area", 0.092_903_04, "ft²")),
+        "mi2" | "mi²" | "sq mi" => Some(("area", 2_589_988.110_336, "mi²")),
+        "acre" | "acres" => Some(("area", 4046.856_422_4, "acres")),
+        "ha" | "hectare" | "hectares" => Some(("area", 10_000., "ha")),
+        "feddan" | "feddans" => Some(("area", 4200.833_333, "feddan")),
+        // Speed (base: meter per second)
+        "m/s" => Some(("speed", 1., "m/s")),
+        "kmh" | "km/h" | "kph" => Some(("speed", 1. / 3.6, "km/h")),
+        "mph" | "mi/h" => Some(("speed", 0.447_04, "mph")),
+        "kn" | "knot" | "knots" => Some(("speed", 1852. / 3600., "knots")),
+        // Energy (base: joule)
+        "j" | "joule" | "joules" => Some(("energy", 1., "J")),
+        "kj" => Some(("energy", 1000., "kJ")),
+        "cal" => Some(("energy", 4.184, "cal")),
+        "kcal" | "calories" => Some(("energy", 4184., "kcal")),
+        "wh" => Some(("energy", 3600., "Wh")),
+        "kwh" => Some(("energy", 3_600_000., "kWh")),
+        // Power (base: watt)
+        "watt" | "watts" => Some(("power", 1., "W")),
+        "kw" => Some(("power", 1000., "kW")),
+        "hp" | "horsepower" => Some(("power", 745.699_872, "hp")),
+        // Pressure (base: pascal)
+        "pa" => Some(("press", 1., "Pa")),
+        "kpa" => Some(("press", 1000., "kPa")),
+        "bar" | "bars" => Some(("press", 100_000., "bar")),
+        "psi" => Some(("press", 6894.757_293, "psi")),
+        "atm" => Some(("press", 101_325., "atm")),
+        // Angle (base: degree)
+        "deg" | "degree" | "degrees" => Some(("angle", 1., "°")),
+        "rad" | "radian" | "radians" => Some(("angle", 180. / std::f64::consts::PI, "rad")),
+        _ => None,
+    }
+}
+
+// ---------- currency ----------
+
+#[derive(Default)]
+pub struct Rates {
+    /// Units of each currency per US dollar, by lowercase ISO code.
+    per_usd: HashMap<String, f64>,
+    /// When the rates are from, e.g. `23 Dec 2026`.
+    date: String,
+}
+
+static RATES: std::sync::LazyLock<std::sync::RwLock<Rates>> = std::sync::LazyLock::new(|| {
+    let cached = rates_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_rates(&t));
+    std::sync::RwLock::new(cached.unwrap_or_default())
+});
+
+fn rates_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\rates.json"))
+}
+
+fn parse_rates(json: &str) -> Option<Rates> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let per_usd: HashMap<String, f64> = v["rates"]
+        .as_object()?
+        .iter()
+        .filter_map(|(code, rate)| Some((code.to_lowercase(), rate.as_f64().filter(|r| *r > 0.)?)))
+        .collect();
+    // "Wed, 23 Dec 2026 00:02:31 +0000"
+    let date = v["time_last_update_utc"].as_str()?.get(5..16)?.to_string();
+    (v["base_code"] == "USD" && !per_usd.is_empty()).then_some(Rates { per_usd, date })
+}
+
+/// Downloads today's rates and keeps a copy for when the PC is offline. False if it failed.
+pub fn refresh_rates() -> bool {
+    let Some(text) = ureq::get("https://open.er-api.com/v6/latest/USD")
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+    else {
+        return false;
+    };
+    let Some(rates) = parse_rates(&text) else { return false };
+    if let Some(path) = rates_path() {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(path, text);
+    }
+    if let Ok(mut current) = RATES.write() {
+        *current = rates;
+    }
+    true
+}
+
+fn currency_code(name: &str) -> &str {
+    match name {
+        "$" | "dollar" | "dollars" | "us dollar" | "us dollars" => "usd",
+        "€" | "euro" | "euros" => "eur",
+        "£" | "pound" | "pounds" | "british pounds" | "sterling" => "gbp",
+        "le" | "l.e" | "l.e." | "egyptian pound" | "egyptian pounds" => "egp",
+        "riyal" | "riyals" | "saudi riyal" | "saudi riyals" => "sar",
+        "dirham" | "dirhams" => "aed",
+        "yen" => "jpy",
+        code => code,
+    }
+}
+
+/// `100 usd to egp` → `5382.67 EGP`. Without an amount it converts 1.
+fn currency_convert(query: &str, rates: &Rates) -> Option<String> {
+    let q = query.trim().to_lowercase();
+    let (amount, from, to) = parse_conversion(&q)?;
+    let (from, to) = (currency_code(from), currency_code(to));
+    let out = amount.unwrap_or(1.) / rates.per_usd.get(from)? * rates.per_usd.get(to)?;
+    let number = if out.abs() >= 1. { format!("{out:.2}") } else { format_num(out) };
+    Some(format!("{number} {}", to.to_uppercase()))
+}
+
+/// The unit people usually want when they type only `5 km`.
+fn counterpart(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "mm" | "cm" => "in",
+        "in" => "cm",
+        "m" => "ft",
+        "ft" | "yd" => "m",
+        "km" => "mi",
+        "mi" => "km",
+        "g" => "oz",
+        "oz" => "g",
+        "kg" => "lb",
+        "lb" | "st" => "kg",
+        "ml" => "floz",
+        "tsp" | "tbsp" | "fl oz" | "cups" => "ml",
+        "L" => "gal",
+        "pt" | "qt" | "gal" => "l",
+        "m²" => "ft2",
+        "ft²" | "acres" | "ha" | "feddan" => "m2",
+        "km²" => "mi2",
+        "mi²" => "km2",
+        "km/h" => "mph",
+        "mph" | "m/s" | "knots" => "kmh",
+        "Mbps" => "mb/s",
+        "MB/s" => "mbps",
+        "kJ" => "kcal",
+        "kcal" => "kj",
+        "kW" => "hp",
+        "hp" => "kw",
+        "bar" => "psi",
+        "psi" => "bar",
+        _ => return None,
+    })
+}
+
+/// `5 km` or `100 usd` with no target: the usual other unit, or the main currencies.
+fn guess_conversions(query: &str, rates: &Rates) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let Some((Some(_), unit)) = parse_amount(&q) else { return Vec::new() };
+    let target = match unit {
+        "c" | "°c" | "celsius" => Some("f"),
+        "f" | "°f" | "fahrenheit" => Some("c"),
+        _ => linear(unit).and_then(|(_, _, label)| counterpart(label)),
+    };
+    if let Some(target) = target {
+        return unit_convert(&format!("{q} to {target}")).into_iter().collect();
+    }
+    ["egp", "usd", "eur", "gbp"]
+        .into_iter()
+        .filter(|to| *to != currency_code(unit))
+        .filter_map(|to| currency_convert(&format!("{q} to {to}"), rates))
+        .collect()
+}
+
+/// Calculator rows for a query: `(result, detail)`.
+pub fn calc_rows(query: &str) -> Vec<(String, String)> {
+    // Before taking the lock below: calc takes it too, and nested reads can deadlock with a writer.
+    let exact = calc(query);
+    let Ok(rates) = RATES.read() else { return Vec::new() };
+    let results = exact.map_or_else(|| guess_conversions(query, &rates), |r| vec![r]);
+    results
+        .into_iter()
+        .map(|r| {
+            let money = r.rsplit(' ').next().is_some_and(|u| u.len() == 3 && rates.per_usd.contains_key(&u.to_lowercase()));
+            let detail = if money {
+                format!("Enter copies · ExchangeRate-API, {}", rates.date)
+            } else {
+                "Enter copies the result".into()
+            };
+            (r, detail)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -621,6 +844,41 @@ mod tests {
         assert_eq!(calc("2 h in min").as_deref(), Some("120 min"));
         assert_eq!(calc("5 km in kg"), None);
         assert_eq!(calc("open in arke"), None);
+        assert_eq!(calc("5 in to cm").as_deref(), Some("12.7 cm"));
+        assert_eq!(calc("5 in in cm").as_deref(), Some("12.7 cm"));
+        assert_eq!(calc("1,000 m to km").as_deref(), Some("1 km"));
+        assert_eq!(calc("1,5 m to cm"), None);
+        assert_eq!(calc("100 km/h in mph").as_deref(), Some("62.1371 mph"));
+        assert_eq!(calc("100 mbps to mb/s").as_deref(), Some("12.5 MB/s"));
+        assert_eq!(calc("7 days to die"), None);
+    }
+
+    #[test]
+    fn converts_currencies() {
+        let json = r#"{"base_code":"USD","time_last_update_utc":"Wed, 23 Dec 2026 00:02:31 +0000","rates":{"USD":1,"EGP":50,"EUR":0.8,"GBP":0.5,"BAD":0}}"#;
+        let rates = parse_rates(json).unwrap();
+        assert_eq!(rates.date, "23 Dec 2026");
+        let conv = |q: &str| currency_convert(q, &rates);
+        assert_eq!(conv("100 usd to egp").as_deref(), Some("5000.00 EGP"));
+        assert_eq!(conv("$1,000.50 in EGP").as_deref(), Some("50025.00 EGP"));
+        assert_eq!(conv("100€ to usd").as_deref(), Some("125.00 USD"));
+        assert_eq!(conv("10 pounds to le").as_deref(), Some("1000.00 EGP"));
+        assert_eq!(conv("usd to egp").as_deref(), Some("50.00 EGP"));
+        assert_eq!(conv("1 egp to usd").as_deref(), Some("0.02 USD"));
+        assert_eq!(conv("5 bad to usd"), None);
+        assert_eq!(guess_conversions("$100", &rates), ["5000.00 EGP", "80.00 EUR", "50.00 GBP"]);
+        assert_eq!(guess_conversions("5 km", &rates), ["3.1069 mi"]);
+        assert_eq!(guess_conversions("72f", &rates), ["22.2222 °C"]);
+        assert!(guess_conversions("7 days", &rates).is_empty());
+        assert!(guess_conversions("spotify", &rates).is_empty());
+    }
+
+    #[test]
+    #[ignore = "downloads live rates"]
+    fn downloads_live_rates() {
+        assert!(refresh_rates());
+        println!("{:?}", calc_rows("100 usd"));
+        assert_eq!(calc_rows("100 usd to egp").len(), 1);
     }
 
     #[test]

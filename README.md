@@ -7,7 +7,8 @@ It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file 
 - **Apps**: everything in your Start menu, including Store apps, with their real icons
 - **Files, folders & archives** from Arke's index (and your current Arke selection at the top on empty query). Enter opens them, Ctrl+Enter shows them in Arke, **Ctrl+K** (or **Alt+Enter** / right-click) opens contextual actions including **Open With** per file type, archive browsing (`pack.zip\`) and extraction in Arke 0.14+, copy file, rename, recycle bin, properties, and LLM explain/summarize
 - **`arke`** jumps to your open Arke tabs (folders, archives, FTP/SFTP/WebDAV remotes) and selected items
-- **Calculator & units**: type `12*7+3`, `5 km in mi`, `72 f in c`, or `2048 mib in gib` — Enter copies the result
+- **Calculator**: type `12*7+3`, Enter copies the result
+- **Converter**: currencies (`100 usd to egp`, `$100`) and units (`5 km in mi`, `72 f in c`, `100 mbps to mb/s`): length, weight, temperature, volume, area, speed, time, data, energy, power, pressure and angle. Leave out the target to get the usual one. Daily [rates by Exchange Rate API](https://www.exchangerate-api.com), kept for offline use
 - **`win`** switches between open windows (Ctrl+K adds close, snap left/right/center, always-on-top, minimize/maximize, end process)
 - **`clip`** shows your clipboard history while Arklight runs (skips password-manager excluded items; supports pinning, transforms, save as snippet, delete)
 - **`;`** snippets from `%APPDATA%\arklight\snippets.json`

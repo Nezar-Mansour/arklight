@@ -325,6 +325,7 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Snippets", "Type ; and a name", ";"));
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
+    entries.push(mode("Convert currency & units", "Type 100 usd to egp, or 5 km in mi", "100 usd to egp"));
     if arke::arke_exe().is_some() {
         entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
     }
@@ -856,10 +857,10 @@ impl Launcher {
             }
         } else {
             let mut shown = Vec::new();
-            if let Some(result) = extras::calc(query) {
+            for (result, detail) in extras::calc_rows(query) {
                 shown.push(Entry {
                     label: format!("= {result}").into(),
-                    detail: "Enter copies the result".into(),
+                    detail: detail.into(),
                     target: Target::Calc { expr: query.trim().to_string(), result },
                 });
             }
@@ -2269,6 +2270,12 @@ fn main() {
                     }
                     cx.background_executor().timer(Duration::from_secs(86_400)).await;
                 }
+            })
+            .detach();
+            // Exchange rates: the source updates once a day; retry sooner while offline.
+            cx.spawn(async move |cx| loop {
+                let ok = cx.background_executor().spawn(async { extras::refresh_rates() }).await;
+                cx.background_executor().timer(Duration::from_secs(if ok { 43_200 } else { 600 })).await;
             })
             .detach();
             // Clipboard history: skip items password managers mark excluded.
