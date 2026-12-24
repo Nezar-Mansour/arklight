@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 
 use crate::{Entry, Target};
 
-/// Any OpenAI-compatible server (llama.cpp, LM Studio, Ollama's /v1). Override with ARKLIGHT_LLM_URL / ARKLIGHT_LLM_MODEL.
+/// Any OpenAI-compatible server (Pyroclast / llama.cpp, LM Studio, Ollama's /v1).
+/// Override with ARKLIGHT_LLM_URL / ARKLIGHT_LLM_MODEL.
 fn llm_url() -> String {
-    std::env::var("ARKLIGHT_LLM_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into())
+    std::env::var("ARKLIGHT_LLM_URL").unwrap_or_else(|_| "http://127.0.0.1:11437".into())
 }
 fn llm_model() -> String {
-    std::env::var("ARKLIGHT_LLM_MODEL").unwrap_or_else(|_| "qwen4-35b".into())
+    std::env::var("ARKLIGHT_LLM_MODEL").unwrap_or_else(|_| "Muse-Glimmer-1.5-30B-Heretic-Q4_K".into())
 }
 const PHONEBOX: &str = "http://127.0.0.1:8765/api";
 /// Optional on/off and game-mode scripts for the LLM; the commands only show when this folder exists.
@@ -101,7 +102,12 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
     for _round in 0..6 {
         let messages = chat.lock().unwrap().history.clone();
         let body = json!({
-            "model": llm_model(), "stream": true, "max_tokens": 2000, "messages": messages, "tools": tools(),
+            "model": llm_model(),
+            "stream": true,
+            "max_tokens": 2000,
+            "messages": messages,
+            "tools": tools(),
+            "reasoning_effort": "low",
             "chat_template_kwargs": {"enable_thinking": false},
         });
         // The router loads the model on demand, which can take ~40 s the first time.
@@ -111,7 +117,7 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
         {
             Ok(r) => r,
             Err(ureq::Error::Transport(_)) => return fail(&format!(
-                "No local LLM is answering at {}. Start one (llama.cpp, LM Studio or Ollama) or set ARKLIGHT_LLM_URL.",
+                "No local LLM is answering at {}. Start one (Pyroclast, llama.cpp, LM Studio or Ollama) or set ARKLIGHT_LLM_URL.",
                 llm_url()
             )),
             Err(e) => return fail(&format!("The local LLM answered with an error: {e}")),
@@ -126,14 +132,31 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
             let delta = &v["choices"][0]["delta"];
-            if let Some(piece) = delta["content"].as_str() {
-                text.push_str(piece);
+            if delta["reasoning_content"].as_str().is_some_and(|s| !s.is_empty())
+                && text.is_empty()
+                && calls.is_empty()
+            {
                 set(&|t| {
-                    t.answer.push_str(piece);
-                    t.status = None;
+                    if t.status.as_deref() != Some("Thinking…") {
+                        t.status = Some("Thinking…".into());
+                    }
                 });
             }
+            if let Some(piece) = delta["content"].as_str() {
+                if !piece.is_empty() {
+                    text.push_str(piece);
+                    set(&|t| {
+                        t.answer.push_str(piece);
+                        t.status = None;
+                    });
+                }
+            }
             for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                set(&|t| {
+                    if t.status.as_deref() == Some("Thinking…") {
+                        t.status = None;
+                    }
+                });
                 let i = c["index"].as_u64().unwrap_or(0) as usize;
                 if calls.len() <= i {
                     calls.resize(i + 1, Default::default());
@@ -318,22 +341,26 @@ fn strip_tags(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Switches for the LLM, using the same scripts as the tray dot and the phone.
+/// Switches and dashboard for the local LLM.
 pub fn llm_entries() -> Vec<Entry> {
+    let ui_url = format!("{}/ui", llm_url().trim_end_matches('/'));
+    let mut out = vec![entry(
+        "Open Pyroclast Telemetry UI",
+        ui_url.clone(),
+        Target::OpenUrl(ui_url),
+    )];
     let script = |file: &str, args: &[&str]| {
         let mut a = vec!["-NoProfile".to_string(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into()];
         a.push(router_dir().join(file).display().to_string());
         a.extend(args.iter().map(|s| s.to_string()));
         Target::Run("powershell.exe".into(), a)
     };
-    if !router_dir().exists() {
-        return Vec::new();
+    if router_dir().exists() {
+        out.push(entry("LLM on", "Load Muse Glimmer on the GPU", script("phonebox-llm.ps1", &["-Action", "on"])));
+        out.push(entry("LLM off", "Free the GPU", script("phonebox-llm.ps1", &["-Action", "off"])));
+        out.push(entry("Toggle game mode", "Stops or allows local models", script("game-mode.ps1", &[])));
     }
-    vec![
-        entry("LLM on", "Load Qwen4 on the GPU", script("phonebox-llm.ps1", &["-Action", "on"])),
-        entry("LLM off", "Free the GPU", script("phonebox-llm.ps1", &["-Action", "off"])),
-        entry("Toggle game mode", "Stops or allows local models", script("game-mode.ps1", &[])),
-    ]
+    out
 }
 
 // ---------- PhoneBox ----------
@@ -636,6 +663,96 @@ mod tests {
     #[test]
     fn finds_steam_games_here() {
         assert!(steam_games().iter().any(|g| g.label.as_ref() == "Balatro"));
+    }
+
+    #[test]
+    fn includes_pyroclast_telemetry_ui_in_llm_entries() {
+        let entries = llm_entries();
+        let ui = entries
+            .iter()
+            .find(|e| e.label.as_ref() == "Open Pyroclast Telemetry UI")
+            .expect("Pyroclast UI entry");
+        let Target::OpenUrl(ref url) = ui.target else {
+            panic!("expected Target::OpenUrl");
+        };
+        assert!(url.ends_with("/ui"), "got {url}");
+    }
+
+    #[test]
+    fn parses_rtbit_torrents_response() {
+        let resp = json!({
+            "torrents": [
+                {
+                    "id": 0,
+                    "info_hash": "aaaa",
+                    "name": "Ubuntu 24.04.iso",
+                    "output_folder": r"D:\Downloads\Ubuntu",
+                    "stats": {
+                        "state": "live",
+                        "progress_bytes": 524_288_000,
+                        "total_bytes": 1_048_576_000,
+                        "finished": false,
+                        "live": {
+                            "download_speed": { "mbps": 12.5, "human_readable": "12.50 MiB/s" },
+                            "upload_speed": { "mbps": 0.42, "human_readable": "0.42 MiB/s" }
+                        }
+                    }
+                },
+                {
+                    "id": 1,
+                    "info_hash": "bbbb",
+                    "name": "ArchLinux.iso",
+                    "output_folder": r"D:\Downloads\Arch",
+                    "stats": {
+                        "state": "paused",
+                        "progress_bytes": 250,
+                        "total_bytes": 1000,
+                        "finished": false,
+                        "live": null
+                    }
+                },
+                {
+                    "id": 2,
+                    "info_hash": "cccc",
+                    "name": "Blender-4.3.zip",
+                    "output_folder": "",
+                    "stats": {
+                        "state": "live",
+                        "progress_bytes": 1000,
+                        "total_bytes": 1000,
+                        "finished": true,
+                        "live": {
+                            "download_speed": { "mbps": 0.0, "human_readable": "0.00 MiB/s" },
+                            "upload_speed": { "mbps": 1.25, "human_readable": "1.25 MiB/s" }
+                        }
+                    }
+                }
+            ],
+            "total": 3
+        });
+
+        let all = parse_torrents(&resp, "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].label.as_ref(), "Ubuntu 24.04.iso");
+        assert_eq!(all[0].detail.as_ref(), "50.0% · ↓ 12.50 MiB/s · ↑ 0.42 MiB/s · Downloading");
+        let Target::Torrent(ref t0) = all[0].target else { panic!("expected Torrent") };
+        assert_eq!(t0.id, "0");
+        assert!(!t0.paused);
+        assert_eq!(t0.output_folder, Some(PathBuf::from(r"D:\Downloads\Ubuntu")));
+
+        assert_eq!(all[1].label.as_ref(), "ArchLinux.iso");
+        assert_eq!(all[1].detail.as_ref(), "25.0% · Paused");
+        let Target::Torrent(ref t1) = all[1].target else { panic!("expected Torrent") };
+        assert!(t1.paused);
+
+        assert_eq!(all[2].label.as_ref(), "Blender-4.3.zip");
+        assert_eq!(all[2].detail.as_ref(), "100.0% · ↑ 1.25 MiB/s · Seeding");
+        let Target::Torrent(ref t2) = all[2].target else { panic!("expected Torrent") };
+        assert_eq!(t2.output_folder, None);
+
+        let filtered = parse_torrents(&resp, "arch");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label.as_ref(), "ArchLinux.iso");
     }
 }
 
@@ -1170,4 +1287,220 @@ pub fn set_process_priority(pid: u32, priority_class: u32) -> Result<(), String>
         let _ = CloseHandle(handle);
         res
     }
+}
+
+// ---------- rustTorrent (rtbit) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TorrentInfo {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub paused: bool,
+    pub progress_pct: f64,
+    pub down_speed: Option<String>,
+    pub up_speed: Option<String>,
+    pub output_folder: Option<PathBuf>,
+}
+
+/// `rtbit-fluent.exe` (rustTorrent GUI), if installed.
+pub fn rust_torrent_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join(r"rustTorrent\rtbit-fluent.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\rustTorrent\rtbit-fluent.exe"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join(r"Programs\rustTorrent\rtbit-fluent.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Launch the rustTorrent GUI window if installed.
+pub fn open_rust_torrent() {
+    if let Some(exe) = rust_torrent_exe() {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+}
+
+/// rustTorrent / rtbit HTTP API base URL (default `http://127.0.0.1:3030`).
+/// Override with `ARKLIGHT_RTBIT_URL` (accepts either the base URL or `.../torrents`).
+pub fn rtbit_base_url() -> String {
+    let raw = std::env::var("ARKLIGHT_RTBIT_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:3030".into());
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/torrents")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn format_rate_bps(bps: f64) -> String {
+    const MIB: f64 = 1024. * 1024.;
+    const KIB: f64 = 1024.;
+    if bps >= MIB {
+        format!("{:.2} MiB/s", bps / MIB)
+    } else if bps >= KIB {
+        format!("{:.0} KiB/s", bps / KIB)
+    } else {
+        format!("{bps:.0} B/s")
+    }
+}
+
+fn parse_rtbit_speed(node: &Value) -> Option<String> {
+    if let Some(hr) = node["human_readable"].as_str().filter(|s| !s.is_empty()) {
+        if node["mbps"].as_f64().is_some_and(|m| m <= 0.0001) {
+            return None;
+        }
+        return Some(hr.to_string());
+    }
+    if let Some(mbps) = node["mbps"].as_f64().filter(|m| *m > 0.0001) {
+        return Some(format!("{mbps:.2} MiB/s"));
+    }
+    if let Some(bps) = node.as_f64().filter(|b| *b > 0.0) {
+        return Some(format_rate_bps(bps));
+    }
+    None
+}
+
+/// Parse an `rtbit` `/torrents` JSON payload into launcher rows, filtered by `filter`.
+pub fn parse_torrents(v: &Value, filter: &str) -> Vec<Entry> {
+    let filter_lower = filter.trim().to_lowercase();
+    let rows = v["torrents"]
+        .as_array()
+        .or_else(|| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    rows.iter()
+        .filter_map(|t| {
+            let id = t["id"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| t["id"].as_str().map(ToString::to_string))
+                .or_else(|| t["info_hash"].as_str().map(ToString::to_string))?;
+            let name = t["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| t["info_hash"].as_str())
+                .unwrap_or("Torrent")
+                .to_string();
+            if !filter_lower.is_empty() && !name.to_lowercase().contains(&filter_lower) {
+                return None;
+            }
+            let output_folder = t["output_folder"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let stats = &t["stats"];
+            let raw_state = stats["state"]
+                .as_str()
+                .or_else(|| t["state"].as_str())
+                .or_else(|| t["state"]["status"].as_str())
+                .unwrap_or("unknown");
+            let finished = stats["finished"].as_bool().unwrap_or(false);
+            let progress_bytes = stats["progress_bytes"]
+                .as_u64()
+                .or_else(|| t["progress_bytes"].as_u64())
+                .unwrap_or(0);
+            let total_bytes = stats["total_bytes"]
+                .as_u64()
+                .or_else(|| t["total_bytes"].as_u64())
+                .unwrap_or(0);
+            let progress_pct = if total_bytes > 0 {
+                (progress_bytes as f64 / total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+            } else if finished {
+                100.0
+            } else {
+                0.0
+            };
+            let paused = raw_state.eq_ignore_ascii_case("paused");
+            let display_state = if paused {
+                "Paused"
+            } else if raw_state.eq_ignore_ascii_case("error") {
+                "Error"
+            } else if raw_state.eq_ignore_ascii_case("initializing") {
+                "Checking"
+            } else if finished {
+                "Seeding"
+            } else if raw_state.eq_ignore_ascii_case("live") {
+                "Downloading"
+            } else {
+                raw_state
+            };
+            let down_speed = parse_rtbit_speed(&stats["live"]["download_speed"]);
+            let up_speed = parse_rtbit_speed(&stats["live"]["upload_speed"]);
+
+            let mut parts = vec![format!("{progress_pct:.1}%")];
+            if let Some(ref d) = down_speed {
+                parts.push(format!("↓ {d}"));
+            }
+            if let Some(ref u) = up_speed {
+                parts.push(format!("↑ {u}"));
+            }
+            parts.push(display_state.to_string());
+
+            Some(Entry {
+                label: name.clone().into(),
+                detail: parts.join(" · ").into(),
+                target: Target::Torrent(TorrentInfo {
+                    id,
+                    name,
+                    state: display_state.to_string(),
+                    paused,
+                    progress_pct,
+                    down_speed,
+                    up_speed,
+                    output_folder,
+                }),
+            })
+        })
+        .collect()
+}
+
+/// Query the `rtbit` HTTP API (400 ms timeout) for the `tor` / `torrent` mode.
+/// Blocking: call off the UI thread.
+pub fn torrent_entries(query: &str) -> Vec<Entry> {
+    let url = format!("{}/torrents?with_stats=true", rtbit_base_url());
+    let resp = match ureq::get(&url)
+        .timeout(std::time::Duration::from_millis(400))
+        .call()
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return vec![entry(
+                "Launch rustTorrent",
+                "rtbit API not reachable — Enter launches rustTorrent",
+                Target::LaunchRustTorrent,
+            )];
+        }
+    };
+    let Ok(v) = resp.into_json::<Value>() else {
+        return vec![entry(
+            "Launch rustTorrent",
+            "Couldn't read rtbit response — Enter launches rustTorrent",
+            Target::LaunchRustTorrent,
+        )];
+    };
+    let rows = parse_torrents(&v, query);
+    if rows.is_empty() && query.trim().is_empty() {
+        return vec![entry(
+            "Launch rustTorrent",
+            "No active torrents — Enter opens rustTorrent",
+            Target::LaunchRustTorrent,
+        )];
+    }
+    rows
+}
+
+/// Pause or start (resume) a torrent by id/info_hash via `rtbit` HTTP API.
+/// Blocking: call off the UI thread.
+pub fn set_torrent_paused(id: &str, pause: bool) -> Result<(), String> {
+    let action = if pause { "pause" } else { "start" };
+    let url = format!("{}/torrents/{id}/{action}", rtbit_base_url());
+    ureq::post(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .call()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

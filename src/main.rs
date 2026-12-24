@@ -3,6 +3,7 @@
 
 mod actions;
 mod arke;
+mod extensions;
 mod extras;
 mod icons;
 mod integrations;
@@ -76,6 +77,16 @@ enum Target {
     Calc { expr: String, result: String },
     /// A fallback web search query.
     WebSearch { query: String, url: String },
+    /// A direct URL entry (e.g. Pyroclast Telemetry UI).
+    OpenUrl(String),
+    /// A torrent reported by rustTorrent / rtbit HTTP API.
+    Torrent(integrations::TorrentInfo),
+    /// Fallback entry to launch rustTorrent when rtbit API is offline or idle.
+    LaunchRustTorrent,
+    /// A Tier 3 JSON script extension from `%APPDATA%\arklight\extensions`.
+    Extension(extensions::ExtEntry),
+    /// Reload extension manifests from disk.
+    ReloadExtensions,
     /// An available Arklight update from GitHub Releases.
     Update(updater::UpdateInfo),
     /// Manual check for updates command.
@@ -100,67 +111,9 @@ impl AsRef<str> for Entry {
 struct Catalog(Vec<Entry>);
 impl Global for Catalog {}
 
-#[derive(Clone, Debug)]
-struct ClipEntry {
-    text: String,
-    pinned: bool,
-}
-
-/// Text copied while Arklight runs, pinned first then newest first. Memory only: never written to disk.
-#[derive(Default)]
-struct ClipHistory(Vec<ClipEntry>);
+/// Persistent, password-safe clipboard history (`%APPDATA%\arklight\clipboard.json`).
+use extras::ClipHistory;
 impl Global for ClipHistory {}
-
-impl ClipHistory {
-    fn insert(&mut self, text: String) {
-        if let Some(pos) = self.0.iter().position(|c| c.text == text) {
-            let existing = self.0.remove(pos);
-            if existing.pinned {
-                self.0.insert(0, existing);
-                return;
-            }
-            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-            self.0.insert(pinned_count, existing);
-            return;
-        }
-        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-        self.0.insert(pinned_count, ClipEntry { text, pinned: false });
-        // Keep all pinned items plus at most 200 unpinned items.
-        let mut unpinned = 0usize;
-        self.0.retain(|c| {
-            if c.pinned {
-                true
-            } else {
-                unpinned += 1;
-                unpinned <= 200
-            }
-        });
-    }
-
-    fn toggle_pin(&mut self, text: &str) -> bool {
-        let Some(pos) = self.0.iter().position(|c| c.text == text) else {
-            return false;
-        };
-        let mut item = self.0.remove(pos);
-        item.pinned = !item.pinned;
-        let now_pinned = item.pinned;
-        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-        if now_pinned {
-            self.0.insert(0, item);
-        } else {
-            self.0.insert(pinned_count, item);
-        }
-        now_pinned
-    }
-
-    fn remove(&mut self, text: &str) {
-        self.0.retain(|c| c.text != text);
-    }
-
-    fn clear_unpinned(&mut self) {
-        self.0.retain(|c| c.pinned);
-    }
-}
 
 /// Frecency scores persisted to `%APPDATA%\arklight\frecency.json`.
 #[derive(Default)]
@@ -298,12 +251,28 @@ fn tier(label: &str, query: &str) -> u8 {
 fn rank(query: &str, entries: &[Entry], limit: usize, frecency: Option<&extras::Frecency>) -> Vec<(Entry, u8)> {
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut hits: Vec<(Entry, u8, u32)> = pattern
-        .match_list(entries.iter(), &mut matcher)
-        .into_iter()
-        .map(|(e, score)| {
+    let mut buf = Vec::new();
+    let mut hits: Vec<(Entry, u8, u32)> = entries
+        .iter()
+        .filter_map(|e| {
+            let mut best: Option<(u8, u32)> = pattern
+                .score(nucleo_matcher::Utf32Str::new(&e.label, &mut buf), &mut matcher)
+                .map(|score| (tier(&e.label, query), score));
+            if let Target::Extension(ext) = &e.target {
+                for kw in &ext.keywords {
+                    if let Some(score) =
+                        pattern.score(nucleo_matcher::Utf32Str::new(kw, &mut buf), &mut matcher)
+                    {
+                        let cand = (tier(kw, query), score);
+                        if best.is_none_or(|b| cand > b) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+            let (t, score) = best?;
             let bonus = frecency.map(|f| f.bonus(e.label.as_ref())).unwrap_or(0);
-            (e.clone(), tier(&e.label, query), score.saturating_add(bonus))
+            Some((e.clone(), t, score.saturating_add(bonus)))
         })
         .collect();
     hits.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
@@ -332,6 +301,21 @@ fn system_entries() -> Vec<Entry> {
     if integrations::argus_exe().is_some() {
         entries.push(mode("Processes", "Type ps, ps mem, ps group or ps chrome", "ps "));
     }
+    if integrations::rust_torrent_exe().is_some() {
+        entries.push(mode("Torrents", "Type tor or torrent to view and control rustTorrent", "tor "));
+    }
+    if let Some(dir) = extensions::ensure_extensions_dir() {
+        entries.push(Entry {
+            label: "Open Extensions Folder".into(),
+            detail: dir.display().to_string().into(),
+            target: Target::Folder(dir),
+        });
+    }
+    entries.push(Entry {
+        label: "Reload Extensions".into(),
+        detail: "Reload JSON script extensions from disk".into(),
+        target: Target::ReloadExtensions,
+    });
     if let Some(path) = extras::snippets_path() {
         entries.push(Entry { label: "Edit snippets".into(), detail: path.display().to_string().into(), target: Target::Open(path) });
     }
@@ -361,7 +345,7 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::ClipboardItem { .. } => ("Clip", IconName::Copy, tint(150.)),
         Target::Snippet { .. } => ("Snippet", IconName::FileText, tint(170.)),
         Target::Paste(_) => ("Emoji", IconName::Star, tint(48.)),
-        Target::WebSearch { .. } => ("Web", IconName::Globe, tint(190.)),
+        Target::WebSearch { .. } | Target::OpenUrl(_) => ("Web", IconName::Globe, tint(190.)),
         Target::Window(..) => ("Window", IconName::PanelLeft, tint(330.)),
         Target::System(_) | Target::Quit => ("System", IconName::Settings, hsla(0., 0., 0.7, 1.)),
         Target::Mode(_) => ("Mode", IconName::ChevronRight, tint(265.)),
@@ -371,6 +355,9 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::Project(_) => ("Project", IconName::Folder, tint(200.)),
         Target::Ask(_) => ("Ask", IconName::Bot, tint(280.)),
         Target::Process(..) => ("Process", IconName::Cpu, tint(0.)),
+        Target::Torrent(_) | Target::LaunchRustTorrent => ("Torrent", IconName::Network, tint(195.)),
+        Target::Extension(_) => ("Extension", IconName::SquareTerminal, tint(175.)),
+        Target::ReloadExtensions => ("Arklight", IconName::RefreshCw, tint(175.)),
         Target::Update(..) => ("Update", IconName::RefreshCw, tint(145.)),
         Target::CheckUpdate => ("Arklight", IconName::RefreshCw, tint(232.)),
     }
@@ -385,16 +372,19 @@ fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(SharedString,
     let Some(top) = rows.next() else { return Vec::new() };
     let rest: Vec<Entry> = rows.collect();
     let mut out: Vec<(SharedString, Vec<Entry>)> = vec![("Top hit".into(), vec![top])];
-    const ORDER: [(&str, &str); 17] = [
+    const ORDER: [(&str, &str); 20] = [
         ("Update", "Update"),
         ("Ask", "Ask"),
         ("Copy", "Calculator"),
         ("Application", "Applications"),
         ("Game", "Games"),
+        ("Extension", "Extensions"),
         ("LLM", "Commands"),
         ("Arke", "Commands"),
         ("System", "Commands"),
+        ("Arklight", "Commands"),
         ("Mode", "Commands"),
+        ("Torrent", "Torrents"),
         ("PhoneBox", "PhoneBox"),
         ("Project", "Projects"),
         ("Tab", "Arke"),
@@ -507,6 +497,13 @@ fn ps_query(lower: &str) -> Option<&str> {
         .find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
 }
 
+/// What follows `tor` or `torrent` when the query is in rustTorrent mode.
+fn tor_query(lower: &str) -> Option<&str> {
+    ["torrent", "tor"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
+}
+
 /// One line for a clipboard or snippet row.
 fn one_line(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -586,10 +583,12 @@ struct Launcher {
     inspector: Option<InspectorState>,
     /// Inline file/folder rename prompt.
     rename_prompt: Option<RenameState>,
-    /// Restore selection after `ps` auto-refresh.
+    /// Restore selection after `ps` or `tor` auto-refresh.
     pending_select: Option<IndexPath>,
     /// True while waiting for the first Argus reply in `ps` mode.
     ps_loading: bool,
+    /// True while waiting for the first rtbit reply in `tor` mode.
+    tor_loading: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
 }
@@ -629,6 +628,7 @@ impl Launcher {
             rename_prompt: None,
             pending_select: None,
             ps_loading: false,
+            tor_loading: false,
             _keys: keys,
         };
         this.rebuild(cx);
@@ -768,6 +768,8 @@ impl Launcher {
             Some("Projects")
         } else if ps_query(&lower).is_some() {
             Some("Processes")
+        } else if tor_query(&lower).is_some() {
+            Some("Torrents")
         } else {
             None
         };
@@ -805,13 +807,13 @@ impl Launcher {
                 label: if q.is_empty() {
                     "Type a question after ?".into()
                 } else {
-                    format!("Ask Qwen: {q}").into()
+                    format!("Ask Muse: {q}").into()
                 },
                 detail: if off { "Game mode is on: the LLM is off".into() } else { "Enter to ask".into() },
                 target: Target::Ask(q.to_string()),
             }]
-        } else if ps_query(&lower).is_some() {
-            // Filled in by set_query from Argus, and refreshed while the mode is open.
+        } else if ps_query(&lower).is_some() || tor_query(&lower).is_some() {
+            // Filled in by set_query from Argus / rtbit, and refreshed while the mode is open.
             self.files.clone()
         } else if let Some(text) = query.strip_prefix("notify ").or_else(|| query.strip_prefix("Notify ")) {
             vec![Entry {
@@ -984,7 +986,9 @@ impl Launcher {
                 false
             }
             actions::ActionOutcome::TogglePinClipboard(text) => {
-                let pinned = cx.global_mut::<ClipHistory>().toggle_pin(&text);
+                let clip = cx.global_mut::<ClipHistory>();
+                let pinned = clip.toggle_pin(&text);
+                clip.save_async();
                 toast(if pinned { "Pinned" } else { "Unpinned" }, cx);
                 self.action_panel = None;
                 self.rebuild(cx);
@@ -992,7 +996,10 @@ impl Launcher {
                 false
             }
             actions::ActionOutcome::DeleteClipboardItem(text) => {
-                cx.global_mut::<ClipHistory>().remove(&text);
+                let clip = cx.global_mut::<ClipHistory>();
+                if clip.remove(&text) {
+                    clip.save_async();
+                }
                 toast("Deleted from history", cx);
                 self.action_panel = None;
                 self.rebuild(cx);
@@ -1000,7 +1007,10 @@ impl Launcher {
                 false
             }
             actions::ActionOutcome::ClearClipboardHistory => {
-                cx.global_mut::<ClipHistory>().clear_unpinned();
+                let clip = cx.global_mut::<ClipHistory>();
+                if clip.clear_unpinned() {
+                    clip.save_async();
+                }
                 toast("Cleared unpinned history", cx);
                 self.action_panel = None;
                 self.rebuild(cx);
@@ -1121,6 +1131,35 @@ impl Launcher {
                         }
                         Ok(None) => toast(format!("Arklight v{} is up to date", updater::CURRENT_VERSION), cx),
                         Err(e) => toast(format!("Update check failed: {e}"), cx),
+                    });
+                })
+                .detach();
+                false
+            }
+            actions::ActionOutcome::ReloadExtensions => {
+                self.action_panel = None;
+                cx.spawn(async move |this, cx| {
+                    let exts = cx
+                        .background_executor()
+                        .spawn(async { extensions::load_entries() })
+                        .await;
+                    let count = exts.len();
+                    let _ = cx.update(|cx| {
+                        let catalog = &mut cx.global_mut::<Catalog>().0;
+                        catalog.retain(|e| !matches!(e.target, Target::Extension(_)));
+                        catalog.extend(exts);
+                        toast(
+                            if count == 1 {
+                                "Reloaded 1 extension".into()
+                            } else {
+                                format!("Reloaded {count} extensions")
+                            },
+                            cx,
+                        );
+                        let _ = this.update(cx, |this, cx| {
+                            this.rebuild(cx);
+                            cx.notify();
+                        });
                     });
                 })
                 .detach();
@@ -1400,6 +1439,19 @@ impl Launcher {
         None
     }
 
+    fn find_torrent_index(&self, id: &str) -> Option<IndexPath> {
+        for (si, (_, rows)) in self.groups.iter().enumerate() {
+            for (ri, e) in rows.iter().enumerate() {
+                if let Target::Torrent(t) = &e.target {
+                    if t.id == id {
+                        return Some(IndexPath::default().section(si).row(ri));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Enter on a row. Returns whether the window should close.
     fn confirm(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some() {
@@ -1446,11 +1498,12 @@ impl Launcher {
         }
         self.armed = None;
         self.files.clear();
-        self.ps_loading = ps_query(&query.trim_start().to_lowercase()).is_some();
+        let lower = query.trim_start().to_lowercase();
+        self.ps_loading = ps_query(&lower).is_some();
+        self.tor_loading = tor_query(&lower).is_some();
         self.rebuild(cx);
         cx.notify();
         self.search = None;
-        let lower = query.trim_start().to_lowercase();
         if let Some(rest) = ps_query(&lower) {
             let (rest, query) = (rest.to_string(), query.to_string());
             self.search = Some(cx.spawn(async move |this, cx| loop {
@@ -1478,6 +1531,46 @@ impl Launcher {
                     this.rebuild(cx);
                     if let Some(pid) = selected_pid {
                         this.pending_select = this.find_process_index(pid);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(still_here, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }));
+            return;
+        }
+        if let Some(rest) = tor_query(&lower) {
+            let (rest, query) = (rest.to_string(), query.to_string());
+            self.search = Some(cx.spawn(async move |this, cx| loop {
+                let q = rest.clone();
+                let torrents = cx
+                    .background_executor()
+                    .spawn(async move { integrations::torrent_entries(&q) })
+                    .await;
+                let still_here = this.update(cx, |this, cx| {
+                    let same = this.query == query;
+                    if !same {
+                        return false;
+                    }
+                    this.tor_loading = false;
+                    if this.action_panel.is_some()
+                        || this.inspector.is_some()
+                        || this.rename_prompt.is_some()
+                        || this.armed.is_some()
+                    {
+                        return true;
+                    }
+                    let selected_id = this.selected_entry(cx).and_then(|e| match e.target {
+                        Target::Torrent(t) => Some(t.id),
+                        _ => None,
+                    });
+                    this.files = torrents;
+                    this.rebuild(cx);
+                    if let Some(id) = selected_id {
+                        this.pending_select = this.find_torrent_index(&id);
                     }
                     cx.notify();
                     true
@@ -1793,7 +1886,7 @@ impl Render for Launcher {
             };
             let (tag, icon, tint) = kind(e);
             let (label, mut detail) = (e.label.clone(), e.detail.clone());
-            if ["Application", "Arke command", "System", "Web", "Window", "Copy", "Arklight"].contains(&detail.as_ref()) {
+            if ["Application", "Arke command", "System", "Web", "Window", "Copy", "Arklight", "Extension"].contains(&detail.as_ref()) {
                 detail = SharedString::default();
             }
             let armed = detail.as_ref() == "Press Enter again to confirm";
@@ -1856,6 +1949,8 @@ impl Render for Launcher {
         let (on_query, on_confirm, on_select) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
         let empty_text: SharedString = if self.ps_loading {
             "Loading processes from Argus…".into()
+        } else if self.tor_loading {
+            "Loading torrents from rustTorrent…".into()
         } else {
             "No results".into()
         };
@@ -2247,7 +2342,7 @@ fn main() {
             apply_theme(cx);
             cx.set_global(Catalog(catalog));
             cx.set_global(OpenWindow::default());
-            cx.set_global(ClipHistory::default());
+            cx.set_global(ClipHistory::load());
             cx.set_global(FrecencyState(extras::Frecency::load()));
             cx.set_global(UpdateState::default());
             cx.set_global(IconCache::default());
@@ -2288,7 +2383,10 @@ fn main() {
                     if text.trim().is_empty() {
                         return;
                     }
-                    cx.global_mut::<ClipHistory>().insert(text);
+                    let clip = cx.global_mut::<ClipHistory>();
+                    if clip.insert(text) {
+                        clip.save_async();
+                    }
                 });
             })
             .detach();
@@ -2317,7 +2415,7 @@ fn main() {
                 }
             })
             .detach();
-            // Games, projects, PhoneBox and LLM switches load in the background too.
+            // Games, projects, PhoneBox, LLM switches and Tier 3 extensions load in the background too.
             cx.spawn(async move |cx| {
                 let extra = cx
                     .background_executor()
@@ -2327,6 +2425,7 @@ fn main() {
                         v.extend(integrations::projects());
                         v.extend(integrations::phonebox_entries());
                         v.extend(integrations::llm_entries());
+                        v.extend(extensions::load_entries());
                         v
                     })
                     .await;
@@ -2402,6 +2501,41 @@ mod tests {
         assert_eq!(ps_query("kill discord"), Some(" discord"));
         assert_eq!(ps_query("pstools"), None);
         assert_eq!(ps_query("killer"), None);
+    }
+
+    #[test]
+    fn tor_and_torrent_start_torrents_mode() {
+        assert_eq!(tor_query("tor"), Some(""));
+        assert_eq!(tor_query("tor ubuntu"), Some(" ubuntu"));
+        assert_eq!(tor_query("torrent"), Some(""));
+        assert_eq!(tor_query("torrent arch"), Some(" arch"));
+        assert_eq!(tor_query("toronto"), None);
+        assert_eq!(tor_query("torrents"), None);
+    }
+
+    #[test]
+    fn rank_matches_extension_keywords() {
+        let ext = Entry {
+            label: "Generate UUID".into(),
+            detail: "Create a UUID v4 and copy it".into(),
+            target: Target::Extension(extensions::ExtEntry {
+                id: "uuid-gen".into(),
+                name: "Generate UUID".into(),
+                detail: "Create a UUID v4 and copy it".into(),
+                keywords: vec!["uuid".into(), "guid".into(), "id".into()],
+                program: "powershell.exe".into(),
+                args: vec![],
+                mode: extensions::ExtMode::Copy,
+                url: None,
+                terminal: false,
+                source_path: None,
+            }),
+        };
+        let entries = [app("Notepad"), ext];
+        let hits = rank("guid", &entries, 5, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0.label.as_ref(), "Generate UUID");
+        assert_eq!(hits[0].1, 3);
     }
 
     #[test]

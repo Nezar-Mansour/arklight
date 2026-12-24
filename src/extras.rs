@@ -906,6 +906,82 @@ mod tests {
         let apps = open_with_apps(Path::new(r"C:\tmp\example.txt"));
         assert!(!apps.is_empty());
     }
+
+    #[test]
+    fn detects_zed_and_renotepad_editors() {
+        let root = std::env::temp_dir().join(format!("arklight_editors_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("local");
+        let pf = root.join("pf");
+        let pf86 = root.join("pf86");
+
+        let zed_winget = local.join(r"Microsoft\WinGet\Packages\ZedIndustries.Zed_123\Zed.exe");
+        let renotepad = local.join(r"Programs\RENotepad\RENotepad.exe");
+        std::fs::create_dir_all(zed_winget.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(renotepad.parent().unwrap()).unwrap();
+        std::fs::write(&zed_winget, b"").unwrap();
+        std::fs::write(&renotepad, b"").unwrap();
+
+        let found = detect_editors_in(&local, &pf, &pf86, None, &[]);
+        assert!(found.iter().any(|h| h.name == "Zed" && h.exe == zed_winget));
+        assert!(found.iter().any(|h| h.name == "RENotepad" && h.exe == renotepad));
+
+        // Direct %LOCALAPPDATA%\Programs\Zed\Zed.exe takes precedence over WinGet package path.
+        let zed_direct = local.join(r"Programs\Zed\Zed.exe");
+        std::fs::create_dir_all(zed_direct.parent().unwrap()).unwrap();
+        std::fs::write(&zed_direct, b"").unwrap();
+        let found2 = detect_editors_in(&local, &pf, &pf86, None, &[]);
+        assert!(found2.iter().any(|h| h.name == "Zed" && h.exe == zed_direct));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clip_history_json_round_trip_preserves_pins_order_and_cap() {
+        let mut history = ClipHistory::default();
+        assert!(history.insert("pin-a".into()));
+        assert!(history.toggle_pin("pin-a"));
+        assert!(history.insert("pin-b".into()));
+        assert!(history.toggle_pin("pin-b"));
+
+        // Oversized (> 64 KB) item is rejected.
+        let huge = "x".repeat(CLIP_MAX_ITEM_BYTES + 1);
+        assert!(!history.insert(huge));
+
+        // Insert 220 unpinned items; cap keeps 200 newest unpinned plus both pinned items.
+        for i in 0..220 {
+            assert!(history.insert(format!("item-{i}")));
+        }
+        // Re-inserting the current top unpinned item is a no-op (prevents redundant saves).
+        assert!(!history.insert("item-219".into()));
+
+        assert_eq!(history.0.len(), 2 + CLIP_MAX_UNPINNED);
+        assert_eq!(history.0[0], ClipEntry { text: "pin-b".into(), pinned: true });
+        assert_eq!(history.0[1], ClipEntry { text: "pin-a".into(), pinned: true });
+        assert_eq!(history.0[2], ClipEntry { text: "item-219".into(), pinned: false });
+        assert_eq!(history.0.last().unwrap(), &ClipEntry { text: "item-20".into(), pinned: false });
+
+        // Round-trip through JSON & atomic disk persistence.
+        let tmp = std::env::temp_dir().join(format!("arklight_clip_test_{}.json", std::process::id()));
+        history.save_to(&tmp).unwrap();
+        let loaded = ClipHistory::load_from(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.0, history.0);
+
+        // Also verify from_json enforces pinned-first ordering and 200-item cap on raw unsorted JSON.
+        let mut raw = Vec::new();
+        for i in 0..210 {
+            raw.push(serde_json::json!({"text": format!("u-{i}"), "pinned": false}));
+        }
+        raw.push(serde_json::json!({"text": "late-pin", "pinned": true}));
+        raw.push(serde_json::json!({"text": "y".repeat(CLIP_MAX_ITEM_BYTES + 10), "pinned": false}));
+        let parsed = ClipHistory::from_json(&serde_json::to_string(&raw).unwrap());
+        assert_eq!(parsed.0.len(), 1 + CLIP_MAX_UNPINNED);
+        assert_eq!(parsed.0[0], ClipEntry { text: "late-pin".into(), pinned: true });
+        assert_eq!(parsed.0[1], ClipEntry { text: "u-0".into(), pinned: false });
+        assert_eq!(parsed.0.last().unwrap(), &ClipEntry { text: "u-199".into(), pinned: false });
+    }
 }
 
 /// Pictures in the user's Screenshots folder, newest first.
@@ -1038,9 +1114,8 @@ pub struct AppHandler {
     pub extra_args: Vec<String>,
 }
 
-fn find_in_path(exe_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+fn find_in_paths(dirs: &[PathBuf], exe_name: &str) -> Option<PathBuf> {
+    for dir in dirs {
         let candidate = dir.join(exe_name);
         if candidate.exists() {
             return Some(candidate);
@@ -1049,8 +1124,120 @@ fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    find_in_paths(&dirs, exe_name)
+}
+
 fn first_existing(paths: &[PathBuf]) -> Option<PathBuf> {
     paths.iter().find(|p| p.exists()).cloned()
+}
+
+/// Locate an executable installed by WinGet (either in `WinGet\Links` or under `WinGet\Packages\<prefix>*`).
+fn find_winget_exe(local: &Path, pkg_prefix_lower: &str, exe_name: &str) -> Option<PathBuf> {
+    let link = local.join(r"Microsoft\WinGet\Links").join(exe_name);
+    if link.exists() {
+        return Some(link);
+    }
+    let pkgs = local.join(r"Microsoft\WinGet\Packages");
+    let entries = std::fs::read_dir(pkgs).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with(pkg_prefix_lower) {
+            continue;
+        }
+        let direct = p.join(exe_name);
+        if direct.exists() {
+            return Some(direct);
+        }
+        if let Ok(sub) = std::fs::read_dir(&p) {
+            for s in sub.flatten() {
+                let sp = s.path();
+                if sp.is_dir() {
+                    let nested = sp.join(exe_name);
+                    if nested.exists() {
+                        return Some(nested);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_editors_in(
+    local: &Path,
+    pf: &Path,
+    pf86: &Path,
+    windir: Option<&Path>,
+    path_dirs: &[PathBuf],
+) -> Vec<AppHandler> {
+    let mut out = Vec::new();
+    let mut add = |name: &str, exe: Option<PathBuf>| {
+        if let Some(exe) = exe {
+            out.push(AppHandler { name: name.into(), exe, extra_args: Vec::new() });
+        }
+    };
+    add(
+        "VS Code",
+        find_in_paths(path_dirs, "code.cmd").or_else(|| {
+            first_existing(&[
+                local.join(r"Programs\Microsoft VS Code\Code.exe"),
+                pf.join(r"Microsoft VS Code\Code.exe"),
+            ])
+        }),
+    );
+    add(
+        "Cursor",
+        find_in_paths(path_dirs, "cursor.cmd").or_else(|| {
+            first_existing(&[local.join(r"Programs\cursor\Cursor.exe")])
+        }),
+    );
+    add(
+        "Zed",
+        first_existing(&[
+            local.join(r"Programs\Zed\Zed.exe"),
+            pf.join(r"Zed\Zed.exe"),
+            local.join(r"Programs\Zed\bin\zed.exe"),
+        ])
+        .or_else(|| find_winget_exe(local, "zedindustries.zed", "Zed.exe"))
+        .or_else(|| find_winget_exe(local, "zedindustries.zed", "zed.exe"))
+        .or_else(|| find_in_paths(path_dirs, "Zed.exe"))
+        .or_else(|| find_in_paths(path_dirs, "zed.exe")),
+    );
+    add(
+        "RENotepad",
+        first_existing(&[
+            local.join(r"Programs\RENotepad\RENotepad.exe"),
+            pf.join(r"RENotepad\RENotepad.exe"),
+        ])
+        .or_else(|| find_winget_exe(local, "renotepad", "RENotepad.exe"))
+        .or_else(|| find_in_paths(path_dirs, "RENotepad.exe"))
+        .or_else(|| find_in_paths(path_dirs, "renotepad.exe")),
+    );
+    add(
+        "Notepad++",
+        first_existing(&[
+            pf.join(r"Notepad++\notepad++.exe"),
+            pf86.join(r"Notepad++\notepad++.exe"),
+        ]),
+    );
+    add(
+        "Sublime Text",
+        first_existing(&[pf.join(r"Sublime Text\sublime_text.exe")]),
+    );
+    if let Some(windir) = windir {
+        let notepad = windir.join("notepad.exe");
+        if notepad.exists() {
+            out.push(AppHandler { name: "Notepad".into(), exe: notepad, extra_args: Vec::new() });
+        }
+    }
+    out
 }
 
 /// Installed code/text editors, cached once per run.
@@ -1061,49 +1248,11 @@ pub fn detected_editors() -> Vec<AppHandler> {
             let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
             let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
             let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_default();
-            let mut out = Vec::new();
-            let mut add = |name: &str, exe: Option<PathBuf>| {
-                if let Some(exe) = exe {
-                    out.push(AppHandler { name: name.into(), exe, extra_args: Vec::new() });
-                }
-            };
-            add(
-                "VS Code",
-                find_in_path("code.cmd").or_else(|| {
-                    first_existing(&[
-                        local.join(r"Programs\Microsoft VS Code\Code.exe"),
-                        pf.join(r"Microsoft VS Code\Code.exe"),
-                    ])
-                }),
-            );
-            add(
-                "Cursor",
-                find_in_path("cursor.cmd").or_else(|| {
-                    first_existing(&[local.join(r"Programs\cursor\Cursor.exe")])
-                }),
-            );
-            add(
-                "Zed",
-                first_existing(&[local.join(r"Programs\Zed\Zed.exe")]),
-            );
-            add(
-                "Notepad++",
-                first_existing(&[
-                    pf.join(r"Notepad++\notepad++.exe"),
-                    pf86.join(r"Notepad++\notepad++.exe"),
-                ]),
-            );
-            add(
-                "Sublime Text",
-                first_existing(&[pf.join(r"Sublime Text\sublime_text.exe")]),
-            );
-            if let Some(windir) = std::env::var_os("WINDIR").map(PathBuf::from) {
-                let notepad = windir.join("notepad.exe");
-                if notepad.exists() {
-                    out.push(AppHandler { name: "Notepad".into(), exe: notepad, extra_args: Vec::new() });
-                }
-            }
-            out
+            let windir = std::env::var_os("WINDIR").map(PathBuf::from);
+            let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default();
+            detect_editors_in(&local, &pf, &pf86, windir.as_deref(), &path_dirs)
         })
         .clone()
 }
@@ -1703,14 +1852,201 @@ pub fn snap_window(hwnd: isize, snap: WindowSnap) {
     }
 }
 
-// ---------- Password-safe clipboard check ----------
+// ---------- Password-safe clipboard check & persistent history ----------
 
 /// True when a password manager marked the current clipboard item as excluded from history.
 pub fn clipboard_is_excluded() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     unsafe {
         let exclude = RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
-        exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok()
+        if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
+            return true;
+        }
+        let legacy = RegisterClipboardFormatW(windows::core::w!("Clipboard Viewer Ignore"));
+        legacy != 0 && IsClipboardFormatAvailable(legacy).is_ok()
+    }
+}
+
+pub const CLIP_MAX_UNPINNED: usize = 200;
+pub const CLIP_MAX_ITEM_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipEntry {
+    pub text: String,
+    pub pinned: bool,
+}
+
+fn clipboard_file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\clipboard.json"))
+}
+
+static CLIP_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLIP_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Persistent, password-safe clipboard history: pinned first, then newest unpinned (capped at 200).
+/// Single items larger than 64 KB are never persisted to keep startup instant.
+#[derive(Default, Clone, Debug)]
+pub struct ClipHistory(pub Vec<ClipEntry>);
+
+impl ClipHistory {
+    pub fn load() -> Self {
+        let Some(path) = clipboard_file() else {
+            return Self::default();
+        };
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::from_json(&text)
+    }
+
+    pub fn from_json(text: &str) -> Self {
+        let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Self::default();
+        };
+        let mut pinned = Vec::new();
+        let mut unpinned = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            let Some(t) = item["text"].as_str() else { continue };
+            if t.trim().is_empty() || t.len() > CLIP_MAX_ITEM_BYTES {
+                continue;
+            }
+            let is_pinned = item["pinned"].as_bool().unwrap_or(false);
+            if !seen.insert(t.to_string()) {
+                continue;
+            }
+            let entry = ClipEntry { text: t.to_string(), pinned: is_pinned };
+            if is_pinned {
+                pinned.push(entry);
+            } else if unpinned.len() < CLIP_MAX_UNPINNED {
+                unpinned.push(entry);
+            }
+        }
+        pinned.extend(unpinned);
+        Self(pinned)
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut unpinned = 0usize;
+        let mut arr: Vec<serde_json::Value> = Vec::with_capacity(self.0.len());
+        // Always emit pinned first, then unpinned (capped at CLIP_MAX_UNPINNED, skipping > 64 KB).
+        for c in self.0.iter().filter(|c| c.pinned) {
+            if !c.text.trim().is_empty() && c.text.len() <= CLIP_MAX_ITEM_BYTES {
+                arr.push(serde_json::json!({"text": c.text, "pinned": true}));
+            }
+        }
+        for c in self.0.iter().filter(|c| !c.pinned) {
+            if c.text.trim().is_empty() || c.text.len() > CLIP_MAX_ITEM_BYTES {
+                continue;
+            }
+            if unpinned >= CLIP_MAX_UNPINNED {
+                break;
+            }
+            unpinned += 1;
+            arr.push(serde_json::json!({"text": c.text, "pinned": false}));
+        }
+        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Atomically write clipboard history to `path` via a sibling temp file + rename.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = self.to_json();
+        let seq = CLIP_SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "clipboard.json".into());
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn save_async(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(path) = clipboard_file() else { return };
+        let seq = CLIP_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let snapshot = self.clone();
+        std::thread::spawn(move || {
+            let _guard = CLIP_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if CLIP_SAVE_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let _ = snapshot.save_to(&path);
+        });
+    }
+
+    /// Insert or bump `text` to the top of its section. Returns `true` iff the list changed.
+    pub fn insert(&mut self, text: String) -> bool {
+        if text.trim().is_empty() || text.len() > CLIP_MAX_ITEM_BYTES {
+            return false;
+        }
+        if let Some(pos) = self.0.iter().position(|c| c.text == text) {
+            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+            let target_pos = if self.0[pos].pinned { 0 } else { pinned_count };
+            if pos == target_pos {
+                return false;
+            }
+            let existing = self.0.remove(pos);
+            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+            if existing.pinned {
+                self.0.insert(0, existing);
+            } else {
+                self.0.insert(pinned_count, existing);
+            }
+            return true;
+        }
+        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+        self.0.insert(pinned_count, ClipEntry { text, pinned: false });
+        // Keep all pinned items plus at most CLIP_MAX_UNPINNED unpinned items.
+        let mut unpinned = 0usize;
+        self.0.retain(|c| {
+            if c.pinned {
+                true
+            } else {
+                unpinned += 1;
+                unpinned <= CLIP_MAX_UNPINNED
+            }
+        });
+        true
+    }
+
+    pub fn toggle_pin(&mut self, text: &str) -> bool {
+        let Some(pos) = self.0.iter().position(|c| c.text == text) else {
+            return false;
+        };
+        let mut item = self.0.remove(pos);
+        item.pinned = !item.pinned;
+        let now_pinned = item.pinned;
+        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
+        if now_pinned {
+            self.0.insert(0, item);
+        } else {
+            self.0.insert(pinned_count, item);
+        }
+        now_pinned
+    }
+
+    pub fn remove(&mut self, text: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|c| c.text != text);
+        self.0.len() != before
+    }
+
+    pub fn clear_unpinned(&mut self) -> bool {
+        let before = self.0.len();
+        self.0.retain(|c| c.pinned);
+        self.0.len() != before
     }
 }
 

@@ -9,7 +9,7 @@ use std::{
 use gpui::{App, ClipboardItem, SharedString};
 use gpui_component::IconName;
 
-use crate::{CREATE_NO_WINDOW, Entry, Target, arke, extras, integrations, toast, updater};
+use crate::{CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations, toast, updater};
 
 #[derive(Clone)]
 pub struct ContextAction {
@@ -107,6 +107,14 @@ pub enum ActionKind {
     SkipUpdate(String),
     CheckForUpdates,
 
+    // rustTorrent (rtbit)
+    ToggleTorrent { id: String, name: String, pause: bool },
+    OpenRustTorrent,
+
+    // Tier 3 Extensions
+    RunExtension(extensions::ExtEntry),
+    ReloadExtensions,
+
     // General
     RunArkeCommand(String),
     RunSystem(extras::System),
@@ -134,6 +142,7 @@ pub enum ActionOutcome {
     ShowInspector { title: SharedString, body: String },
     SkipUpdate(String),
     CheckForUpdates,
+    ReloadExtensions,
 }
 
 fn act(
@@ -173,6 +182,19 @@ pub fn actions_for(entry: &Entry) -> Vec<ContextAction> {
         Target::Calc { expr, result } => calc_actions(expr, result),
         Target::Paste(text) => emoji_actions(text),
         Target::WebSearch { query, url } => web_search_actions(query, url),
+        Target::OpenUrl(url) => vec![
+            act("Open in Browser", None, Some("↵"), IconName::Globe, "Web", false, ActionKind::OpenUrl(url.clone())),
+            act("Copy URL", None, Some("Ctrl ↵"), IconName::Copy, "Copy", false, ActionKind::CopyText(url.clone())),
+        ],
+        Target::Torrent(t) => torrent_actions(t),
+        Target::LaunchRustTorrent => vec![
+            act("Launch rustTorrent", None, Some("↵"), IconName::Play, "rustTorrent", false, ActionKind::OpenRustTorrent),
+            act("Open Web UI", None, Some("Ctrl ↵"), IconName::Globe, "rustTorrent", false, ActionKind::OpenUrl(integrations::rtbit_base_url())),
+        ],
+        Target::Extension(ext) => extension_actions(ext),
+        Target::ReloadExtensions => vec![
+            act("Reload Extensions", None, Some("↵"), IconName::RefreshCw, "Extensions", false, ActionKind::ReloadExtensions),
+        ],
         Target::Ask(q) => vec![
             act("Ask Local LLM", None, Some("↵"), IconName::Bot, "LLM", false, ActionKind::AskLlm(q.clone())),
             act("Copy Question", None, Some("Ctrl ↵"), IconName::Copy, "Copy", false, ActionKind::CopyText(q.clone())),
@@ -304,7 +326,7 @@ fn folder_actions(path: &Path) -> Vec<ContextAction> {
         act("Open in New Arke Tab", None, Some("Ctrl ↵"), IconName::Plus, "Arke", false, ActionKind::OpenFolderInArke(path.to_path_buf(), true)),
         act("Open in Windows Terminal", None, None, IconName::SquareTerminal, "Open", false, ActionKind::OpenInTerminal(path.to_path_buf())),
     ];
-    for editor in extras::detected_editors().into_iter().take(4) {
+    for editor in extras::detected_editors().into_iter().take(6) {
         out.push(act(
             format!("Open in {}", editor.name),
             None,
@@ -332,7 +354,7 @@ fn project_actions(path: &Path) -> Vec<ContextAction> {
         act("Open in Arke", None, Some("↵"), IconName::FolderOpen, "Project", false, ActionKind::OpenFolderInArke(path.to_path_buf(), false)),
         act("Open in Windows Terminal", None, Some("Ctrl ↵"), IconName::SquareTerminal, "Project", false, ActionKind::OpenInTerminal(path.to_path_buf())),
     ];
-    for editor in extras::detected_editors().into_iter().take(4) {
+    for editor in extras::detected_editors().into_iter().take(6) {
         out.push(act(
             format!("Open in {}", editor.name),
             None,
@@ -365,7 +387,7 @@ fn arke_location_actions(loc: &arke::ArkeLocation) -> Vec<ContextAction> {
     match loc {
         arke::ArkeLocation::Folder(p) => {
             out.push(act("Open in Windows Terminal", None, None, IconName::SquareTerminal, "Open", false, ActionKind::OpenInTerminal(p.clone())));
-            for editor in extras::detected_editors().into_iter().take(3) {
+            for editor in extras::detected_editors().into_iter().take(5) {
                 out.push(act(format!("Open in {}", editor.name), None, None, IconName::ExternalLink, "Open With", false, ActionKind::OpenWithApp(p.clone(), editor)));
             }
             out.push(act("Copy Path", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(p.display().to_string())));
@@ -526,6 +548,61 @@ pub fn actions_for_chat() -> Vec<ContextAction> {
     ]
 }
 
+fn torrent_actions(t: &integrations::TorrentInfo) -> Vec<ContextAction> {
+    let mut out = vec![
+        act(
+            if t.paused { "Resume Torrent" } else { "Pause Torrent" },
+            Some(t.state.clone().into()),
+            Some("↵"),
+            if t.paused { IconName::Play } else { IconName::Ban },
+            "rustTorrent",
+            false,
+            ActionKind::ToggleTorrent {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                pause: !t.paused,
+            },
+        ),
+        act("Open in rustTorrent", None, Some("Ctrl ↵"), IconName::ExternalLink, "rustTorrent", false, ActionKind::OpenRustTorrent),
+    ];
+    if let Some(dir) = &t.output_folder {
+        out.push(act("Open Folder in Arke", None, None, IconName::FolderOpen, "Arke", false, ActionKind::OpenFolderInArke(dir.clone(), false)));
+        out.push(act("Open Folder in New Arke Tab", None, None, IconName::Plus, "Arke", false, ActionKind::OpenFolderInArke(dir.clone(), true)));
+        out.push(act("Copy Output Folder", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(dir.display().to_string())));
+    }
+    out.push(act("Copy Torrent Name", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(t.name.clone())));
+    out
+}
+
+fn extension_actions(ext: &extensions::ExtEntry) -> Vec<ContextAction> {
+    let (primary_label, primary_icon) = match ext.mode {
+        extensions::ExtMode::Copy => ("Run & Copy Output", IconName::Copy),
+        extensions::ExtMode::OpenUrl => ("Open URL", IconName::Globe),
+        extensions::ExtMode::Toast | extensions::ExtMode::Run => ("Run Extension", IconName::Play),
+    };
+    let mut out = vec![act(
+        primary_label,
+        None,
+        Some("↵"),
+        primary_icon,
+        "Extension",
+        false,
+        ActionKind::RunExtension(ext.clone()),
+    )];
+    if let Some(path) = &ext.source_path {
+        out.push(act("Edit Manifest", None, Some("Ctrl ↵"), IconName::FileText, "Extension", false, ActionKind::OpenDefault(path.clone())));
+        out.push(act("Show Manifest in Arke", None, None, IconName::FolderOpen, "Arke", false, ActionKind::RevealInArke(path.clone(), false)));
+        if let Some(url) = &ext.url {
+            out.push(act("Copy URL", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(url.clone())));
+        }
+    } else if let Some(url) = &ext.url {
+        out.push(act("Copy URL", None, Some("Ctrl ↵"), IconName::Copy, "Copy", false, ActionKind::CopyText(url.clone())));
+    }
+    out.push(act("Reload Extensions", None, None, IconName::RefreshCw, "Extension", false, ActionKind::ReloadExtensions));
+    out.push(act("Copy Extension ID", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(ext.id.clone())));
+    out
+}
+
 /// Execute an action. State-level actions affecting `Launcher` return a matching `ActionOutcome`.
 pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
     match action.clone() {
@@ -549,6 +626,79 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         }
         ActionKind::SkipUpdate(ver) => return ActionOutcome::SkipUpdate(ver),
         ActionKind::CheckForUpdates => return ActionOutcome::CheckForUpdates,
+        ActionKind::ReloadExtensions => return ActionOutcome::ReloadExtensions,
+
+        // rustTorrent (rtbit)
+        ActionKind::OpenRustTorrent => integrations::open_rust_torrent(),
+        ActionKind::ToggleTorrent { id, name, pause } => {
+            let verb = if pause { "Paused" } else { "Resumed" };
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { integrations::set_torrent_paused(&id, pause) })
+                    .await;
+                let _ = cx.update(|cx| match res {
+                    Ok(()) => toast(format!("{verb} {name}"), cx),
+                    Err(e) => toast(format!("rustTorrent error: {e}"), cx),
+                });
+            })
+            .detach();
+        }
+
+        // Tier 3 Extensions
+        ActionKind::RunExtension(ext) => match ext.mode {
+            extensions::ExtMode::OpenUrl => {
+                if let Some(url) = ext.url {
+                    cx.open_url(&url);
+                }
+            }
+            extensions::ExtMode::Run => {
+                if let Err(e) = extensions::spawn_run(&ext) {
+                    toast(format!("{} failed: {e}", ext.name), cx);
+                }
+            }
+            extensions::ExtMode::Copy => {
+                let name = ext.name.clone();
+                cx.spawn(async move |cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { extensions::run_capture(&ext) })
+                        .await;
+                    let _ = cx.update(|cx| match res {
+                        Ok(stdout) => {
+                            let trimmed = stdout.trim().to_string();
+                            if trimmed.is_empty() {
+                                toast(format!("{name}: no output"), cx);
+                            } else {
+                                cx.write_to_clipboard(ClipboardItem::new_string(trimmed));
+                                toast(format!("Copied: {name}"), cx);
+                            }
+                        }
+                        Err(e) => toast(format!("{name} failed: {e}"), cx),
+                    });
+                })
+                .detach();
+            }
+            extensions::ExtMode::Toast => {
+                let name = ext.name.clone();
+                cx.spawn(async move |cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { extensions::run_capture(&ext) })
+                        .await;
+                    let _ = cx.update(|cx| match res {
+                        Ok(stdout) => {
+                            let msg = extensions::first_non_empty_line(&stdout)
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| format!("{name} finished"));
+                            toast(msg, cx);
+                        }
+                        Err(e) => toast(format!("{name} failed: {e}"), cx),
+                    });
+                })
+                .detach();
+            }
+        },
 
         // Process actions
         ActionKind::EndProcess(pid, name) => match integrations::kill(pid, &name) {
@@ -920,5 +1070,41 @@ mod tests {
         assert!(upd.iter().any(|a| a.label.as_ref() == "Open Release on GitHub"));
         assert!(upd.iter().any(|a| a.label.as_ref() == "View Release Notes"));
         assert!(upd.iter().any(|a| a.label.as_ref() == "Skip This Version"));
+
+        let tor = actions_for(&mk(
+            Target::Torrent(integrations::TorrentInfo {
+                id: "0".into(),
+                name: "Ubuntu.iso".into(),
+                state: "Downloading".into(),
+                paused: false,
+                progress_pct: 42.0,
+                down_speed: Some("10.0 MiB/s".into()),
+                up_speed: None,
+                output_folder: Some(PathBuf::from(r"D:\Downloads")),
+            }),
+            "Ubuntu.iso",
+        ));
+        assert_eq!(tor[0].label.as_ref(), "Pause Torrent");
+        assert_eq!(tor[1].label.as_ref(), "Open in rustTorrent");
+        assert!(tor.iter().any(|a| a.label.as_ref() == "Open Folder in Arke"));
+
+        let ext = actions_for(&mk(
+            Target::Extension(extensions::ExtEntry {
+                id: "uuid-gen".into(),
+                name: "Generate UUID".into(),
+                detail: "Create a UUID".into(),
+                keywords: vec!["uuid".into()],
+                program: "powershell.exe".into(),
+                args: vec![],
+                mode: extensions::ExtMode::Copy,
+                url: None,
+                terminal: false,
+                source_path: Some(PathBuf::from(r"C:\ext\uuid.json")),
+            }),
+            "Generate UUID",
+        ));
+        assert_eq!(ext[0].label.as_ref(), "Run & Copy Output");
+        assert_eq!(ext[1].label.as_ref(), "Edit Manifest");
+        assert!(ext.iter().any(|a| a.label.as_ref() == "Reload Extensions"));
     }
 }
