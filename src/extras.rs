@@ -990,7 +990,7 @@ pub fn copy_image(path: &std::path::Path) -> Option<()> {
 /// One Arklight at a time. The first copy gets a "show" signal to watch (Some), and a later launch
 /// (the desktop shortcut, say) fires that signal so the running copy opens the launcher, and gets None.
 /// When `wait_for_exit` is true (after a self-update relaunch), retries briefly while the old copy exits.
-pub fn single_instance(wait_for_exit: bool) -> Option<isize> {
+pub fn single_instance(wait_for_exit: bool, background: bool) -> Option<isize> {
     use windows::Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, SetEvent},
@@ -1004,6 +1004,10 @@ pub fn single_instance(wait_for_exit: bool) -> Option<isize> {
                     let _ = CloseHandle(event);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
+                }
+                if background {
+                    let _ = CloseHandle(event);
+                    return None;
                 }
                 // Windows lets only the program you just started take focus: pass that on to the running copy.
                 let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(

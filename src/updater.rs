@@ -236,7 +236,7 @@ pub fn install_update(info: &UpdateInfo) -> Result<(), String> {
     }
 
     Process::new(&exe)
-        .args(["--after-update", "--show"])
+        .args(["--after-update"])
         .spawn()
         .map_err(|e| format!("Updated, please reopen Arklight ({e})"))?;
     Ok(())

@@ -2226,12 +2226,11 @@ fn toggle(cx: &mut App) {
 fn main() {
     let after_update = std::env::args().any(|a| a == "--after-update");
     // Already running: that copy opens the launcher instead (wait briefly after a self-update relaunch).
-    let Some(show_signal) = extras::single_instance(after_update) else { return };
+    // --background (logon) starts without opening the launcher.
+    let background = std::env::args().any(|a| a == "--background");
+    let Some(show_signal) = extras::single_instance(after_update, background) else { return };
     std::thread::spawn(updater::cleanup_old_binary);
-    // The desktop shortcut passes --show; the logon shortcut starts quietly.
-    let show_now = std::env::args().any(|a| a == "--show");
-    let mut catalog = arke::commands();
-    catalog.extend(system_entries());
+    let catalog = system_entries();
 
     // Alt+Space like Raycast; Ctrl+Alt+Space if another launcher already holds it.
     extras::start_win_key_hook();
@@ -2295,9 +2294,6 @@ fn main() {
             .detach();
             cx.spawn(async move |cx| {
                 let _keep = hotkeys;
-                if show_now {
-                    let _ = cx.update(toggle);
-                }
                 loop {
                     cx.background_executor().timer(Duration::from_millis(30)).await;
                     if extras::show_requested(show_signal) {
@@ -2342,6 +2338,22 @@ fn main() {
                 });
             })
             .detach();
+            // At logon Arklight can be up before Arke, which file search and these commands need: start it and retry.
+            cx.spawn(async move |cx| {
+                for attempt in 0..60 {
+                    let commands = cx.background_executor().spawn(async { arke::commands() }).await;
+                    if !commands.is_empty() {
+                        let _ = cx.update(|cx| cx.global_mut::<Catalog>().0.extend(commands));
+                        return;
+                    }
+                    let Some(exe) = arke::arke_exe() else { return };
+                    if attempt == 0 {
+                        let _ = std::process::Command::new(exe).arg("--background").spawn();
+                    }
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                }
+            })
+            .detach();
             // Apps load in the background so the window shows at once.
             cx.spawn(async move |cx| {
                 let apps = cx.background_executor().spawn(async { installed_apps() }).await;
@@ -2361,7 +2373,9 @@ fn main() {
                 });
             })
             .detach();
-            toggle(cx); // show it on first launch
+            if !background {
+                toggle(cx);
+            }
         });
 }
 

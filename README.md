@@ -35,8 +35,8 @@ It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file 
 
 1. Install [Arke](https://github.com/Koimsurai/Arke/releases). Arklight needs it for file search; keep it running.
 2. Download `arklight.exe` from [Releases](../../releases) and run it. Windows may warn that it's from an unknown publisher (it isn't code-signed): click **More info → Run anyway**.
-3. To start it with Windows: press Win+R, type `shell:startup`, and put a shortcut to `arklight.exe` in that folder.
-4. Optional: a desktop shortcut to `arklight.exe` with `--show` after it opens the launcher on double-click. Launching Arklight while it runs just opens the launcher; it never starts a second copy.
+3. To start it with Windows: press Win+R, type `shell:startup`, and put a shortcut to `arklight.exe` in that folder. Add ` --background` to the end of the shortcut's Target so it starts without opening.
+4. Optional: a desktop shortcut to `arklight.exe` opens the launcher on double-click. Launching Arklight while it runs just opens the launcher; it never starts a second copy.
 
 If something else already uses Alt+Space (PowerToys Run, for example), Arklight uses **Ctrl+Alt+Space** instead.
 
@@ -62,4 +62,4 @@ Needs Rust 1.100 or newer.
 cargo build --release
 ```
 
-The exe is in `target\release\arklight.exe`. `tools\install.ps1` copies it to `%LOCALAPPDATA%\Programs\Arklight`, adds it to Startup and the desktop, and starts it.
+The exe is in `target\release\arklight.exe`. `tools\install.ps1` copies it to `%LOCALAPPDATA%\Programs\Arklight`, makes it start with Windows (a logon task, faster than the Startup folder), adds it to the desktop, and starts it.
