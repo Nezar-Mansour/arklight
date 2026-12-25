@@ -142,6 +142,7 @@ fn media(ui: &mut Ui, r: Rect) {
             ui.picture(&IconRef::App(t.app.clone()), cover.center(44.0, 44.0));
         }
     }
+    ui.spot(cover, &t.title, 13.0, Act::MediaApp);
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
     if t.sources > 1 {
@@ -150,6 +151,7 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
+    ui.spot(top, &t.title, 8.0, Act::MediaApp);
     let mut keys = a.cut_bottom(32.0);
     let now = t.now();
     if t.duration > 0.0 {

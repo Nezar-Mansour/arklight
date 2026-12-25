@@ -475,7 +475,7 @@ fn media_pill(f: &mut Flow, st: &State) {
         let info_r = rect(from, 3.0, f.x - from, f.h - 6.0);
         if let Some(ui) = &mut f.ui {
             let label = if t.artist.is_empty() { t.title.clone() } else { format!("{} – {}", t.title, t.artist) };
-            let s = ui.spot(info_r, &label, 12.0, Act::Toggle(What::Home));
+            let s = ui.spot(info_r, &label, 12.0, Act::MediaApp);
             s.alt = Act::Open(What::Menu(Menu::Bar));
             s.tip = Some(label);
         }

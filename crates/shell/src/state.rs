@@ -162,6 +162,8 @@ pub enum Act {
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
+    /// Focus or launch the app currently playing media (e.g. Spotify).
+    MediaApp,
     Timer(i64),
     Focus,
     TimerPause,

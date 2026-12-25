@@ -142,6 +142,7 @@ impl App {
                 }
                 let _ = self.to.media.send(c);
             }
+            Act::MediaApp => self.open_media_app(at),
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
             Act::TimerPause => {
@@ -442,6 +443,38 @@ impl App {
             }
         }
     }
+    /// Focus or restore the app behind the current media session (e.g. Spotify, Chrome).
+    fn open_media_app(&mut self, at: At) {
+        let Some(source) = self.st.track.as_ref().map(|t| t.app.clone()).filter(|s| !s.is_empty()) else {
+            self.open(What::Home, Some(at.monitor), None);
+            return;
+        };
+        match resolve_media_target(&source, &self.st.wins, &self.st.owner, &self.st.apps) {
+            MediaTarget::Windows(hwnds, owner_id) => {
+                self.close(false);
+                if let Some(id) = owner_id {
+                    self.poke(&id, Poke::Hop(STEP));
+                }
+                let active_pos = hwnds.iter().position(|h| *h == self.st.active);
+                let active_min = active_pos.is_some_and(|i| self.st.wins.iter().any(|w| w.hwnd == hwnds[i] && w.minimized));
+                let target = match active_pos.filter(|_| !active_min) {
+                    Some(_) if hwnds.len() > 1 => *hwnds.last().unwrap(),
+                    _ => hwnds[0],
+                };
+                wins::activate(target);
+            }
+            MediaTarget::LaunchApp(id) => self.launch(id, false),
+            MediaTarget::LaunchRaw(raw) => {
+                self.expect();
+                self.close(false);
+                util::thread("open media app", move || {
+                    if !apps::launch(&raw, false) && raw.to_ascii_lowercase().ends_with(".exe") {
+                        util::run(&raw, "", false);
+                    }
+                });
+            }
+        }
+    }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
@@ -616,5 +649,173 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MediaTarget {
+    Windows(Vec<isize>, Option<String>),
+    LaunchApp(String),
+    LaunchRaw(String),
+}
+
+fn path_file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+fn path_stem_lower(path: &str) -> String {
+    let name = path_file_name(path);
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .or_else(|| name.rsplit_once('.').map(|(s, _)| s))
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+fn media_tokens(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let low = source.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return out;
+    }
+    let stem = path_stem_lower(&low);
+    if !stem.is_empty() && !stem.contains('!') {
+        out.push(stem);
+    }
+    if let Some((pkg, app_part)) = low.split_once('!') {
+        let app_stem = path_stem_lower(app_part);
+        if !app_stem.is_empty() && !matches!(app_stem.as_str(), "app" | "application" | "main") {
+            out.push(app_stem);
+        }
+        let family = pkg.split('_').next().unwrap_or(pkg);
+        if !family.is_empty() {
+            out.push(family.to_string());
+        }
+        if let Some(short) = family.rsplit('.').next() {
+            if short.len() >= 3 && !matches!(short, "app" | "desktop" | "windows") {
+                out.push(short.to_string());
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+fn resolve_media_target(
+    source: &str,
+    wins_list: &[wins::Win],
+    owner: &std::collections::HashMap<isize, String>,
+    installed: &[apps::App],
+) -> MediaTarget {
+    let src_low = source.trim().to_ascii_lowercase();
+    let tokens = media_tokens(source);
+    let src_pkg = src_low.split('!').next().and_then(|p| p.split('_').next()).unwrap_or("");
+
+    // 1. Exact match against open windows (AUMID, resolved task owner, or exe filename/stem).
+    let mut matched: Vec<isize> = wins_list
+        .iter()
+        .filter(|w| {
+            w.aumid.eq_ignore_ascii_case(&src_low)
+                || owner.get(&w.hwnd).is_some_and(|o| o.eq_ignore_ascii_case(&src_low))
+                || (!w.exe.is_empty() && path_file_name(&w.exe).eq_ignore_ascii_case(path_file_name(&src_low)))
+        })
+        .map(|w| w.hwnd)
+        .collect();
+
+    // 2. Token match against open windows (handles Store AUMID like "SpotifyAB.SpotifyMusic_...!Spotify" <-> Spotify.exe, "Chrome" <-> chrome.exe).
+    if matched.is_empty() && !tokens.is_empty() {
+        matched = wins_list
+            .iter()
+            .filter(|w| {
+                let exe_stem = path_stem_lower(&w.exe);
+                let aumid_low = w.aumid.to_ascii_lowercase();
+                tokens.iter().any(|tok| {
+                    (!exe_stem.is_empty() && (exe_stem == *tok || (tok.len() >= 4 && exe_stem.contains(tok.as_str()))))
+                        || (!aumid_low.is_empty() && tok.len() >= 4 && aumid_low.contains(tok.as_str()))
+                }) || (!src_pkg.is_empty() && src_pkg.len() >= 5 && !aumid_low.is_empty() && aumid_low.starts_with(src_pkg))
+            })
+            .map(|w| w.hwnd)
+            .collect();
+    }
+
+    if !matched.is_empty() {
+        let owner_id = owner.get(&matched[0]).cloned();
+        return MediaTarget::Windows(matched, owner_id);
+    }
+
+    // 3. Match installed apps (brings tray-minimized Spotify back to foreground cleanly).
+    if let Some(app) = installed.iter().find(|a| {
+        a.id.eq_ignore_ascii_case(&src_low)
+            || (!a.target.is_empty() && path_file_name(&a.target).eq_ignore_ascii_case(path_file_name(&src_low)))
+    }) {
+        return MediaTarget::LaunchApp(app.id.clone());
+    }
+    if !tokens.is_empty() {
+        if let Some(app) = installed.iter().find(|a| {
+            let t_stem = path_stem_lower(&a.target);
+            let n_low = a.name.to_ascii_lowercase();
+            let id_low = a.id.to_ascii_lowercase();
+            tokens.iter().any(|tok| {
+                (!t_stem.is_empty() && t_stem == *tok)
+                    || n_low == *tok
+                    || (tok.len() >= 4 && (n_low.contains(tok.as_str()) || id_low.contains(tok.as_str())))
+            })
+        }) {
+            return MediaTarget::LaunchApp(app.id.clone());
+        }
+    }
+
+    MediaTarget::LaunchRaw(source.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn win(hwnd: isize, aumid: &str, exe: &str) -> wins::Win {
+        wins::Win { hwnd, title: "Spotify".into(), aumid: aumid.into(), exe: exe.into(), pid: 1, minimized: false, monitor: 1 }
+    }
+
+    fn app(id: &str, name: &str, target: &str) -> apps::App {
+        apps::App { id: id.into(), name: name.into(), target: target.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn media_click_matches_win32_spotify_window() {
+        let w = vec![win(42, "", r"C:\Users\Alex\AppData\Roaming\Spotify\Spotify.exe")];
+        let mut owner = HashMap::new();
+        owner.insert(42, "Spotify.exe".into());
+        assert_eq!(
+            resolve_media_target("Spotify.exe", &w, &owner, &[]),
+            MediaTarget::Windows(vec![42], Some("Spotify.exe".into()))
+        );
+    }
+
+    #[test]
+    fn media_click_matches_store_spotify_to_win32_window() {
+        let w = vec![win(77, "", r"C:\Program Files\WindowsApps\Spotify\Spotify.exe")];
+        assert_eq!(
+            resolve_media_target("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", &w, &HashMap::new(), &[]),
+            MediaTarget::Windows(vec![77], None)
+        );
+    }
+
+    #[test]
+    fn media_click_launches_installed_app_when_minimized_to_tray() {
+        let apps = vec![app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify", "")];
+        assert_eq!(
+            resolve_media_target("Spotify.exe", &[], &HashMap::new(), &apps),
+            MediaTarget::LaunchApp("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into())
+        );
+    }
+
+    #[test]
+    fn media_click_matches_chrome_aumid_to_browser_window() {
+        let w = vec![win(99, "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe")];
+        assert_eq!(
+            resolve_media_target("Chrome", &w, &HashMap::new(), &[]),
+            MediaTarget::Windows(vec![99], None)
+        );
     }
 }

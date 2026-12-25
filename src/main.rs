@@ -27,10 +27,10 @@ use gpui::{
     ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, QuitMode, Render,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, hsla, img,
-    prelude::FluentBuilder, px, size,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
-    ActiveTheme, IconName, IndexPath, Root, Sizable, StyledExt, Theme, ThemeMode,
+    ActiveTheme, Icon, IconName, IndexPath, Root, Sizable, StyledExt, Theme, ThemeMode,
     command::{Command, CommandGroup, CommandItem, CommandState},
     text::TextView,
 };
@@ -452,40 +452,116 @@ fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(SharedString,
     out
 }
 
-/// Dark, translucent and quiet, to sit next to Arke.
-fn apply_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
-    let t = Theme::global_mut(cx);
-    let white = |a: f32| hsla(0., 0., 1., a);
-    let clear = hsla(0., 0., 0., 0.);
-    t.popover = clear;
-    t.background = clear;
-    t.foreground = hsla(240. / 360., 0.1, 0.94, 1.);
-    t.popover_foreground = t.foreground;
-    t.muted_foreground = hsla(235. / 360., 0.08, 0.6, 1.);
-    t.accent = white(0.085);
-    t.accent_foreground = t.foreground;
-    t.border = white(0.07);
-    t.input = clear;
-    t.primary = hsla(232. / 360., 0.9, 0.72, 1.);
-    t.caret = t.primary;
-    t.ring = clear;
-    t.selection = hsla(232. / 360., 0.9, 0.72, 0.3);
-    t.radius = px(8.);
-    t.radius_lg = px(12.);
+fn shell_hsla(c: smooth_shell::ShellColor) -> Hsla {
+    gpui::Rgba { r: c.r, g: c.g, b: c.b, a: c.a }.into()
 }
 
-fn kbd(key: impl Into<SharedString>, cx: &App) -> gpui::Div {
+fn shell_alpha(c: smooth_shell::ShellColor, a: f32) -> Hsla {
+    shell_hsla(c.alpha(a))
+}
+
+/// Top and bottom glass stops for the frosted launcher surface, matched to Smooth's live palette.
+fn glass_stops(pal: &smooth_shell::ShellPalette) -> (Hsla, Hsla) {
+    if pal.dark {
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.14).clamp(0.72, 0.88));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.18).clamp(0.80, 0.94));
+        (top, bot)
+    } else {
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.04).clamp(0.80, 0.92));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.06).clamp(0.86, 0.95));
+        (top, bot)
+    }
+}
+
+/// Deeper frosted glass surface for floating overlays (Action Panel, Inspector, Rename).
+fn overlay_glass_bg(pal: &smooth_shell::ShellPalette) -> gpui::Background {
+    let top = shell_alpha(pal.solid.mix(pal.tint.0, 0.35), if pal.dark { 0.95 } else { 0.97 });
+    let bot = shell_alpha(pal.solid, if pal.dark { 0.97 } else { 0.98 });
+    linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bot, 1.))
+}
+
+/// Synchronize GPUI's global theme with Smooth's live wallpaper-derived Liquid Glass palette.
+fn apply_theme_from_palette(pal: &smooth_shell::ShellPalette, cx: &mut App) {
+    Theme::change(if pal.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let t = Theme::global_mut(cx);
+    let clear = hsla(0., 0., 0., 0.);
+    let sel_bg = if pal.dark {
+        pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.42).alpha(0.15)
+    } else {
+        pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.72).alpha(0.55)
+    };
+    t.popover = clear;
+    t.background = clear;
+    t.foreground = shell_hsla(pal.text);
+    t.popover_foreground = t.foreground;
+    t.muted_foreground = shell_hsla(pal.dim);
+    t.accent = shell_hsla(sel_bg);
+    t.accent_foreground = t.foreground;
+    t.border = shell_hsla(pal.line);
+    t.input = clear;
+    t.primary = shell_hsla(pal.accent);
+    t.caret = t.primary;
+    t.ring = clear;
+    t.selection = shell_alpha(pal.accent, 0.28);
+    t.radius = px(10.);
+    t.radius_lg = px(14.);
+}
+
+fn kbd(key: impl Into<SharedString>, pal: &smooth_shell::ShellPalette) -> gpui::Div {
     div()
         .px_1p5()
-        .rounded(px(4.))
-        .bg(hsla(0., 0., 1., 0.08))
-        .text_color(cx.theme().foreground)
+        .py(px(1.))
+        .rounded(px(5.))
+        .bg(shell_hsla(pal.track))
+        .border_1()
+        .border_color(shell_hsla(pal.line))
+        .text_color(shell_hsla(pal.text))
         .child(key.into())
 }
 
-fn hint(label: impl Into<SharedString>, key: impl Into<SharedString>, cx: &App) -> gpui::Div {
-    div().flex().items_center().gap_1p5().child(label.into()).child(kbd(key, cx))
+fn hint(label: impl Into<SharedString>, key: impl Into<SharedString>, pal: &smooth_shell::ShellPalette) -> gpui::Div {
+    div().flex().items_center().gap_1p5().child(label.into()).child(kbd(key, pal))
+}
+
+fn tag_pill(tag: &'static str, pal: &smooth_shell::ShellPalette) -> gpui::Div {
+    let (bg, border, text) = match tag {
+        "ON" => (shell_alpha(pal.good, 0.16), shell_alpha(pal.good, 0.36), shell_hsla(pal.good)),
+        "OFF" => (shell_hsla(pal.card), shell_hsla(pal.line), shell_hsla(pal.faint)),
+        "2FA" => (shell_alpha(pal.warn, 0.16), shell_alpha(pal.warn, 0.36), shell_hsla(pal.warn)),
+        "Shell" | "Panel" | "Update" | "Mode" | "Copy" => (
+            shell_alpha(pal.accent, 0.15),
+            shell_alpha(pal.accent, 0.32),
+            shell_hsla(pal.accent),
+        ),
+        _ => (shell_hsla(pal.card), shell_hsla(pal.line), shell_hsla(pal.dim)),
+    };
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_xs()
+        .font_medium()
+        .text_color(text)
+        .child(tag)
+}
+
+fn fmt_timer_short(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+}
+
+fn short_chip_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    } else {
+        s.to_string()
+    }
 }
 
 fn short_hint_label(label: &str) -> SharedString {
@@ -1766,9 +1842,18 @@ impl Launcher {
         }));
     }
 
-    fn render_action_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn render_action_panel(&self, pal: &smooth_shell::ShellPalette, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let panel = self.action_panel.as_ref()?;
-        let (fg, muted, primary) = (cx.theme().foreground, cx.theme().muted_foreground, cx.theme().primary);
+        let (fg, muted, primary) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.accent));
+        let danger_color = shell_hsla(pal.bad);
+        let sel_bg = shell_hsla(if pal.dark {
+            pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.40).alpha(0.16)
+        } else {
+            pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.70).alpha(0.55)
+        });
+        let hover_bg = shell_hsla(pal.glow);
+        let line = shell_hsla(pal.line);
+        let rim = shell_hsla(pal.rim);
         let filtered = panel.filtered();
         let selected = panel.selected;
         let armed = panel.armed;
@@ -1793,6 +1878,7 @@ impl Launcher {
                         .pt_2()
                         .pb_1()
                         .text_xs()
+                        .font_medium()
                         .text_color(muted)
                         .child(act.section)
                         .into_any_element(),
@@ -1800,7 +1886,6 @@ impl Launcher {
             }
             let is_sel = pos == selected;
             let is_armed = armed == Some(*orig_ix);
-            let danger_color = hsla(0.02, 0.85, 0.65, 1.);
             let icon_color = if act.destructive { danger_color } else { fg };
             let text_color = if act.destructive { danger_color } else { fg };
             let label = if is_armed {
@@ -1821,10 +1906,10 @@ impl Launcher {
                     .px_2p5()
                     .py_1p5()
                     .mx_1()
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .cursor_pointer()
-                    .when(is_sel, |d| d.bg(hsla(0., 0., 1., 0.1)))
-                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .when(is_sel, |d| d.bg(sel_bg))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if destructive && this.action_panel.as_ref().and_then(|p| p.armed) != Some(orig_ix) {
@@ -1843,7 +1928,7 @@ impl Launcher {
                     .child(div().flex_none().text_color(icon_color).child(act.icon.clone()))
                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text_color).child(label))
                     .children(act.detail.clone().map(|d| div().flex_none().text_xs().text_color(muted).child(d)))
-                    .children(act.shortcut.map(|s| div().flex_none().text_xs().child(kbd(s, cx))))
+                    .children(act.shortcut.map(|s| div().flex_none().text_xs().child(kbd(s, pal))))
                     .into_any_element(),
             );
         }
@@ -1863,28 +1948,28 @@ impl Launcher {
             div()
                 .absolute()
                 .right_3()
-                .bottom(px(46.))
-                .w(px(330.))
-                .max_h(px(340.))
+                .bottom(px(50.))
+                .w(px(340.))
+                .max_h(px(360.))
                 .flex()
                 .flex_col()
-                .rounded(px(10.))
+                .rounded(px(12.))
                 .border_1()
-                .border_color(hsla(0., 0., 1., 0.12))
-                .bg(hsla(235. / 360., 0.14, 0.10, 0.96))
+                .border_color(rim)
+                .bg(overlay_glass_bg(pal))
                 .overflow_hidden()
                 .child(
                     div()
                         .px_3()
                         .py_2()
                         .border_b_1()
-                        .border_color(hsla(0., 0., 1., 0.08))
+                        .border_color(line)
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(div().text_xs().font_medium().truncate().text_color(fg).child(title))
-                        .child(div().size(px(6.)).rounded_full().bg(primary)),
+                        .child(div().size(px(7.)).rounded_full().bg(primary)),
                 )
                 .child(
                     div()
@@ -1903,7 +1988,7 @@ impl Launcher {
                         .px_3()
                         .py_2()
                         .border_t_1()
-                        .border_color(hsla(0., 0., 1., 0.08))
+                        .border_color(line)
                         .text_xs()
                         .text_color(if filter_is_empty { muted } else { fg })
                         .child(filter_display),
@@ -1911,28 +1996,28 @@ impl Launcher {
         )
     }
 
-    fn render_inspector(&self, cx: &App) -> Option<gpui::Div> {
+    fn render_inspector(&self, pal: &smooth_shell::ShellPalette) -> Option<gpui::Div> {
         let insp = self.inspector.as_ref()?;
-        let (fg, muted, primary) = (cx.theme().foreground, cx.theme().muted_foreground, cx.theme().primary);
+        let (fg, muted, primary) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.accent));
         let scroll = insp.scroll.clone();
         Some(
             div()
                 .absolute()
                 .inset_4()
-                .bottom(px(52.))
+                .bottom(px(54.))
                 .flex()
                 .flex_col()
-                .rounded(px(10.))
+                .rounded(px(12.))
                 .border_1()
-                .border_color(hsla(0., 0., 1., 0.12))
-                .bg(hsla(235. / 360., 0.14, 0.10, 0.97))
+                .border_color(shell_hsla(pal.rim))
+                .bg(overlay_glass_bg(pal))
                 .overflow_hidden()
                 .child(
                     div()
                         .px_4()
                         .py_2p5()
                         .border_b_1()
-                        .border_color(hsla(0., 0., 1., 0.08))
+                        .border_color(shell_hsla(pal.line))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1961,26 +2046,26 @@ impl Launcher {
         )
     }
 
-    fn render_rename_prompt(&self, cx: &App) -> Option<gpui::Div> {
+    fn render_rename_prompt(&self, pal: &smooth_shell::ShellPalette) -> Option<gpui::Div> {
         let rename = self.rename_prompt.as_ref()?;
-        let (fg, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+        let (fg, muted) = (shell_hsla(pal.text), shell_hsla(pal.dim));
         let parent = rename.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
         Some(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(120.))
+                .top(px(128.))
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(460.))
+                        .w(px(470.))
                         .p_4()
-                        .rounded(px(10.))
+                        .rounded(px(12.))
                         .border_1()
-                        .border_color(hsla(0., 0., 1., 0.14))
-                        .bg(hsla(235. / 360., 0.14, 0.10, 0.98))
+                        .border_color(shell_hsla(pal.rim))
+                        .bg(overlay_glass_bg(pal))
                         .flex()
                         .flex_col()
                         .gap_2p5()
@@ -1990,16 +2075,16 @@ impl Launcher {
                             div()
                                 .px_3()
                                 .py_2()
-                                .rounded(px(6.))
+                                .rounded(px(8.))
                                 .border_1()
-                                .border_color(cx.theme().primary)
-                                .bg(hsla(0., 0., 1., 0.05))
+                                .border_color(shell_hsla(pal.accent))
+                                .bg(shell_hsla(pal.well))
                                 .text_sm()
                                 .text_color(fg)
                                 .child(rename.input.clone()),
                         )
                         .children(rename.error.clone().map(|e| {
-                            div().text_xs().text_color(hsla(0.02, 0.85, 0.65, 1.)).child(e)
+                            div().text_xs().text_color(shell_hsla(pal.bad)).child(e)
                         }))
                         .child(div().text_xs().text_color(muted).child("Enter to rename · Esc to cancel")),
                 ),
@@ -2014,7 +2099,13 @@ impl Render for Launcher {
             self.state.update(cx, |s, cx| s.set_selected_index(Some(ix), window, cx));
         }
 
-        let (muted, fg) = (cx.theme().muted_foreground, cx.theme().foreground);
+        let snap = shell_snapshot(cx);
+        let pal = snap.palette;
+        let (fg, muted, primary) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.accent));
+        let (glass_top, glass_bot) = glass_stops(&pal);
+        let rim = shell_hsla(pal.rim);
+        let line = shell_hsla(pal.line);
+        let card = shell_hsla(pal.card);
         let cache = cx.global::<IconCache>();
         let missing: Vec<String> = self
             .groups
@@ -2051,6 +2142,11 @@ impl Render for Launcher {
                 detail = SharedString::default();
             }
             let armed = detail.as_ref() == "Press Enter again to confirm";
+            let warn_col = shell_hsla(pal.bad);
+            let tile_bg = shell_hsla(pal.card);
+            let tile_border = shell_hsla(pal.line);
+            let swatch_rim = shell_hsla(pal.rim);
+            let glyph_alpha = if pal.dark { 0.18 } else { 0.13 };
             CommandItem::new().label(e.label.clone()).child(move |_, _| {
                 let entry_rc = entry_rc.clone();
                 let view_rc = view_rc.clone();
@@ -2068,34 +2164,45 @@ impl Render for Launcher {
                     .child(match (swatch_color, real.clone(), art.clone()) {
                         (Some(rgba), _, _) => div()
                             .flex_none()
-                            .size(px(26.))
-                            .rounded(px(7.))
+                            .size(px(30.))
+                            .rounded(px(8.))
                             .bg(rgba)
                             .border_1()
-                            .border_color(hsla(0., 0., 1., 0.25)),
+                            .border_color(swatch_rim),
                         (None, _, Some(path)) => div()
                             .flex_none()
-                            .size(px(26.))
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .bg(tile_bg)
+                            .border_1()
+                            .border_color(tile_border)
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(img(path).size(px(24.)).rounded(px(5.))),
+                            .child(img(path).size(px(28.)).rounded(px(7.))),
                         (None, real, None) => match real {
                             Some(image) => div()
                                 .flex_none()
-                                .size(px(26.))
+                                .size(px(30.))
+                                .rounded(px(8.))
+                                .bg(tile_bg)
+                                .border_1()
+                                .border_color(tile_border)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(img(ImageSource::Render(image)).size(px(24.))),
+                                .child(img(ImageSource::Render(image)).size(px(22.))),
                             None => div()
                                 .flex_none()
-                                .size(px(26.))
-                                .rounded(px(7.))
+                                .size(px(30.))
+                                .rounded(px(8.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(Hsla { a: 0.16, ..tint })
+                                .bg(Hsla { a: glyph_alpha, ..tint })
+                                .border_1()
+                                .border_color(Hsla { a: 0.28, ..tint })
                                 .text_color(tint)
                                 .child(icon.clone()),
                         },
@@ -2107,10 +2214,10 @@ impl Render for Launcher {
                             .min_w_0()
                             .text_xs()
                             .truncate()
-                            .text_color(if armed { hsla(0.03, 0.85, 0.65, 1.) } else { muted })
+                            .text_color(if armed { warn_col } else { muted })
                             .child(detail.clone()),
                     )
-                    .child(div().flex_none().text_xs().text_color(muted).child(tag))
+                    .child(tag_pill(tag, &pal))
             })
         };
 
@@ -2122,15 +2229,20 @@ impl Render for Launcher {
         } else {
             "No results".into()
         };
+        let chatting = self.chat.is_some();
+        let has_overlay = self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some();
+        let show_quick_bar = self.query.trim().is_empty() && !chatting && self.shots.is_none();
+        let list_max_h = if show_quick_bar { px(382.) } else { px(426.) };
+
         let mut palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
             .large()
-            .max_h(px(372.))
-            .placeholder(if self.chat.is_some() {
+            .max_h(list_max_h)
+            .placeholder(if chatting {
                 "Ask a follow-up…"
             } else {
-                "Search apps, files and commands…"
+                "Search apps, files, shell controls, and commands…"
             })
             .empty(move |_, _, cx| div().p_6().text_sm().text_color(cx.theme().muted_foreground).child(empty_text.clone()))
             .on_query(move |q, _, cx| {
@@ -2148,37 +2260,40 @@ impl Render for Launcher {
             .on_cancel(|window, _| window.remove_window());
 
         // Dynamic footer hints from the currently selected item/mode
-        let chatting = self.chat.is_some();
-        let has_overlay = self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some();
         let selected_hints: Vec<gpui::Div> = if chatting {
-            vec![hint("Send", "↵", cx)]
+            vec![hint("Send", "↵", &pal)]
         } else if self.shots.is_some() {
-            vec![hint("Copy", "↵", cx), hint("Paste", "Ctrl ↵", cx)]
+            vec![hint("Copy", "↵", &pal), hint("Paste", "Ctrl ↵", &pal)]
         } else if let Some(entry) = self.selected_entry(cx) {
             let acts = actions::actions_for(&entry);
             let mut h = Vec::new();
             if let Some(first) = acts.first() {
-                h.push(hint(short_hint_label(first.label.as_ref()), "↵", cx));
+                h.push(hint(short_hint_label(first.label.as_ref()), "↵", &pal));
             }
             if let Some(second) = acts.get(1) {
-                h.push(hint(short_hint_label(second.label.as_ref()), "Ctrl ↵", cx));
+                h.push(hint(short_hint_label(second.label.as_ref()), "Ctrl ↵", &pal));
             }
             h
         } else {
-            vec![hint("Open", "↵", cx)]
+            vec![hint("Open", "↵", &pal)]
         };
 
         let view_for_actions_btn = cx.weak_entity();
+        let pill_hover_bg = shell_alpha(pal.accent, if pal.dark { 0.20 } else { 0.14 });
+        let pill_hover_border = shell_alpha(pal.accent, 0.42);
         let actions_pill = div()
             .id("footer-actions-btn")
             .flex()
             .items_center()
             .gap_1p5()
-            .px_1p5()
-            .py_0p5()
-            .rounded(px(5.))
+            .px_2()
+            .py(px(3.))
+            .rounded(px(7.))
+            .bg(card)
+            .border_1()
+            .border_color(line)
             .cursor_pointer()
-            .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+            .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
             .on_click(move |_, _, cx| {
                 let _ = view_for_actions_btn.update(cx, |this, cx| {
                     if this.action_panel.is_some() {
@@ -2190,9 +2305,97 @@ impl Render for Launcher {
                 });
             })
             .child("Actions")
-            .child(kbd("Ctrl K", cx));
+            .child(kbd("Ctrl K", &pal));
 
         let esc_label = if has_overlay || chatting || self.armed.is_some() { "Back" } else { "Close" };
+
+        // Live clickable telemetry chips in the footer (hidden automatically when idle/offline).
+        let muse_chip = (snap.muse.online || snap.muse.game_mode).then(|| {
+            let view_m = cx.weak_entity();
+            let (dot_col, label) = if snap.muse.game_mode {
+                (shell_hsla(pal.warn), "Game".to_string())
+            } else if snap.muse.generating && snap.muse.tok_per_sec > 0.5 {
+                (primary, format!("Muse {:.0} t/s", snap.muse.tok_per_sec))
+            } else if snap.muse.generating {
+                (primary, "Muse…".to_string())
+            } else {
+                (shell_hsla(pal.good), "Muse".to_string())
+            };
+            div()
+                .id("footer-muse-chip")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .bg(card)
+                .border_1()
+                .border_color(line)
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+                .on_click(move |_, window, cx| {
+                    let _ = view_m.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| s.set_query("usage ", window, cx));
+                    });
+                })
+                .child(div().size(px(6.)).rounded_full().bg(dot_col))
+                .child(label)
+        });
+
+        let timer_chip = snap.timer.as_ref().map(|t| {
+            let view_t = cx.weak_entity();
+            let text = fmt_timer_short(t.left_secs);
+            let dot = if t.paused { shell_hsla(pal.warn) } else { primary };
+            div()
+                .id("footer-timer-chip")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .bg(shell_alpha(pal.accent, 0.14))
+                .border_1()
+                .border_color(shell_alpha(pal.accent, 0.30))
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+                .on_click(move |_, window, cx| {
+                    let _ = view_t.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| s.set_query("timer ", window, cx));
+                    });
+                })
+                .child(div().size(px(6.)).rounded_full().bg(dot))
+                .child(text)
+        });
+
+        let media_chip = snap.track.as_ref().filter(|t| t.playing && !t.title.is_empty()).map(|t| {
+            let view_p = cx.weak_entity();
+            let title = short_chip_text(&t.title, 18);
+            div()
+                .id("footer-media-chip")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .bg(card)
+                .border_1()
+                .border_color(line)
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+                .on_click(move |_, window, cx| {
+                    let _ = view_p.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| s.set_query("media ", window, cx));
+                    });
+                })
+                .child(div().text_color(primary).child(Icon::new(IconName::Play).size_3()))
+                .child(title)
+        });
 
         let update_pill = cx.try_global::<UpdateState>().and_then(|u| u.available.clone()).filter(|_| !has_overlay).map(|info| {
             let view_upd = cx.weak_entity();
@@ -2207,57 +2410,125 @@ impl Render for Launcher {
                 .flex()
                 .items_center()
                 .gap_1()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(5.))
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
                 .cursor_pointer()
-                .bg(Hsla { a: 0.16, ..cx.theme().primary })
-                .text_color(cx.theme().primary)
-                .hover(|s| s.bg(hsla(232. / 360., 0.9, 0.72, 0.24)))
+                .bg(shell_alpha(pal.accent, 0.18))
+                .border_1()
+                .border_color(shell_alpha(pal.accent, 0.36))
+                .text_color(primary)
+                .hover(move |s| s.bg(shell_alpha(pal.accent, 0.28)))
                 .on_click(move |_, _, cx| {
                     let e = entry.clone();
                     let _ = view_upd.update(cx, |this, cx| this.open_action_panel_for_entry(e, cx));
                 })
-                .child(format!("v{ver} available"))
+                .child(format!("v{ver}"))
         });
 
+        // Interactive Quick-Mode Frosted Pill Bar (shown when idle on empty query).
+        let quick_bar = show_quick_bar.then(|| {
+            let modes: [(&str, &'static str, IconName); 9] = [
+                ("Shell", "shell ", IconName::Settings),
+                ("Clip", "clip ", IconName::Copy),
+                ("Audio", "vol ", IconName::Bell),
+                ("Quick", "quick ", IconName::PanelLeft),
+                ("Usage", "usage ", IconName::Cpu),
+                ("Timer", "timer ", IconName::RefreshCw),
+                ("Todo", "todo ", IconName::Check),
+                ("Media", "media ", IconName::Play),
+                ("Ask ?", "? ", IconName::Bot),
+            ];
+            let view_q = cx.weak_entity();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .px_4()
+                .py_2()
+                .border_t_1()
+                .border_color(line)
+                .children(modes.into_iter().enumerate().map(|(i, (label, prefix, icon))| {
+                    let v = view_q.clone();
+                    div()
+                        .id(("qmode", i))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(card)
+                        .border_1()
+                        .border_color(line)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border).text_color(fg))
+                        .on_click(move |_, window, cx| {
+                            let _ = v.update(cx, |this, cx| {
+                                this.state.update(cx, |s, cx| s.set_query(prefix, window, cx));
+                            });
+                        })
+                        .child(div().text_color(primary).child(Icon::new(icon).size_3p5()))
+                        .child(label)
+                }))
+        });
+
+        let footer_bg = shell_alpha(pal.well, if pal.dark { 0.55 } else { 0.45 });
         let footer = div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(40.))
+            .h(px(44.))
             .px_4()
+            .bg(footer_bg)
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(line)
             .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .text_color(muted)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(cx.theme().primary))
-                    .child("Arklight")
+                    .child(
+                        div()
+                            .size(px(15.))
+                            .rounded_full()
+                            .bg(shell_alpha(pal.accent, 0.22))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(7.)).rounded_full().bg(primary)),
+                    )
+                    .child(div().font_medium().text_color(fg).child("Arklight"))
+                    .children(muse_chip)
+                    .children(timer_chip)
+                    .children(media_chip)
                     .children(update_pill),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .children(selected_hints)
                     .child(actions_pill)
-                    .child(hint(esc_label, "Esc", cx)),
+                    .child(hint(esc_label, "Esc", &pal)),
             );
 
         if let Some(chat) = &self.chat {
             let turns = chat.lock().unwrap().turns.clone();
             let scroll = self.chat_scroll.clone();
-            palette = palette.empty(move |_, _, cx| {
-                let (muted, accent) = (cx.theme().muted_foreground, cx.theme().primary);
+            palette = palette.empty(move |_, _, _| {
                 div()
                     .id("chat")
-                    .max_h(px(372.))
+                    .max_h(px(426.))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .px_5()
@@ -2281,17 +2552,28 @@ impl Render for Launcher {
                             .child(
                                 div().flex().justify_end().child(
                                     div()
-                                        .max_w(px(520.))
+                                        .max_w(px(540.))
                                         .px_3()
                                         .py_2()
-                                        .rounded(px(10.))
-                                        .bg(Hsla { a: 0.22, ..accent })
+                                        .rounded(px(12.))
+                                        .bg(shell_alpha(pal.accent, 0.22))
+                                        .border_1()
+                                        .border_color(shell_alpha(pal.accent, 0.36))
+                                        .text_color(fg)
                                         .child(t.question.clone()),
                                 ),
                             )
                             .children(status.map(|s| div().text_xs().italic().text_color(muted).child(s)))
                             .when(!t.answer.is_empty(), |d| {
-                                d.child(TextView::markdown(("answer", i), t.answer.clone()).selectable(true))
+                                d.child(
+                                    div()
+                                        .p_3()
+                                        .rounded(px(12.))
+                                        .bg(card)
+                                        .border_1()
+                                        .border_color(line)
+                                        .child(TextView::markdown(("answer", i), t.answer.clone()).selectable(true)),
+                                )
                             })
                     }))
             });
@@ -2307,15 +2589,14 @@ impl Render for Launcher {
                 .iter()
                 .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().to_string().into())
                 .collect();
-            palette = palette.empty(move |_, _, cx| {
-                let (muted, accent) = (cx.theme().muted_foreground, cx.theme().primary);
+            palette = palette.empty(move |_, _, _| {
                 if names.is_empty() {
                     return div().p_6().text_sm().text_color(muted).child("No screenshots found");
                 }
                 div().child(
                     div()
                         .id("shots")
-                        .max_h(px(372.))
+                        .max_h(px(426.))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .p_3()
@@ -2327,7 +2608,7 @@ impl Render for Launcher {
                             let view_r = view.clone();
                             div()
                                 .id(("shot", i))
-                                .w(px(162.))
+                                .w(px(172.))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -2340,12 +2621,12 @@ impl Render for Launcher {
                                 })
                                 .child(
                                     div()
-                                        .h(px(100.))
-                                        .rounded(px(8.))
+                                        .h(px(106.))
+                                        .rounded(px(10.))
                                         .overflow_hidden()
                                         .border_2()
-                                        .border_color(if i == sel { accent } else { hsla(0., 0., 1., 0.06) })
-                                        .bg(hsla(0., 0., 1., 0.04))
+                                        .border_color(if i == sel { primary } else { line })
+                                        .bg(card)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -2361,14 +2642,14 @@ impl Render for Launcher {
                 )
             });
         }
-        let groups_to_show = if self.chat.is_some() { 0 } else { self.groups.len() };
+        let groups_to_show = if chatting { 0 } else { self.groups.len() };
         for ((title, _), entries) in self.groups.iter().zip(&rows).take(groups_to_show) {
             palette = palette.group(CommandGroup::new().label(title.clone()).items(entries.iter().map(row.clone())));
         }
 
-        let action_panel_el = self.render_action_panel(cx);
-        let inspector_el = self.render_inspector(cx);
-        let rename_el = self.render_rename_prompt(cx);
+        let action_panel_el = self.render_action_panel(&pal, cx);
+        let inspector_el = self.render_inspector(&pal);
+        let rename_el = self.render_rename_prompt(&pal);
         let backdrop = has_overlay.then(|| {
             let view_bg = cx.weak_entity();
             div()
@@ -2385,15 +2666,30 @@ impl Render for Launcher {
                 })
         });
 
+        let sheen_peak = shell_alpha(pal.accent, if pal.dark { 0.48 } else { 0.36 });
+        let sheen_clear = shell_alpha(pal.accent, 0.0);
+        let top_sheen = div()
+            .flex_none()
+            .w_full()
+            .h(px(1.5))
+            .flex()
+            .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(sheen_clear, 0.), linear_color_stop(sheen_peak, 1.))))
+            .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(sheen_peak, 0.), linear_color_stop(sheen_clear, 1.))));
+
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(235. / 360., 0.12, 0.085, 0.78))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rim)
+            .bg(linear_gradient(180., linear_color_stop(glass_top, 0.), linear_color_stop(glass_bot, 1.)))
             .overflow_hidden()
             .text_color(fg)
+            .child(top_sheen)
             .child(div().flex_1().min_h_0().child(palette))
+            .children(quick_bar)
             .child(footer)
             .children(backdrop)
             .children(inspector_el)
@@ -2407,16 +2703,32 @@ struct Toast(SharedString);
 
 impl Render for Toast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = shell_snapshot(cx).palette;
+        let (glass_top, glass_bot) = glass_stops(&pal);
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
-            .bg(hsla(235. / 360., 0.12, 0.085, 0.9))
+            .gap_2p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(shell_hsla(pal.rim))
+            .bg(linear_gradient(180., linear_color_stop(glass_top, 0.), linear_color_stop(glass_bot, 1.)))
             .text_sm()
-            .text_color(cx.theme().foreground)
-            .child(div().text_color(cx.theme().primary).child(IconName::Check))
+            .font_medium()
+            .text_color(shell_hsla(pal.text))
+            .child(
+                div()
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(shell_alpha(pal.accent, 0.22))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(shell_hsla(pal.accent))
+                    .child(Icon::new(IconName::Check).size_3p5()),
+            )
             .child(self.0.clone())
     }
 }
@@ -2425,7 +2737,7 @@ fn toast(text: impl Into<SharedString>, cx: &mut App) {
     let text: SharedString = text.into();
     let Some(display) = cx.primary_display() else { return };
     let screen = display.bounds();
-    let size = size(px((90. + 7.5 * text.chars().count() as f32).clamp(210., 620.)), px(44.));
+    let size = size(px((96. + 7.5 * text.chars().count() as f32).clamp(220., 620.)), px(46.));
     let origin = gpui::point(screen.center().x - size.width / 2., screen.bottom() - px(150.));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
@@ -2460,7 +2772,10 @@ fn toggle(cx: &mut App) {
     if let Some(b) = shell_bridge(cx) {
         b.close_panels();
     }
-    let bounds = Bounds::centered(None, size(px(720.), px(476.)), cx);
+    // Sync GPUI theme with Smooth's live wallpaper-derived palette & dark/light glass before opening.
+    let pal = shell_snapshot(cx).palette;
+    apply_theme_from_palette(&pal, cx);
+    let bounds = Bounds::centered(None, size(px(760.), px(544.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
@@ -2535,7 +2850,10 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_component::init(cx);
-            apply_theme(cx);
+            let init_pal = shell_bridge_init.as_ref().map(|b| b.snapshot().palette).unwrap_or_else(|| {
+                smooth_shell::ShellSnapshot::default().palette
+            });
+            apply_theme_from_palette(&init_pal, cx);
             let legacy_clips = ClipHistory::load();
             if let Some(b) = &shell_bridge_init {
                 if !legacy_clips.0.is_empty() {

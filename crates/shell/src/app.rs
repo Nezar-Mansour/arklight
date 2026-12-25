@@ -2040,6 +2040,7 @@ impl App {
         let st = &self.st;
         w.running = !self.quit;
         w.trial = self.run.trial;
+        w.palette = st.pal;
         w.modules = st.cfg.modules.clone();
         w.auto_hide_bar = st.cfg.bar.hide == Hide::Always;
         w.media_island = st.cfg.bar.order.contains(&Island::Media);

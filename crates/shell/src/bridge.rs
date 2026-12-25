@@ -1,6 +1,7 @@
 //! Bidirectional, non-blocking bridge between Arklight's GPUI frontend and the embedded
 //! Smooth DirectComposition shell thread.
 use crate::jobs::{Link, Msg};
+use smooth_core::color::{rgb, Palette};
 use smooth_core::config::{Config, Hide, Island, Modules};
 use smooth_core::feeds::Weather;
 use smooth_core::ics::Event;
@@ -263,10 +264,11 @@ pub struct TimerSnapshot {
 }
 
 /// Read-only live snapshot of the Smooth shell state, shared safely with Arklight GPUI.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ShellSnapshot {
     pub running: bool,
     pub trial: bool,
+    pub palette: Palette,
     pub modules: Modules,
     pub auto_hide_bar: bool,
     pub media_island: bool,
@@ -292,6 +294,41 @@ pub struct ShellSnapshot {
     pub unread_notes: usize,
     pub battery: Option<os::power::Battery>,
     pub weather: Option<Weather>,
+}
+
+impl Default for ShellSnapshot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            trial: false,
+            palette: Palette::new(true, rgb(0x7aa2f7), 0.62),
+            modules: Default::default(),
+            auto_hide_bar: false,
+            media_island: true,
+            win_key: true,
+            media_keys: true,
+            do_not_disturb: false,
+            games_step_aside: true,
+            all_screens: true,
+            reserve_space: true,
+            muse: Default::default(),
+            accounts: Default::default(),
+            sound: Default::default(),
+            net: Default::default(),
+            screens: Default::default(),
+            mode: None,
+            track: None,
+            timer: None,
+            stash: Default::default(),
+            todos: Default::default(),
+            own_events: Default::default(),
+            ics_events: Default::default(),
+            active_code: None,
+            unread_notes: 0,
+            battery: None,
+            weather: None,
+        }
+    }
 }
 
 impl ShellSnapshot {

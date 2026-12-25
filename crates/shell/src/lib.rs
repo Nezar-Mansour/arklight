@@ -28,6 +28,7 @@ mod views;
 mod win;
 
 pub use bridge::{ModuleKey, PanelTarget, ShellBridge, ShellCmd, ShellSnapshot, TimerSnapshot, TrackSnapshot};
+pub use smooth_core::color::{Color as ShellColor, Palette as ShellPalette};
 pub use smooth_core::config::Modules;
 pub use smooth_core::date::Date;
 pub use smooth_core::muse::MuseStatus;
