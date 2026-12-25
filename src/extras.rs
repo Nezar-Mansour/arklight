@@ -487,13 +487,24 @@ pub fn open_windows() -> Vec<(isize, String)> {
     list
 }
 
-/// Windows 11 rounded corners for Arklight's own windows.
+/// Windows 11 rounded corners for Arklight's own GPUI windows (skipping Smooth's DirectComposition overlays).
 pub fn round_corners() {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == std::process::id() {
+                let mut cls_buf = [0u16; 128];
+                let len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
+                let cls = String::from_utf16_lossy(&cls_buf[..len]);
+                if cls.starts_with("ArklightShell")
+                    || cls.starts_with("SmoothShell")
+                    || cls == "Shell_TrayWnd"
+                    || cls == "Shell_SecondaryTrayWnd"
+                {
+                    return true.into();
+                }
                 let pref = DWMWCP_ROUND;
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as _, 4);
                 // No window menu: Alt+Space on the launcher must never open Move/Size/Minimize/Close.
@@ -563,10 +574,9 @@ pub fn snippets() -> Vec<(String, String)> {
     }
 }
 
-// ---------- Windows key ----------
+// ---------- Windows key (legacy flag kept for fallback if shell is unavailable) ----------
 
 static WIN_KEY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WIN_TAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn win_key_flag() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\win_key.on"))
@@ -589,61 +599,6 @@ pub fn toggle_win_key() -> bool {
     }
     WIN_KEY_ON.store(on, std::sync::atomic::Ordering::Relaxed);
     on
-}
-
-/// Whether the Windows key was tapped on its own since the last check.
-pub fn win_tapped() -> bool {
-    WIN_TAPPED.swap(false, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Watches the keyboard so a lone Windows-key tap opens Arklight instead of Start.
-/// Win+E, Win+D and the rest still work; Ctrl+Esc still opens Start.
-pub fn start_win_key_hook() {
-    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, SetWindowsHookExW, WH_KEYBOARD_LL};
-    WIN_KEY_ON.store(win_key_flag().is_some_and(|f| f.exists()), std::sync::atomic::Ordering::Relaxed);
-    std::thread::spawn(|| unsafe {
-        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_proc), None, 0).is_err() {
-            return;
-        }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-    });
-}
-
-unsafe extern "system" fn win_key_proc(
-    code: i32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LWIN, VK_RWIN, keybd_event};
-    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN, WM_SYSKEYDOWN};
-    static WIN_DOWN: AtomicBool = AtomicBool::new(false);
-    static OTHER: AtomicBool = AtomicBool::new(false);
-    unsafe {
-        if code == HC_ACTION as i32 && win_key_enabled() {
-            let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if (k.flags & LLKHF_INJECTED).0 == 0 {
-                let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
-                let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-                if win && down {
-                    if !WIN_DOWN.swap(true, Relaxed) {
-                        OTHER.store(false, Relaxed);
-                    }
-                } else if win {
-                    if WIN_DOWN.swap(false, Relaxed) && !OTHER.load(Relaxed) {
-                        // A key between Win down and up stops Start from opening. 0xE8 is unassigned.
-                        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                        WIN_TAPPED.store(true, Relaxed);
-                    }
-                } else if down && WIN_DOWN.load(Relaxed) {
-                    OTHER.store(true, Relaxed);
-                }
-            }
-        }
-        CallNextHookEx(None, code, wparam, lparam)
-    }
 }
 
 pub fn snippets_path() -> Option<PathBuf> {
@@ -1855,6 +1810,7 @@ pub fn snap_window(hwnd: isize, snap: WindowSnap) {
 // ---------- Password-safe clipboard check & persistent history ----------
 
 /// True when a password manager marked the current clipboard item as excluded from history.
+#[allow(dead_code)]
 pub fn clipboard_is_excluded() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     unsafe {
@@ -1987,6 +1943,7 @@ impl ClipHistory {
     }
 
     /// Insert or bump `text` to the top of its section. Returns `true` iff the list changed.
+    #[allow(dead_code)]
     pub fn insert(&mut self, text: String) -> bool {
         if text.trim().is_empty() || text.len() > CLIP_MAX_ITEM_BYTES {
             return false;

@@ -7,6 +7,7 @@ mod extensions;
 mod extras;
 mod icons;
 mod integrations;
+mod shell_modes;
 mod updater;
 
 use std::{
@@ -87,6 +88,14 @@ enum Target {
     Extension(extensions::ExtEntry),
     /// Reload extension manifests from disk.
     ReloadExtensions,
+    /// Toggle an embedded Smooth shell module ON/OFF at runtime.
+    ShellModule { key: smooth_shell::ModuleKey, enabled: bool },
+    /// Open a visual Smooth glass panel directly.
+    ShellPanel(smooth_shell::PanelTarget),
+    /// Execute an embedded Smooth shell command.
+    ShellCmd { cmd: smooth_shell::ShellCmd, toast_msg: Option<String>, keep_open: bool },
+    /// Unified rich clipboard / stash item (text, image, screenshot, hex color, files, 2FA code).
+    StashItem(smooth_shell::StashItem),
     /// An available Arklight update from GitHub Releases.
     Update(updater::UpdateInfo),
     /// Manual check for updates command.
@@ -120,6 +129,19 @@ impl Global for ClipHistory {}
 struct FrecencyState(extras::Frecency);
 impl Global for FrecencyState {}
 
+/// Embedded Smooth DirectComposition shell bridge.
+#[derive(Default)]
+struct ShellState(Option<Arc<smooth_shell::ShellBridge>>);
+impl Global for ShellState {}
+
+pub fn shell_bridge(cx: &App) -> Option<Arc<smooth_shell::ShellBridge>> {
+    cx.try_global::<ShellState>().and_then(|s| s.0.clone())
+}
+
+fn shell_snapshot(cx: &App) -> smooth_shell::ShellSnapshot {
+    shell_bridge(cx).map(|b| b.snapshot()).unwrap_or_default()
+}
+
 /// Available GitHub Release update, if any, and whether a download is in progress.
 #[derive(Default, Clone)]
 struct UpdateState {
@@ -152,6 +174,11 @@ fn icon_key(target: &Target) -> Option<String> {
             .as_ref()
             .filter(|icon| icon.extension().is_some_and(|e| e == "exe"))
             .map(|icon| icon.display().to_string()),
+        Target::StashItem(item) => match &item.kind {
+            smooth_shell::StashKind::Image(path) => Some(format!("thumb:{path}")),
+            smooth_shell::StashKind::Files(files) => files.first().cloned(),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -295,6 +322,7 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
     entries.push(mode("Convert currency & units", "Type 100 usd to egp, or 5 km in mi", "100 usd to egp"));
+    entries.extend(shell_modes::catalog_entries());
     if arke::arke_exe().is_some() {
         entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
     }
@@ -358,6 +386,19 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::Torrent(_) | Target::LaunchRustTorrent => ("Torrent", IconName::Network, tint(195.)),
         Target::Extension(_) => ("Extension", IconName::SquareTerminal, tint(175.)),
         Target::ReloadExtensions => ("Arklight", IconName::RefreshCw, tint(175.)),
+        Target::ShellModule { enabled: true, .. } => ("ON", IconName::Check, tint(145.)),
+        Target::ShellModule { enabled: false, .. } => ("OFF", IconName::Ban, hsla(0., 0., 0.55, 1.)),
+        Target::ShellPanel(_) => ("Panel", IconName::PanelLeft, tint(215.)),
+        Target::ShellCmd { .. } => ("Shell", IconName::Settings, tint(215.)),
+        Target::StashItem(item) => match &item.kind {
+            smooth_shell::StashKind::Image(_) => ("Image", IconName::Eye, tint(300.)),
+            smooth_shell::StashKind::Files(_) => ("Files", IconName::Folder, tint(40.)),
+            smooth_shell::StashKind::Code { .. } => ("2FA", IconName::Bell, tint(150.)),
+            smooth_shell::StashKind::Text(_) if item.color().is_some() => ("Color", IconName::Copy, tint(330.)),
+            smooth_shell::StashKind::Text(_) if item.pinned => ("Pinned", IconName::StarFill, tint(48.)),
+            smooth_shell::StashKind::Text(_) if item.link().is_some() => ("Link", IconName::Globe, tint(190.)),
+            smooth_shell::StashKind::Text(_) => ("Clip", IconName::Copy, tint(150.)),
+        },
         Target::Update(..) => ("Update", IconName::RefreshCw, tint(145.)),
         Target::CheckUpdate => ("Arklight", IconName::RefreshCw, tint(232.)),
     }
@@ -372,13 +413,17 @@ fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(SharedString,
     let Some(top) = rows.next() else { return Vec::new() };
     let rest: Vec<Entry> = rows.collect();
     let mut out: Vec<(SharedString, Vec<Entry>)> = vec![("Top hit".into(), vec![top])];
-    const ORDER: [(&str, &str); 20] = [
+    const ORDER: [(&str, &str); 24] = [
         ("Update", "Update"),
         ("Ask", "Ask"),
         ("Copy", "Calculator"),
         ("Application", "Applications"),
         ("Game", "Games"),
         ("Extension", "Extensions"),
+        ("Panel", "Shell"),
+        ("Shell", "Shell"),
+        ("ON", "Shell"),
+        ("OFF", "Shell"),
         ("LLM", "Commands"),
         ("Arke", "Commands"),
         ("System", "Commands"),
@@ -589,6 +634,8 @@ struct Launcher {
     ps_loading: bool,
     /// True while waiting for the first rtbit reply in `tor` mode.
     tor_loading: bool,
+    /// True while per-app WASAPI audio session watching is enabled for `vol`/`audio` mode.
+    watching_audio: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
 }
@@ -597,9 +644,15 @@ impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.focus(window, cx));
-        // Close when the user clicks away, like Raycast.
-        cx.observe_window_activation(window, |_, window, _| {
+        // Close when the user clicks away, like Raycast (and stop per-app audio watch if active).
+        cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                if this.watching_audio {
+                    this.watching_audio = false;
+                    if let Some(b) = shell_bridge(cx) {
+                        b.send(smooth_shell::ShellCmd::WatchAudioSessions(false));
+                    }
+                }
                 window.remove_window();
             }
         })
@@ -629,6 +682,7 @@ impl Launcher {
             pending_select: None,
             ps_loading: false,
             tor_loading: false,
+            watching_audio: false,
             _keys: keys,
         };
         this.rebuild(cx);
@@ -755,7 +809,25 @@ impl Launcher {
         let mode = if lower.starts_with("win") {
             Some("Windows")
         } else if lower.starts_with("clip") {
-            Some("Clipboard history")
+            Some("Clipboard & Stash")
+        } else if shell_modes::shell_query(&lower).is_some() {
+            Some("Arklight × Smooth Modules")
+        } else if shell_modes::vol_query(&lower).is_some() {
+            Some("Volume & Audio Mixer")
+        } else if shell_modes::quick_query(&lower).is_some() {
+            Some("Quick Settings & Brightness")
+        } else if shell_modes::pick_query(&lower).is_some() {
+            Some("Screen Color Picker")
+        } else if shell_modes::usage_query(&lower).is_some() {
+            Some("AI Limits & Muse (:11437)")
+        } else if shell_modes::timer_query(&lower).is_some() {
+            Some("Timers & Focus")
+        } else if shell_modes::todo_query(&lower).is_some() {
+            Some("To-Dos & Calendar")
+        } else if shell_modes::otp_query(&lower).is_some() {
+            Some("2FA / OTP Codes")
+        } else if shell_modes::media_query(&lower).is_some() {
+            Some("Now Playing")
         } else if query.starts_with(';') {
             Some("Snippets")
         } else if query.starts_with('?') {
@@ -789,17 +861,40 @@ impl Launcher {
             }
         } else if let Some(rest) = lower.strip_prefix("clip").filter(|r| r.is_empty() || r.starts_with(' ')) {
             let rest = rest.trim();
-            cx.global::<ClipHistory>()
-                .0
-                .iter()
-                .filter(|c| rest.is_empty() || c.text.to_lowercase().contains(rest))
-                .take(50)
-                .map(|c| Entry {
-                    label: one_line(&c.text).into(),
-                    detail: if c.pinned { "Pinned".into() } else { "Enter pastes".into() },
-                    target: Target::ClipboardItem { text: c.text.clone(), pinned: c.pinned },
-                })
-                .collect()
+            let snap = shell_snapshot(cx);
+            if snap.running || !snap.stash.is_empty() {
+                shell_modes::stash_entries(rest, &snap)
+            } else {
+                cx.global::<ClipHistory>()
+                    .0
+                    .iter()
+                    .filter(|c| rest.is_empty() || c.text.to_lowercase().contains(rest))
+                    .take(50)
+                    .map(|c| Entry {
+                        label: one_line(&c.text).into(),
+                        detail: if c.pinned { "Pinned".into() } else { "Enter pastes".into() },
+                        target: Target::ClipboardItem { text: c.text.clone(), pinned: c.pinned },
+                    })
+                    .collect()
+            }
+        } else if let Some(rest) = shell_modes::shell_query(&lower) {
+            shell_modes::shell_entries(rest, &shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::vol_query(&lower) {
+            shell_modes::vol_entries(rest, &shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::quick_query(&lower) {
+            shell_modes::quick_entries(rest, &shell_snapshot(cx))
+        } else if shell_modes::pick_query(&lower).is_some() {
+            shell_modes::pick_entries(&shell_snapshot(cx))
+        } else if shell_modes::usage_query(&lower).is_some() {
+            shell_modes::usage_entries(&shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::timer_query(&lower) {
+            shell_modes::timer_entries(&lower, rest, &shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::todo_query(&lower) {
+            shell_modes::todo_entries(rest, &shell_snapshot(cx))
+        } else if shell_modes::otp_query(&lower).is_some() {
+            shell_modes::otp_entries(&shell_snapshot(cx))
+        } else if shell_modes::media_query(&lower).is_some() {
+            shell_modes::media_entries(&shell_snapshot(cx))
         } else if let Some(q) = query.strip_prefix('?') {
             let q = q.trim();
             let off = integrations::game_mode_on();
@@ -941,6 +1036,20 @@ impl Launcher {
         match outcome {
             actions::ActionOutcome::Close => true,
             actions::ActionOutcome::KeepOpen => false,
+            actions::ActionOutcome::RefreshShell => {
+                self.action_panel = None;
+                let selected_ix = self.state.read(cx).selected_index();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(80)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.rebuild(cx);
+                        this.pending_select = selected_ix;
+                        cx.notify();
+                    });
+                })
+                .detach();
+                false
+            }
             actions::ActionOutcome::StartChat(q) => {
                 self.action_panel = None;
                 if !q.is_empty() {
@@ -1077,7 +1186,13 @@ impl Launcher {
                         .spawn(async move { updater::install_update(&info) })
                         .await;
                     let _ = cx.update(|cx| match res {
-                        Ok(()) => cx.quit(),
+                        Ok(()) => {
+                            if let Some(b) = shell_bridge(cx) {
+                                b.shutdown();
+                                std::thread::sleep(Duration::from_millis(120));
+                            }
+                            cx.quit();
+                        }
                         Err(e) => {
                             cx.global_mut::<UpdateState>().installing = false;
                             toast(format!("Update failed: {e}"), cx);
@@ -1499,11 +1614,50 @@ impl Launcher {
         self.armed = None;
         self.files.clear();
         let lower = query.trim_start().to_lowercase();
+        let want_audio = shell_modes::vol_query(&lower).is_some();
+        if want_audio != self.watching_audio {
+            self.watching_audio = want_audio;
+            if let Some(b) = shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::WatchAudioSessions(want_audio));
+            }
+        }
+        if shell_modes::quick_query(&lower).is_some() {
+            if let Some(b) = shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::RefreshScreens);
+            }
+        }
         self.ps_loading = ps_query(&lower).is_some();
         self.tor_loading = tor_query(&lower).is_some();
         self.rebuild(cx);
         cx.notify();
         self.search = None;
+        if want_audio
+            || shell_modes::usage_query(&lower).is_some()
+            || shell_modes::timer_query(&lower).is_some()
+            || shell_modes::media_query(&lower).is_some()
+            || shell_modes::quick_query(&lower).is_some()
+        {
+            let query = query.to_string();
+            self.search = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(900)).await;
+                let still_here = this.update(cx, |this, cx| {
+                    if this.query != query {
+                        return false;
+                    }
+                    if this.action_panel.is_none() && this.inspector.is_none() && this.rename_prompt.is_none() {
+                        let sel = this.state.read(cx).selected_index();
+                        this.rebuild(cx);
+                        this.pending_select = sel;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(still_here, Ok(true)) {
+                    break;
+                }
+            }));
+            return;
+        }
         if let Some(rest) = ps_query(&lower) {
             let (rest, query) = (rest.to_string(), query.to_string());
             self.search = Some(cx.spawn(async move |this, cx| loop {
@@ -1591,7 +1745,8 @@ impl Launcher {
             || lower.starts_with("arke")
             || lower.starts_with('?')
             || lower.starts_with("notify ")
-            || lower.starts_with("proj");
+            || lower.starts_with("proj")
+            || shell_modes::is_shell_mode(&lower);
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
             return;
         }
@@ -1884,6 +2039,12 @@ impl Render for Launcher {
                 Target::Game(g) => g.icon.as_ref().filter(|p| p.extension().is_some_and(|x| x == "jpg")).cloned(),
                 _ => None,
             };
+            let swatch_color = match &e.target {
+                Target::StashItem(item) => item.color().map(|c| {
+                    gpui::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 }
+                }),
+                _ => None,
+            };
             let (tag, icon, tint) = kind(e);
             let (label, mut detail) = (e.label.clone(), e.detail.clone());
             if ["Application", "Arke command", "System", "Web", "Window", "Copy", "Arklight", "Extension"].contains(&detail.as_ref()) {
@@ -1904,15 +2065,22 @@ impl Render for Launcher {
                         let entry = entry_rc.clone();
                         let _ = view_rc.update(cx, |this, cx| this.open_action_panel_for_entry(entry, cx));
                     })
-                    .child(match (real.clone(), art.clone()) {
-                        (_, Some(path)) => div()
+                    .child(match (swatch_color, real.clone(), art.clone()) {
+                        (Some(rgba), _, _) => div()
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .bg(rgba)
+                            .border_1()
+                            .border_color(hsla(0., 0., 1., 0.25)),
+                        (None, _, Some(path)) => div()
                             .flex_none()
                             .size(px(26.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(img(path).size(px(24.)).rounded(px(5.))),
-                        (real, None) => match real {
+                        (None, real, None) => match real {
                             Some(image) => div()
                                 .flex_none()
                                 .size(px(26.))
@@ -2289,6 +2457,9 @@ fn toggle(cx: &mut App) {
             return;
         }
     }
+    if let Some(b) = shell_bridge(cx) {
+        b.close_panels();
+    }
     let bounds = Bounds::centered(None, size(px(720.), px(476.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2319,16 +2490,41 @@ fn toggle(cx: &mut App) {
 }
 
 fn main() {
-    let after_update = std::env::args().any(|a| a == "--after-update");
+    // Match Smooth's DPI awareness before any window or helper runs.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // Dispatch Smooth's spawned helper subcommands (--guard, --watch, --strip, --restore, --claude-statusline)
+    // BEFORE acquiring Arklight's single-instance mutex or initializing GPUI!
+    if let Some(code) = smooth_shell::dispatch_cli(&raw_args) {
+        std::process::exit(code);
+    }
+
+    let after_update = raw_args.iter().any(|a| a == "--after-update");
+    let trial = raw_args.iter().any(|a| a == "--try");
     // Already running: that copy opens the launcher instead (wait briefly after a self-update relaunch).
     // --background (logon) starts without opening the launcher.
-    let background = std::env::args().any(|a| a == "--background");
+    let background = raw_args.iter().any(|a| a == "--background");
     let Some(show_signal) = extras::single_instance(after_update, background) else { return };
     std::thread::spawn(updater::cleanup_old_binary);
     let catalog = system_entries();
 
+    // Start Smooth's embedded DirectComposition shell on its dedicated STA thread.
+    // Its unified WH_KEYBOARD_LL hook handles Win, Win+V, Win+A, Win+1-9, Alt+Tab, Volume, & Snip.
+    let launcher_wakeup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wakeup_cb = launcher_wakeup.clone();
+    let shell_bridge_init = smooth_shell::start_shell(
+        trial,
+        Arc::new(move || {
+            wakeup_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }),
+    )
+    .ok();
+
     // Alt+Space like Raycast; Ctrl+Alt+Space if another launcher already holds it.
-    extras::start_win_key_hook();
     let hotkeys = GlobalHotKeyManager::new().expect("hotkey manager");
     let _ = hotkeys
         .register(HotKey::new(Some(Modifiers::ALT), Code::Space))
@@ -2340,9 +2536,26 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             apply_theme(cx);
+            let legacy_clips = ClipHistory::load();
+            if let Some(b) = &shell_bridge_init {
+                if !legacy_clips.0.is_empty() {
+                    let migrate: Vec<(String, bool)> = legacy_clips
+                        .0
+                        .iter()
+                        .map(|c| (c.text.clone(), c.pinned))
+                        .collect();
+                    let b_mig = b.clone();
+                    // Allow the shell thread a brief moment to attach its Link, then migrate once.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(600));
+                        b_mig.send(smooth_shell::ShellCmd::ImportLegacyClips(migrate));
+                    });
+                }
+            }
             cx.set_global(Catalog(catalog));
             cx.set_global(OpenWindow::default());
-            cx.set_global(ClipHistory::load());
+            cx.set_global(legacy_clips);
+            cx.set_global(ShellState(shell_bridge_init));
             cx.set_global(FrecencyState(extras::Frecency::load()));
             cx.set_global(UpdateState::default());
             cx.set_global(IconCache::default());
@@ -2372,24 +2585,6 @@ fn main() {
                 cx.background_executor().timer(Duration::from_secs(if ok { 43_200 } else { 600 })).await;
             })
             .detach();
-            // Clipboard history: skip items password managers mark excluded.
-            cx.spawn(async move |cx| loop {
-                cx.background_executor().timer(Duration::from_millis(700)).await;
-                let _ = cx.update(|cx| {
-                    if extras::clipboard_is_excluded() {
-                        return;
-                    }
-                    let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
-                    if text.trim().is_empty() {
-                        return;
-                    }
-                    let clip = cx.global_mut::<ClipHistory>();
-                    if clip.insert(text) {
-                        clip.save_async();
-                    }
-                });
-            })
-            .detach();
             cx.spawn(async move |cx| {
                 let _keep = hotkeys;
                 loop {
@@ -2403,7 +2598,7 @@ fn main() {
                             }
                         });
                     }
-                    if extras::win_tapped() {
+                    if launcher_wakeup.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         let _ = cx.update(toggle);
                     }
                     while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {

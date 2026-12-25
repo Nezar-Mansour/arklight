@@ -1,0 +1,22 @@
+[package]
+name = "smooth-shell"
+description = "DirectComposition floating glass bar, dynamic pill, quick settings, rich clipboard, and window switcher engine for Arklight (based on Smooth by fursonek)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "smooth_shell"
+path = "src/lib.rs"
+
+[dependencies]
+smooth-core.workspace = true
+smooth-motion.workspace = true
+smooth-compose.workspace = true
+smooth-platform.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

@@ -115,6 +115,17 @@ pub enum ActionKind {
     RunExtension(extensions::ExtEntry),
     ReloadExtensions,
 
+    // Embedded Smooth Shell & Unified Stash
+    ToggleShellModule(smooth_shell::ModuleKey),
+    OpenShellPanel(smooth_shell::PanelTarget),
+    RunShellCmd { cmd: smooth_shell::ShellCmd, toast_msg: Option<String>, keep_open: bool },
+    StashPaste(u64),
+    StashCopy(u64),
+    StashPin(u64),
+    StashDelete(u64),
+    StashClear,
+    DrawOnImage(PathBuf),
+
     // General
     RunArkeCommand(String),
     RunSystem(extras::System),
@@ -128,6 +139,7 @@ pub enum ActionKind {
 pub enum ActionOutcome {
     Close,
     KeepOpen,
+    RefreshShell,
     StartChat(String),
     InspectProcess(u32, String),
     PromptRename(PathBuf),
@@ -195,6 +207,33 @@ pub fn actions_for(entry: &Entry) -> Vec<ContextAction> {
         Target::ReloadExtensions => vec![
             act("Reload Extensions", None, Some("↵"), IconName::RefreshCw, "Extensions", false, ActionKind::ReloadExtensions),
         ],
+        Target::ShellModule { key, enabled } => vec![
+            act(
+                if *enabled { "Turn Off" } else { "Turn On" },
+                Some(if *enabled { "Currently ON" } else { "Currently OFF" }.into()),
+                Some("↵"),
+                if *enabled { IconName::Ban } else { IconName::Check },
+                "Shell Module",
+                false,
+                ActionKind::ToggleShellModule(*key),
+            ),
+            act("Open Visual Shell Settings", None, Some("Ctrl ↵"), IconName::Settings, "Shell", false, ActionKind::OpenShellPanel(smooth_shell::PanelTarget::SettingsModules)),
+        ],
+        Target::ShellPanel(panel) => vec![
+            act("Open Panel", None, Some("↵"), IconName::PanelLeft, "Shell", false, ActionKind::OpenShellPanel(*panel)),
+        ],
+        Target::ShellCmd { cmd, toast_msg, keep_open } => vec![
+            act(
+                entry.label.clone(),
+                None,
+                Some("↵"),
+                IconName::Play,
+                "Shell",
+                false,
+                ActionKind::RunShellCmd { cmd: cmd.clone(), toast_msg: toast_msg.clone(), keep_open: *keep_open },
+            ),
+        ],
+        Target::StashItem(item) => stash_item_actions(item),
         Target::Ask(q) => vec![
             act("Ask Local LLM", None, Some("↵"), IconName::Bot, "LLM", false, ActionKind::AskLlm(q.clone())),
             act("Copy Question", None, Some("Ctrl ↵"), IconName::Copy, "Copy", false, ActionKind::CopyText(q.clone())),
@@ -574,6 +613,57 @@ fn torrent_actions(t: &integrations::TorrentInfo) -> Vec<ContextAction> {
     out
 }
 
+fn stash_item_actions(item: &smooth_shell::StashItem) -> Vec<ContextAction> {
+    let mut out = vec![
+        act("Paste into Active App", None, Some("↵"), IconName::ExternalLink, "Clipboard", false, ActionKind::StashPaste(item.id)),
+        act("Copy to Clipboard", None, Some("Ctrl ↵"), IconName::Copy, "Clipboard", false, ActionKind::StashCopy(item.id)),
+        act(
+            if item.pinned { "Unpin" } else { "Pin to Top" },
+            None,
+            None,
+            if item.pinned { IconName::StarFill } else { IconName::Star },
+            "Clipboard",
+            false,
+            ActionKind::StashPin(item.id),
+        ),
+    ];
+    match &item.kind {
+        smooth_shell::StashKind::Text(t) => {
+            let trimmed = t.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                out.push(act("Open URL in Browser", None, None, IconName::Globe, "Actions", false, ActionKind::OpenUrl(trimmed.to_string())));
+            }
+            out.push(act("Save as Snippet", None, None, IconName::Plus, "Actions", false, ActionKind::SaveClipboardAsSnippet(t.clone())));
+            out.push(act("Ask Local LLM", None, None, IconName::Bot, "LLM", false, ActionKind::AskLlm(format!("Help me with this:\n\n{t}"))));
+            out.push(act("Paste Uppercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(t.to_uppercase())));
+            out.push(act("Paste Lowercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(t.to_lowercase())));
+            out.push(act("Paste Trimmed", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(trimmed.to_string())));
+        }
+        smooth_shell::StashKind::Code { code, .. } => {
+            out.push(act("Copy Code", None, None, IconName::Copy, "2FA Code", false, ActionKind::CopyText(code.clone())));
+        }
+        smooth_shell::StashKind::Image(path) => {
+            let p = PathBuf::from(path);
+            out.push(act("Draw / Mark Up Image", None, None, IconName::Replace, "Image", false, ActionKind::DrawOnImage(p.clone())));
+            out.push(act("Open Image", None, None, IconName::Eye, "File", false, ActionKind::OpenDefault(p.clone())));
+            out.push(act("Show in Arke", None, None, IconName::FolderOpen, "Arke", false, ActionKind::RevealInArke(p.clone(), false)));
+            out.push(act("Copy File Path", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(path.clone())));
+        }
+        smooth_shell::StashKind::Files(files) => {
+            if let Some(first) = files.first() {
+                let p = PathBuf::from(first);
+                out.push(act("Open First File", None, None, IconName::File, "File", false, ActionKind::OpenDefault(p.clone())));
+                out.push(act("Show in Arke", None, None, IconName::FolderOpen, "Arke", false, ActionKind::RevealInArke(p.clone(), false)));
+                out.push(act("Copy Paths", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(files.join("\n"))));
+            }
+        }
+    }
+    out.push(act("Open Visual Stash (Win+V)", None, None, IconName::PanelLeft, "Shell", false, ActionKind::OpenShellPanel(smooth_shell::PanelTarget::Clips)));
+    out.push(act("Delete from Stash", None, None, IconName::Delete, "Manage", true, ActionKind::StashDelete(item.id)));
+    out.push(act("Clear Unpinned Stash", None, None, IconName::TriangleAlert, "Manage", true, ActionKind::StashClear));
+    out
+}
+
 fn extension_actions(ext: &extensions::ExtEntry) -> Vec<ContextAction> {
     let (primary_label, primary_icon) = match ext.mode {
         extensions::ExtMode::Copy => ("Run & Copy Output", IconName::Copy),
@@ -627,6 +717,69 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::SkipUpdate(ver) => return ActionOutcome::SkipUpdate(ver),
         ActionKind::CheckForUpdates => return ActionOutcome::CheckForUpdates,
         ActionKind::ReloadExtensions => return ActionOutcome::ReloadExtensions,
+
+        // Embedded Smooth Shell & Unified Stash
+        ActionKind::ToggleShellModule(key) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                let was = b.snapshot().module_enabled(key);
+                b.send(smooth_shell::ShellCmd::ToggleModule(key));
+                toast(format!("{}: {}", key.label(), if was { "OFF" } else { "ON" }), cx);
+            }
+            return ActionOutcome::RefreshShell;
+        }
+        ActionKind::OpenShellPanel(panel) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::OpenPanel(panel));
+            }
+        }
+        ActionKind::RunShellCmd { cmd, toast_msg, keep_open } => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(cmd);
+            }
+            if let Some(msg) = toast_msg {
+                toast(msg, cx);
+            }
+            if keep_open {
+                return ActionOutcome::RefreshShell;
+            }
+        }
+        ActionKind::StashPaste(id) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::StashPaste(id));
+            }
+        }
+        ActionKind::StashCopy(id) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::StashCopy(id));
+            }
+            toast("Copied", cx);
+        }
+        ActionKind::StashPin(id) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::StashPin(id));
+            }
+            toast("Toggled pin", cx);
+            return ActionOutcome::RefreshShell;
+        }
+        ActionKind::StashDelete(id) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::StashDelete(id));
+            }
+            toast("Deleted from stash", cx);
+            return ActionOutcome::RefreshShell;
+        }
+        ActionKind::StashClear => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::StashClear);
+            }
+            toast("Cleared unpinned stash", cx);
+            return ActionOutcome::RefreshShell;
+        }
+        ActionKind::DrawOnImage(path) => {
+            std::thread::spawn(move || {
+                let _ = smooth_platform::apps::draw_on(&path.to_string_lossy());
+            });
+        }
 
         // rustTorrent (rtbit)
         ActionKind::OpenRustTorrent => integrations::open_rust_torrent(),
@@ -948,8 +1101,21 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 .detach();
         }
         ActionKind::RunSystem(extras::System::WinKey) => {
-            let on = extras::toggle_win_key();
-            toast(if on { "Windows key now opens Arklight" } else { "Windows key opens Start again" }, cx);
+            if let Some(b) = crate::shell_bridge(cx) {
+                let was = b.snapshot().module_enabled(smooth_shell::ModuleKey::StartUsesArklight);
+                b.send(smooth_shell::ShellCmd::ToggleModule(smooth_shell::ModuleKey::StartUsesArklight));
+                toast(
+                    if was {
+                        "Windows key now opens Smooth Start"
+                    } else {
+                        "Windows key now opens Arklight"
+                    },
+                    cx,
+                );
+            } else {
+                let on = extras::toggle_win_key();
+                toast(if on { "Windows key now opens Arklight" } else { "Windows key opens Start again" }, cx);
+            }
         }
         ActionKind::RunSystem(cmd) => cmd.run(),
         ActionKind::RunProgram(program, args) => {
@@ -958,7 +1124,13 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::PostUrl(url, body) => {
             cx.background_executor().spawn(async move { integrations::post(&url, &body) }).detach();
         }
-        ActionKind::Quit => cx.quit(),
+        ActionKind::Quit => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.shutdown();
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            cx.quit();
+        }
     }
     ActionOutcome::Close
 }

@@ -1,7 +1,10 @@
-// Puts assets/arklight.ico into arklight.exe, so Explorer, the taskbar and shortcuts show it.
+// Embeds assets/arklight.ico into arklight.exe.
+// (DPI PerMonitorV2 is set programmatically at startup; gpui_platform_windows already embeds the Windows manifest.)
 fn main() {
     println!("cargo:rerun-if-changed=assets/arklight.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        winresource::WindowsResource::new().set_icon("assets/arklight.ico").compile().expect("embed icon");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/arklight.ico");
+        res.compile().expect("embed icon");
     }
 }

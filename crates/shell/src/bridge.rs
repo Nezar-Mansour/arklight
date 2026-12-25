@@ -1,0 +1,334 @@
+//! Bidirectional, non-blocking bridge between Arklight's GPUI frontend and the embedded
+//! Smooth DirectComposition shell thread.
+use crate::jobs::{Link, Msg};
+use smooth_core::config::{Config, Modules};
+use smooth_core::feeds::Weather;
+use smooth_core::ics::Event;
+use smooth_core::muse::MuseStatus;
+use smooth_core::stash::StashItem;
+use smooth_core::store::{OwnEvent, Todo};
+use smooth_core::usage::Plan;
+use smooth_platform as os;
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Individual feature switches exposed in both Arklight's `shell` palette mode and Smooth's Settings UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKey {
+    Bar,
+    ReplaceTaskbar,
+    Pill,
+    StartUsesArklight,
+    QuickSettings,
+    RichClipboard,
+    AltTab,
+    ScreenshotFlyin,
+    MusePill,
+    WinKey,
+    MediaKeys,
+    DoNotDisturb,
+    GamesStepAside,
+    AllScreens,
+    ReserveSpace,
+}
+
+impl ModuleKey {
+    pub const ALL: &'static [ModuleKey] = &[
+        ModuleKey::Bar,
+        ModuleKey::ReplaceTaskbar,
+        ModuleKey::Pill,
+        ModuleKey::StartUsesArklight,
+        ModuleKey::QuickSettings,
+        ModuleKey::RichClipboard,
+        ModuleKey::AltTab,
+        ModuleKey::ScreenshotFlyin,
+        ModuleKey::MusePill,
+        ModuleKey::WinKey,
+        ModuleKey::MediaKeys,
+        ModuleKey::DoNotDisturb,
+        ModuleKey::GamesStepAside,
+        ModuleKey::AllScreens,
+        ModuleKey::ReserveSpace,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModuleKey::Bar => "Floating Glass Bar",
+            ModuleKey::ReplaceTaskbar => "Replace Windows Taskbar",
+            ModuleKey::Pill => "Dynamic Island Pill",
+            ModuleKey::StartUsesArklight => "Windows Key Opens Arklight",
+            ModuleKey::QuickSettings => "Quick Settings (Win+A)",
+            ModuleKey::RichClipboard => "Rich Clipboard & Stash (Win+V)",
+            ModuleKey::AltTab => "Live Alt+Tab Window Switcher",
+            ModuleKey::ScreenshotFlyin => "Screenshot Fly-In to Pill",
+            ModuleKey::MusePill => "Live Muse Glimmer Telemetry (:11437)",
+            ModuleKey::WinKey => "Intercept Windows Key Shortcuts",
+            ModuleKey::MediaKeys => "Volume OSD in Pill",
+            ModuleKey::DoNotDisturb => "Do Not Disturb",
+            ModuleKey::GamesStepAside => "Step Aside for Fullscreen Games",
+            ModuleKey::AllScreens => "Show Bar on All Monitors",
+            ModuleKey::ReserveSpace => "Reserve Screen Space for Bar",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ModuleKey::Bar => "Floating glass islands for apps, clock, status, and system monitors",
+            ModuleKey::ReplaceTaskbar => "Hide Windows taskbar and host system tray (OFF by default; safe side-by-side)",
+            ModuleKey::Pill => "Center Dynamic Island pill for media, timers, 2FA codes, screenshots & Muse",
+            ModuleKey::StartUsesArklight => "Route Win key & Start button to Arklight GPUI palette (OFF uses Smooth Start)",
+            ModuleKey::QuickSettings => "Wi-Fi, Bluetooth, per-app audio mixer, DDC/CI brightness & power modes",
+            ModuleKey::RichClipboard => "Unified clipboard history with images, hex colors, files, links & drag-out",
+            ModuleKey::AltTab => "Live DWM window thumbnails with type-to-filter and Delete-to-close",
+            ModuleKey::ScreenshotFlyin => "Fly new screenshots into the pill to drag anywhere or mark up",
+            ModuleKey::MusePill => "Poll local Pyroclast / Muse Glimmer loopback telemetry (respects game-mode.on)",
+            ModuleKey::WinKey => "Enable lone Win tap, Win+1-9 app switching, Win+A and Win+S",
+            ModuleKey::MediaKeys => "Show volume slider inside the pill when pressing volume keys",
+            ModuleKey::DoNotDisturb => "Silence pill toast popups; notifications wait quietly in Home",
+            ModuleKey::GamesStepAside => "Auto-hide bar and release keyboard hooks while a fullscreen game runs",
+            ModuleKey::AllScreens => "Display the floating bar across every connected monitor",
+            ModuleKey::ReserveSpace => "Keep maximized windows from overlapping the bar when replacing taskbar",
+        }
+    }
+
+    pub fn get(self, cfg: &Config) -> bool {
+        match self {
+            ModuleKey::Bar => cfg.modules.bar,
+            ModuleKey::ReplaceTaskbar => cfg.modules.replace_taskbar,
+            ModuleKey::Pill => cfg.modules.pill,
+            ModuleKey::StartUsesArklight => cfg.modules.start_uses_arklight,
+            ModuleKey::QuickSettings => cfg.modules.quick_settings,
+            ModuleKey::RichClipboard => cfg.modules.rich_clipboard,
+            ModuleKey::AltTab => cfg.modules.alt_tab,
+            ModuleKey::ScreenshotFlyin => cfg.modules.screenshot_flyin,
+            ModuleKey::MusePill => cfg.modules.muse_pill,
+            ModuleKey::WinKey => cfg.general.win_key,
+            ModuleKey::MediaKeys => cfg.general.media_keys,
+            ModuleKey::DoNotDisturb => cfg.alerts.do_not_disturb,
+            ModuleKey::GamesStepAside => cfg.games.step_aside,
+            ModuleKey::AllScreens => cfg.bar.all_screens,
+            ModuleKey::ReserveSpace => cfg.bar.reserve_space,
+        }
+    }
+
+    pub fn set(self, cfg: &mut Config, on: bool) {
+        match self {
+            ModuleKey::Bar => cfg.modules.bar = on,
+            ModuleKey::ReplaceTaskbar => {
+                cfg.modules.replace_taskbar = on;
+                cfg.general.replace_taskbar = on;
+            }
+            ModuleKey::Pill => cfg.modules.pill = on,
+            ModuleKey::StartUsesArklight => cfg.modules.start_uses_arklight = on,
+            ModuleKey::QuickSettings => cfg.modules.quick_settings = on,
+            ModuleKey::RichClipboard => {
+                cfg.modules.rich_clipboard = on;
+                cfg.feeds.clipboard = on;
+            }
+            ModuleKey::AltTab => {
+                cfg.modules.alt_tab = on;
+                cfg.general.alt_tab = on;
+            }
+            ModuleKey::ScreenshotFlyin => {
+                cfg.modules.screenshot_flyin = on;
+                cfg.alerts.shots = on;
+            }
+            ModuleKey::MusePill => cfg.modules.muse_pill = on,
+            ModuleKey::WinKey => cfg.general.win_key = on,
+            ModuleKey::MediaKeys => cfg.general.media_keys = on,
+            ModuleKey::DoNotDisturb => cfg.alerts.do_not_disturb = on,
+            ModuleKey::GamesStepAside => cfg.games.step_aside = on,
+            ModuleKey::AllScreens => cfg.bar.all_screens = on,
+            ModuleKey::ReserveSpace => cfg.bar.reserve_space = on,
+        }
+    }
+
+    pub fn toggle(self, cfg: &mut Config) -> bool {
+        let next = !self.get(cfg);
+        self.set(cfg, next);
+        next
+    }
+}
+
+/// Visual Smooth panels that Arklight's GPUI launcher can open directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTarget {
+    Home,
+    Quick,
+    QuickSound,
+    QuickWifi,
+    QuickBluetooth,
+    QuickPower,
+    Clips,
+    Settings,
+    SettingsModules,
+    SettingsAi,
+    AiLimits,
+    Weather,
+    Wallpaper,
+    ScreenTime,
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+/// Commands sent asynchronously from Arklight GPUI to Smooth's STA thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShellCmd {
+    ToggleModule(ModuleKey),
+    SetModule(ModuleKey, bool),
+    RestoreTaskbar,
+    OpenPanel(PanelTarget),
+    ClosePanels,
+    StartColorPicker,
+    SetVolume(f32),
+    StepVolume(i32),
+    ToggleMute,
+    SetAudioDevice(String),
+    SetSessionVolume(String, f32),
+    SetSessionMute(String, bool),
+    WatchAudioSessions(bool),
+    SetBrightness(isize, f32),
+    RefreshScreens,
+    SetPowerMode(os::power::Mode),
+    ScanNet,
+    ToggleWifi(bool),
+    ToggleBluetooth(bool),
+    MediaToggle,
+    MediaNext,
+    MediaPrev,
+    MediaSeek(f64),
+    MediaOther,
+    StartTimer { secs: i64, focus: bool },
+    TimerPause,
+    TimerStop,
+    QuickAdd(String),
+    TodoToggle(usize),
+    TodoDelete(usize),
+    EventDelete(usize),
+    StashCopy(u64),
+    StashPaste(u64),
+    StashPin(u64),
+    StashDelete(u64),
+    StashClear,
+    ImportLegacyClips(Vec<(String, bool)>),
+    CopyCode,
+    Notify { title: String, body: String },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackSnapshot {
+    pub app: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub can_next: bool,
+    pub can_prev: bool,
+    pub can_seek: bool,
+    pub sources: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TimerSnapshot {
+    pub total: i64,
+    pub left_secs: u64,
+    pub paused: bool,
+    pub focus: bool,
+}
+
+/// Read-only live snapshot of the Smooth shell state, shared safely with Arklight GPUI.
+#[derive(Clone, Debug, Default)]
+pub struct ShellSnapshot {
+    pub running: bool,
+    pub trial: bool,
+    pub modules: Modules,
+    pub win_key: bool,
+    pub media_keys: bool,
+    pub do_not_disturb: bool,
+    pub games_step_aside: bool,
+    pub all_screens: bool,
+    pub reserve_space: bool,
+    pub muse: MuseStatus,
+    pub accounts: Vec<Plan>,
+    pub sound: os::audio::Sound,
+    pub net: os::net::Net,
+    pub screens: Vec<os::power::Screen>,
+    pub mode: Option<os::power::Mode>,
+    pub track: Option<TrackSnapshot>,
+    pub timer: Option<TimerSnapshot>,
+    pub stash: Vec<StashItem>,
+    pub todos: Vec<Todo>,
+    pub own_events: Vec<OwnEvent>,
+    pub ics_events: Vec<Event>,
+    pub active_code: Option<(String, String)>,
+    pub unread_notes: usize,
+    pub battery: Option<os::power::Battery>,
+    pub weather: Option<Weather>,
+}
+
+impl ShellSnapshot {
+    pub fn module_enabled(&self, key: ModuleKey) -> bool {
+        match key {
+            ModuleKey::Bar => self.modules.bar,
+            ModuleKey::ReplaceTaskbar => self.modules.replace_taskbar,
+            ModuleKey::Pill => self.modules.pill,
+            ModuleKey::StartUsesArklight => self.modules.start_uses_arklight,
+            ModuleKey::QuickSettings => self.modules.quick_settings,
+            ModuleKey::RichClipboard => self.modules.rich_clipboard,
+            ModuleKey::AltTab => self.modules.alt_tab,
+            ModuleKey::ScreenshotFlyin => self.modules.screenshot_flyin,
+            ModuleKey::MusePill => self.modules.muse_pill,
+            ModuleKey::WinKey => self.win_key,
+            ModuleKey::MediaKeys => self.media_keys,
+            ModuleKey::DoNotDisturb => self.do_not_disturb,
+            ModuleKey::GamesStepAside => self.games_step_aside,
+            ModuleKey::AllScreens => self.all_screens,
+            ModuleKey::ReserveSpace => self.reserve_space,
+        }
+    }
+}
+
+/// Thread-safe handle held by Arklight GPUI to inspect live shell state and send commands.
+pub struct ShellBridge {
+    snapshot: Arc<RwLock<ShellSnapshot>>,
+    link: Mutex<Option<Link>>,
+}
+
+impl ShellBridge {
+    pub(crate) fn new() -> Self {
+        Self { snapshot: Arc::new(RwLock::new(ShellSnapshot::default())), link: Mutex::new(None) }
+    }
+
+    pub(crate) fn attach(&self, link: Link) {
+        if let Ok(mut slot) = self.link.lock() {
+            *slot = Some(link);
+        }
+    }
+
+    pub(crate) fn snapshot_arc(&self) -> Arc<RwLock<ShellSnapshot>> {
+        self.snapshot.clone()
+    }
+
+    pub fn snapshot(&self) -> ShellSnapshot {
+        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn send(&self, cmd: ShellCmd) {
+        if let Ok(slot) = self.link.lock() {
+            if let Some(link) = slot.as_ref() {
+                link.send(Msg::Bridge(cmd));
+            }
+        }
+    }
+
+    pub fn close_panels(&self) {
+        self.send(ShellCmd::ClosePanels);
+    }
+
+    pub fn shutdown(&self) {
+        self.send(ShellCmd::Shutdown);
+    }
+}

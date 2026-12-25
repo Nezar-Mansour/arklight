@@ -1,65 +1,73 @@
-# Arklight
+# Arklight v1.0.0
 
-A Raycast-style launcher for Windows, built in Rust on [GPUI](https://www.gpui.rs/). Press **Alt+Space**, type, press **Enter**.
+A Raycast-style launcher **and** modular Windows desktop shell built in Rust — fusing Arklight's [GPUI](https://www.gpui.rs/) command palette with [Smooth](https://github.com/fursonek/smooth)'s native DirectComposition floating glass bar, Dynamic Island center pill, Quick Settings, Rich Clipboard & Stash, Screenshot fly-in, and Live `Alt+Tab` window switcher.
 
-It uses [Arke](https://github.com/Koimsurai/Arke)'s file index for instant file search, and adds:
+Every shell module can be switched **ON or OFF independently** at runtime — via `shell` in the launcher or the **Modules** page in visual settings — and Arklight starts in **safe side-by-side mode** (`replace_taskbar = false`) by default so the standard Windows taskbar is never hidden unless you opt in.
 
-- **Apps**: everything in your Start menu, including Store apps, with their real icons
-- **Files, folders & archives** from Arke's index (and your current Arke selection at the top on empty query). Enter opens them, Ctrl+Enter shows them in Arke, **Ctrl+K** (or **Alt+Enter** / right-click) opens contextual actions including **Open With** per file type, archive browsing (`pack.zip\`) and extraction in Arke 0.14+, copy file, rename, recycle bin, properties, and LLM explain/summarize
-- **`arke`** jumps to your open Arke tabs (folders, archives, FTP/SFTP/WebDAV remotes) and selected items
-- **Calculator**: type `12*7+3`, Enter copies the result
-- **Converter**: currencies (`100 usd to egp`, `$100`) and units (`5 km in mi`, `72 f in c`, `100 mbps to mb/s`): length, weight, temperature, volume, area, speed, time, data, energy, power, pressure and angle. Leave out the target to get the usual one. Daily [rates by Exchange Rate API](https://www.exchangerate-api.com), kept for offline use
-- **`win`** switches between open windows (Ctrl+K adds close, snap left/right/center, always-on-top, minimize/maximize, end process)
-- **`clip`** shows your clipboard history while Arklight runs (skips password-manager excluded items; supports pinning, transforms, save as snippet, delete)
-- **`;`** snippets from `%APPDATA%\arklight\snippets.json`
-- **`:`** emoji and textmoji: type a word (`:shrug`, `:fire`), Enter pastes it into the app you were in, Ctrl+Enter only copies
-- **`screenshots`** shows your Screenshots folder as a grid: arrows or scroll to browse, Enter or a click copies, Ctrl+Enter copies & pastes, Ctrl+K / right-click for more
-- **`ps`** (or `kill`) lists running processes from [Argus](https://github.com/Ray-lea/Argus) with live CPU, RAM, GPU and real app icons: `ps mem`, `ps gpu`, `ps group`, `ps chrome` to sort, group or search. Enter twice ends a process, Ctrl+Enter shows its program in Arke, **Ctrl+K** opens Argus, inspects details inline, focuses its window, restarts, changes priority, or ends the tree / all matching / as admin. Needs Argus running with Settings → AI access → Allow AI client access turned on
-- **Windows key**: run "Windows key opens Arklight (on/off)" and a lone Win tap opens Arklight instead of Start. Win shortcuts still work, Ctrl+Esc still opens Start. Off by default
-- **Games**: your Steam and Epic games, launched directly (Ctrl+K opens install folder in Arke, Steam library, store page, or PCGamingWiki)
-- **`proj`** lists your git folders. Enter opens one in Arke, Ctrl+Enter opens a terminal there (Ctrl+K adds editors, Claude Code, git status/pull, remote repo)
-- **Spotify**: play/pause, next, previous
-- **System**: lock, sleep, restart, shut down, sign out, empty Recycle Bin (restart and shut down ask for a second Enter)
-- **`? question`** chats with a local LLM that can search the web. See below
-- Anything else falls back to a Google search (Ctrl+K offers Ask LLM, Search in Arke, GitHub, YouTube, Reddit, Wikipedia)
+## Highlights (Launcher + Embedded Shell)
 
-## Shortcuts
+### Arklight GPUI Launcher (`Alt+Space` or `Win`)
+- **Apps & Games**: Start menu + Store apps + Steam & Epic games with real icons, install-folder jumps, store links, and PCGamingWiki
+- **Arke Files, Archives & Tabs** ([Arke](https://github.com/Koimsurai/Arke)): instant file search, archive browsing (`pack.zip\`) & extraction, open tab/remote switcher (`arke`), active selection at top, dynamic Open With (VS Code, Cursor, Zed, RENotepad, etc.), rename, properties, Recycle Bin, and LLM explain/summarize
+- **Argus Processes (`ps` / `kill`)** ([Argus](https://github.com/Ray-lea/Argus)): live CPU/RAM/GPU usage, `ps mem`, `ps gpu`, `ps group`, inline inspector, restart, priority, and tree/bulk/admin kill
+- **rustTorrent (`tor` / `torrent`)**: live torrent progress, speeds, pause/resume, and folder jumps via rtbit API
+- **Tier 3 Script Extensions**: drop JSON manifests into `%APPDATA%\arklight\extensions\*.json` (`copy`, `toast`, `open-url`, `run`)
+- **Calculator & Currency/Unit Converter**: `12*7+3`, `100 usd to egp`, `$100`, `5 km in mi`, `72 f in c`, `100 mbps to mb/s` (offline-cached ExchangeRate-API)
+- **Local LLM Chat (`? question`)**: streams from local Pyroclast / Muse Glimmer (`http://127.0.0.1:11437`, model `Muse-Glimmer-1.5-30B-Heretic-Q4_K`, override with `ARKLIGHT_LLM_URL` / `ARKLIGHT_LLM_MODEL`) with `Thinking…` status and Bing web-search tool calling
+- **Snippets (`;`), Emoji & Textmoji (`:`), Screenshots Grid (`screenshots`), Git Projects (`proj`), Windows (`win`), PhoneBox (`notify `)**
 
-- **Automatic updates**: Arklight checks GitHub Releases on startup and every 24 hours. When a new version is out, a row and footer badge (`vX.Y.Z available`) appear — press **Enter** to download, verify, swap in place, and relaunch automatically, or **Ctrl+K** to view release notes, open on GitHub, or skip that version. You can also run **`Check for updates`** anytime.
-- **Enter**: primary action for the selected row
-- **Ctrl+Enter**: quick secondary action (shown in the footer)
-- **Ctrl+K** / **Alt+Enter** / **Right-click** / footer **Actions** pill: open the contextual Action Panel with live filtering
-- **Esc**: layered back — closes Action Panel / Inspector / Rename prompt, disarms confirmation, exits chat, or closes Arklight
+### Embedded Smooth DirectComposition Shell (Individually Toggleable)
+- **Floating Glass Bar & Islands** (`modules.bar`): wallpaper-adaptive live blur or solid glass, app dock with magnification & window previews, clock/weather/status island, CPU/RAM/Disk/Network/GitHub/Screen Time/Wallpaper islands
+- **Optional Taskbar Replacement** (`modules.replace_taskbar`, **OFF by default**): hides Windows taskbar, hosts system tray icons, reserves screen space, and automatically spawns an orphaned recovery guard (`--guard`/`--watch`) plus instant **"Restore Windows Taskbar"** & `arklight --restore`
+- **Dynamic Island Center Pill** (`modules.pill`): live GSMTC media + 5-band WASAPI audio waveform, countdown timers & Focus mode, incoming notifications, 2FA/OTP login code grabber, volume OSD, screenshot fly-in, and live **Muse Glimmer (`:11437`)** generation readout
+- **Quick Settings (`Win+A` / `quick` / `vol` / `bright`)**: Wi-Fi scan & connect, Bluetooth radios & battery levels, master volume + output device switcher + per-app WASAPI audio mixer, DDC/CI external monitor brightness, Windows power modes, and **Screen Color Picker (`pick`)**
+- **Unified Rich Clipboard & File Stash (`Win+V` / `clip`)**: password-manager-safe history capturing text, images, screenshots, `#rrggbb` color swatches, copied files, links, and 2FA codes — synced 1:1 between `Win+V` and Arklight's `clip` mode, with drag-out to any app and Snipping Tool markup
+- **Live `Alt+Tab` Window Switcher** (`modules.alt_tab`): live DWM window thumbnails with type-to-filter, number shortcuts, and `Delete` to close
+- **AI Limits & Local Muse Telemetry (`usage` / `muse`)**: live loopback telemetry from Pyroclast / Muse Glimmer (`:11437`, respects `game-mode.on`) alongside Claude Code status line (`--claude-statusline`), Codex, T3 Code, and custom JSON/HTTPS quota feeds
+- **Timers, Focus, To-Dos & `.ics` Calendars (`timer`, `focus`, `todo`, `otp`, `media`)**: natural-language quick-add (`todo standup 14:30`, `timer 10m`, `focus 25m`), `.ics` calendar feeds, and 2FA code pasting
 
-## Install
+## Keyboard Modes & Shortcuts
 
-1. Install [Arke](https://github.com/Koimsurai/Arke/releases). Arklight needs it for file search; keep it running.
-2. Download `arklight.exe` from [Releases](../../releases) and run it. Windows may warn that it's from an unknown publisher (it isn't code-signed): click **More info → Run anyway**.
-3. To start it with Windows: press Win+R, type `shell:startup`, and put a shortcut to `arklight.exe` in that folder. Add ` --background` to the end of the shortcut's Target so it starts without opening.
-4. Optional: a desktop shortcut to `arklight.exe` opens the launcher on double-click. Launching Arklight while it runs just opens the launcher; it never starts a second copy.
+| Trigger | Action |
+| --- | --- |
+| `Alt+Space` / `Win` | Open Arklight GPUI palette (`Ctrl+Alt+Space` if taken; `Win` routes to Arklight when `start_uses_arklight` is ON) |
+| `Win+V` / `clip` | Unified rich clipboard & file stash |
+| `Win+A` / `quick` / `bright` | Quick Settings, DDC/CI brightness, Wi-Fi, Bluetooth, Power Mode |
+| `Win+1…9` | Focus or launch app on bar (`Win+Shift+1…9` for new window) |
+| `Alt+Tab` | Live DWM window switcher with type-to-filter |
+| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 15 modules |
+| `vol` / `audio` | Master volume (`vol 65`), mute, output devices & per-app mixer |
+| `pick` / `color` | Magnified live Screen Color Picker (`#rrggbb`) |
+| `usage` / `muse` | Live Muse Glimmer `:11437` telemetry & AI account limits |
+| `timer` / `focus` | Start/pause/stop countdown timers & Focus mode (`timer 10m`, `focus 25m`) |
+| `todo` / `agenda` | Natural-language quick-add To-Dos & calendar events |
+| `otp` / `code` | Paste recent 2FA/OTP codes from notifications |
+| `media` / `now` | GSMTC Now Playing controls & player switcher |
+| `Ctrl+K` / `Alt+Enter` / Right-click | Contextual Action Panel with live filtering |
+| `Esc` | Layered back / close |
 
-If something else already uses Alt+Space (PowerToys Run, for example), Arklight uses **Ctrl+Alt+Space** instead.
+## CLI Options
 
-## The `?` chat
+- `arklight.exe` — launch (or focus running instance)
+- `arklight.exe --background` — start silently at logon
+- `arklight.exe --try` — side-by-side trial mode (no keys intercepted, taskbar untouched)
+- `arklight.exe --restore` — immediately restore the standard Windows taskbar
+- `arklight.exe --claude-statusline` — Claude Code status-line bridge for live quota tracking
 
-`? what's new in Rust` asks a local, OpenAI-compatible LLM server. It can search the web (Bing) and read pages, and follow-up questions continue the chat. Nothing is sent anywhere except your own server and the web searches it makes.
+## Build & Install
 
-By default it talks to `http://127.0.0.1:8080` with model `qwen4-35b`. To use something else, set these environment variables:
-
-| Server | `ARKLIGHT_LLM_URL` | `ARKLIGHT_LLM_MODEL` |
-| --- | --- | --- |
-| llama.cpp | `http://127.0.0.1:8080` | your model's name |
-| LM Studio | `http://127.0.0.1:1234` | the loaded model's id |
-| Ollama | `http://127.0.0.1:11434` | e.g. `qwen3:14b` |
-
-The model needs tool calling for web search to work.
-
-## Build from source
-
-Needs Rust 1.100 or newer.
+Needs Rust 1.90+ (tested on Rust 1.100.1).
 
 ```powershell
+cargo test --workspace
 cargo build --release
+powershell -ExecutionPolicy Bypass -File .\tools\install.ps1
 ```
 
-The exe is in `target\release\arklight.exe`. `tools\install.ps1` copies it to `%LOCALAPPDATA%\Programs\Arklight`, makes it start with Windows (a logon task, faster than the Startup folder), adds it to the desktop, and starts it.
+Shell config and data live in `%LOCALAPPDATA%\Arklight\shell` (override with `ARKLIGHT_SHELL_HOME`). Launcher config, snippets, frecency, and extensions live in `%APPDATA%\arklight`.
+
+## License & Attribution
+
+Licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
+
+The embedded native DirectComposition desktop shell (`crates/shapes`, `crates/motion`, `crates/compose`, `crates/core`, `crates/platform`, `crates/shell`) is derived from **[fursonek/smooth](https://github.com/fursonek/smooth)** (GPL-3.0, with `smooth-shapes`, `smooth-motion`, and `smooth-compose` dual-licensed MIT/Apache-2.0). Full credit and gratitude to the Smooth authors and contributors.
