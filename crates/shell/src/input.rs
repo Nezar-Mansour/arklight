@@ -268,7 +268,11 @@ impl App {
             _ => None,
         };
         if self.soft {
-            let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| crate::overlay::grows_from(&p.what) == Some(i))));
+            let over_it = keep_soft_open(
+                self.shown.menu.is_some(),
+                hit.map(|h| h.1),
+                self.shown.panel.as_ref().map(|p| &p.what),
+            );
             match (&windows, self.panel()) {
                 (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
@@ -1170,6 +1174,19 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+/// Keep a hover-opened ("soft") preview like a screenshot card or window preview open while
+/// its context menu is open, or while the pointer is over the preview, its menu, or its island.
+fn keep_soft_open(menu_open: bool, hit_slot: Option<Slot>, panel: Option<&What>) -> bool {
+    if menu_open {
+        return true;
+    }
+    match hit_slot {
+        Some(Slot::Pop | Slot::Menu) => true,
+        Some(Slot::Bar(i)) => panel.is_some_and(|w| crate::overlay::grows_from(w) == Some(i)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,5 +1197,17 @@ mod tests {
         assert_eq!(first_tray(controls.into_iter()), None);
         let icons = [(Place::Chrome(1), &Act::Tray(3)), (Place::Chrome(2), &Act::Tray(6))];
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
+    }
+
+    #[test]
+    fn soft_preview_stays_open_while_context_menu_is_open() {
+        let shot = Some(&What::Shot);
+        // Hovering the screenshot preview (grown from Pill) stays open.
+        assert!(keep_soft_open(false, Some(Slot::Bar(Island::Pill)), shot));
+        // Leaving the preview with no menu closes it.
+        assert!(!keep_soft_open(false, None, shot));
+        // Moving into or above the right-click context menu keeps both open.
+        assert!(keep_soft_open(true, Some(Slot::Menu), shot));
+        assert!(keep_soft_open(true, None, shot));
     }
 }
