@@ -519,6 +519,39 @@ pub fn round_corners() {
     }
 }
 
+/// Move Arklight's active GPUI launcher window back to the center of its current monitor.
+pub fn center_active_launcher_window() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        let x = work.left + ((work.right - work.left) - w) / 2;
+        let y = work.top + ((work.bottom - work.top) - h) / 2;
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 /// If a window menu (Restore/Move/Size/Minimize…) pops up just after Alt+Space, close it.
 /// Windows sometimes lets Alt+Space through to the app behind as well as to the hotkey.
 pub fn close_stray_window_menu() {
@@ -2064,6 +2097,43 @@ impl Frecency {
             }
             if let Ok(json) = serde_json::to_string(&snapshot) {
                 let _ = std::fs::write(path, json);
+            }
+        });
+    }
+}
+
+// ---------- Launcher visual & window preferences ----------
+
+fn prefs_file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\prefs.json"))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LauncherPrefs {
+    /// Custom glass opacity (`0.12..=0.92`). `None` uses the airy Liquid Glass default synced to Smooth's tint.
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    /// Remembered top-left launcher origin in logical pixels (`None` = centered on screen).
+    #[serde(default)]
+    pub pos: Option<(f32, f32)>,
+}
+
+impl LauncherPrefs {
+    pub fn load() -> Self {
+        let Some(path) = prefs_file() else { return Self::default() };
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        serde_json::from_str::<Self>(&text).unwrap_or_default()
+    }
+
+    pub fn save_async(&self) {
+        let Some(path) = prefs_file() else { return };
+        let snapshot = self.clone();
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+                let _ = std::fs::write(path, format!("{json}\n"));
             }
         });
     }

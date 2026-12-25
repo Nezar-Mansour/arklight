@@ -54,6 +54,14 @@ const PATIENCE: Duration = Duration::from_secs(2);
 pub fn dispatch_cli(args: &[String]) -> Option<i32> {
     let arg = |i: usize| args.get(i).map_or("", String::as_str);
     match arg(0) {
+        "--version" => {
+            println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
+        "--handover" => {
+            update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3..]);
+            Some(0)
+        }
         "--guard" => {
             guard::detach(arg(1).parse().unwrap_or(0));
             Some(0)

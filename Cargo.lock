@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "arklight"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "emojis",
  "fasteval",
@@ -5501,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-compose"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -5512,7 +5512,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5522,11 +5522,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "smooth-platform"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "smooth-core",
  "windows 0.62.2",
@@ -5536,14 +5536,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde_json",
  "smooth-compose",

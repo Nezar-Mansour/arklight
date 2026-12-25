@@ -26,8 +26,8 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, Global, Hsla,
     ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, QuitMode, Render,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, hsla, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
+    hsla, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, IndexPath, Root, Sizable, StyledExt, Theme, ThemeMode,
@@ -101,6 +101,10 @@ enum Target {
     Update(updater::UpdateInfo),
     /// Manual check for updates command.
     CheckUpdate,
+    /// Set launcher glass opacity (`None` = match Smooth bar tint).
+    SetLauncherOpacity(Option<f32>),
+    /// Reset remembered launcher position back to screen center.
+    ResetLauncherPosition,
     Quit,
 }
 
@@ -141,6 +145,15 @@ pub fn shell_bridge(cx: &App) -> Option<Arc<smooth_shell::ShellBridge>> {
 
 fn shell_snapshot(cx: &App) -> smooth_shell::ShellSnapshot {
     shell_bridge(cx).map(|b| b.snapshot()).unwrap_or_default()
+}
+
+/// Persistent visual & window-position preferences (`%APPDATA%\arklight\prefs.json`).
+#[derive(Default)]
+struct PrefsState(extras::LauncherPrefs);
+impl Global for PrefsState {}
+
+fn launcher_prefs(cx: &App) -> extras::LauncherPrefs {
+    cx.try_global::<PrefsState>().map(|p| p.0.clone()).unwrap_or_default()
 }
 
 /// Available GitHub Release update, if any, and whether a download is in progress.
@@ -323,6 +336,12 @@ fn system_entries() -> Vec<Entry> {
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
     entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
     entries.push(mode("Convert currency & units", "Type 100 usd to egp, or 5 km in mi", "100 usd to egp"));
+    entries.push(mode("Launcher transparency & glass", "Type glass, fade, or glass 30 to adjust opacity", "glass "));
+    entries.push(Entry {
+        label: "Center launcher window".into(),
+        detail: "Reset moved window back to the center of your screen".into(),
+        target: Target::ResetLauncherPosition,
+    });
     entries.extend(shell_modes::catalog_entries());
     if arke::arke_exe().is_some() {
         entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
@@ -390,6 +409,7 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
             "clip " => ("Clip", IconName::Copy, tint(155.)),
             "win " => ("Windows", IconName::PanelLeft, tint(320.)),
             "screenshots " => ("Shots", IconName::Eye, tint(290.)),
+            "glass " => ("Glass", IconName::Eye, tint(205.)),
             "arke " => ("Arke", IconName::Folder, tint(265.)),
             "ps " => ("Argus", IconName::Cpu, tint(8.)),
             "tor " => ("Torrent", IconName::Network, tint(195.)),
@@ -421,6 +441,14 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         },
         Target::Update(..) => ("Update", IconName::RefreshCw, tint(145.)),
         Target::CheckUpdate => ("Arklight", IconName::RefreshCw, tint(232.)),
+        Target::SetLauncherOpacity(_) => {
+            if e.detail.as_ref().starts_with("Active") {
+                ("ON", IconName::Check, tint(145.))
+            } else {
+                ("Glass", IconName::Eye, tint(205.))
+            }
+        }
+        Target::ResetLauncherPosition => ("Window", IconName::Maximize, tint(215.)),
     }
 }
 
@@ -480,17 +508,111 @@ fn shell_alpha(c: smooth_shell::ShellColor, a: f32) -> Hsla {
     shell_hsla(c.alpha(a))
 }
 
-/// Top and bottom glass stops for the frosted launcher surface, matched to Smooth's live palette.
-fn glass_stops(pal: &smooth_shell::ShellPalette) -> (Hsla, Hsla) {
+/// Top and bottom glass stops for the frosted launcher surface, matched to Smooth's live palette
+/// and optional custom transparency override.
+fn glass_stops(pal: &smooth_shell::ShellPalette, custom_opacity: Option<f32>) -> (Hsla, Hsla) {
+    if let Some(op) = custom_opacity {
+        let op = op.clamp(0.12, 0.92);
+        if pal.dark {
+            return (shell_alpha(pal.tint.0, op), shell_alpha(pal.tint.1, (op + 0.08).clamp(0.18, 0.95)));
+        } else {
+            let l = (op + 0.16).clamp(0.24, 0.92);
+            return (shell_alpha(pal.tint.0, l), shell_alpha(pal.tint.1, (l + 0.06).clamp(0.30, 0.95)));
+        }
+    }
     if pal.dark {
-        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.14).clamp(0.76, 0.88));
-        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.18).clamp(0.84, 0.94));
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a - 0.18).clamp(0.20, 0.84));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a - 0.14).clamp(0.28, 0.90));
         (top, bot)
     } else {
-        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.04).clamp(0.82, 0.92));
-        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.06).clamp(0.88, 0.95));
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a - 0.14).clamp(0.50, 0.88));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a - 0.10).clamp(0.58, 0.92));
         (top, bot)
     }
+}
+
+/// Match `glass`, `opacity`, `fade`, or `transparent` queries for live transparency tuning.
+fn glass_query(lower: &str) -> Option<&str> {
+    ["transparency", "transparent", "opacity", "glass", "fade"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
+}
+
+fn glass_entries(rest: &str, prefs: &extras::LauncherPrefs, snap: &smooth_shell::ShellSnapshot) -> Vec<Entry> {
+    let rest = rest.trim();
+    let mut out = Vec::new();
+    let active_custom = prefs.opacity;
+
+    if let Ok(pct) = rest.trim_end_matches('%').parse::<u32>() {
+        let clamped = pct.clamp(12, 92);
+        out.push(Entry {
+            label: format!("Set Launcher Glass to {clamped}%").into(),
+            detail: "Applies live without closing — press Enter to preview".into(),
+            target: Target::SetLauncherOpacity(Some(clamped as f32 / 100.0)),
+        });
+    }
+
+    let presets: [(&str, Option<f32>, &str); 6] = [
+        ("Ultra Sheer (20%)", Some(0.20), "Crystal-clear frosted glass"),
+        ("Sheer Glass (32%)", Some(0.32), "Light & faded translucent glass"),
+        ("Airy Glass (44%)", Some(0.44), "Balanced Liquid Glass default"),
+        ("Balanced Glass (60%)", Some(0.60), "Richer contrast over bright windows"),
+        ("Deep Smoked (78%)", Some(0.78), "Dark smoked glass"),
+        ("Auto (Match Smooth Bar Tint)", None, "Follows Smooth's Glass tint slider automatically"),
+    ];
+    for (name, val, desc) in presets {
+        let is_active = match (active_custom, val) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.03,
+            _ => false,
+        };
+        if rest.is_empty() || rest.trim_end_matches('%').parse::<u32>().is_ok() || name.to_lowercase().contains(rest) {
+            out.push(Entry {
+                label: name.into(),
+                detail: if is_active { format!("Active · {desc}") } else { desc.to_string() }.into(),
+                target: Target::SetLauncherOpacity(val),
+            });
+        }
+    }
+
+    let cur_bar = (snap.look_tint * 100.0).round() as i32;
+    let lighter = (snap.look_tint - 0.10).clamp(0.30, 0.95);
+    let darker = (snap.look_tint + 0.10).clamp(0.30, 0.95);
+    if rest.is_empty() || "bar more transparent lighter fade".contains(rest) {
+        out.push(Entry {
+            label: format!("Bar & Panels: More Transparent ({}%)", (lighter * 100.0).round() as i32).into(),
+            detail: format!("Current bar glass tint: {cur_bar}%").into(),
+            target: Target::ShellCmd {
+                cmd: smooth_shell::ShellCmd::SetTint(lighter),
+                toast_msg: None,
+                keep_open: true,
+            },
+        });
+    }
+    if rest.is_empty() || "bar more solid darker tint".contains(rest) {
+        out.push(Entry {
+            label: format!("Bar & Panels: More Solid ({}%)", (darker * 100.0).round() as i32).into(),
+            detail: format!("Current bar glass tint: {cur_bar}%").into(),
+            target: Target::ShellCmd {
+                cmd: smooth_shell::ShellCmd::SetTint(darker),
+                toast_msg: None,
+                keep_open: true,
+            },
+        });
+    }
+    if rest.is_empty() || "center reset position window".contains(rest) {
+        out.push(Entry {
+            label: "Center Launcher Window".into(),
+            detail: if prefs.pos.is_some() {
+                "Snap back to center (drag top handle or footer anytime)"
+            } else {
+                "Currently centered (drag top handle or footer to move freely)"
+            }
+            .into(),
+            target: Target::ResetLauncherPosition,
+        });
+    }
+    out
 }
 
 /// Deeper frosted glass surface for floating overlays (Action Panel, Inspector, Rename).
@@ -512,6 +634,8 @@ fn apply_theme_from_palette(pal: &smooth_shell::ShellPalette, cx: &mut App) {
     };
     t.popover = clear;
     t.background = clear;
+    t.tokens.background = clear.into();
+    t.tokens.popover = clear.into();
     t.foreground = shell_hsla(pal.text);
     t.popover_foreground = t.foreground;
     t.muted_foreground = shell_hsla(pal.dim);
@@ -738,9 +862,14 @@ struct Launcher {
     tor_loading: bool,
     /// True while per-app WASAPI audio session watching is enabled for `vol`/`audio` mode.
     watching_audio: bool,
+    /// Last recorded window origin to distinguish real user drags from initial placement.
+    last_origin: (f32, f32),
+    /// Suppress persisting position briefly while programmatically recentering.
+    suppress_pos_save: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
     _input_sub: gpui::Subscription,
+    _bounds_sub: gpui::Subscription,
 }
 
 impl Launcher {
@@ -754,6 +883,23 @@ impl Launcher {
                 if q != this.query {
                     this.set_query(&q, cx);
                 }
+            }
+        });
+        let init_origin = window.bounds().origin;
+        let last_origin = (f32::from(init_origin.x), f32::from(init_origin.y));
+        let _bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            let o = window.bounds().origin;
+            let (ox, oy) = (f32::from(o.x), f32::from(o.y));
+            if this.suppress_pos_save {
+                this.last_origin = (ox, oy);
+                return;
+            }
+            if (ox - this.last_origin.0).abs() > 2.0 || (oy - this.last_origin.1).abs() > 2.0 {
+                this.last_origin = (ox, oy);
+                let prefs = &mut cx.global_mut::<PrefsState>().0;
+                prefs.pos = Some((ox, oy));
+                prefs.save_async();
+                cx.notify();
             }
         });
         // Close when the user clicks away, like Raycast (and stop per-app audio watch if active).
@@ -796,8 +942,11 @@ impl Launcher {
             ps_loading: false,
             tor_loading: false,
             watching_audio: false,
+            last_origin,
+            suppress_pos_save: false,
             _keys: keys,
             _input_sub,
+            _bounds_sub,
         };
         this.rebuild(cx);
         // Fetch Arke v0.14.0 state in background so active selection & open tabs appear quickly.
@@ -998,6 +1147,8 @@ impl Launcher {
             Some("2FA / OTP Codes")
         } else if shell_modes::media_query(&lower).is_some() {
             Some("Now Playing")
+        } else if glass_query(&lower).is_some() {
+            Some("Glass & Transparency")
         } else if query.starts_with(';') {
             Some("Snippets")
         } else if query.starts_with('?') {
@@ -1065,6 +1216,8 @@ impl Launcher {
             shell_modes::otp_entries(&shell_snapshot(cx))
         } else if shell_modes::media_query(&lower).is_some() {
             shell_modes::media_entries(&shell_snapshot(cx))
+        } else if let Some(rest) = glass_query(&lower) {
+            glass_entries(rest, &launcher_prefs(cx), &shell_snapshot(cx))
         } else if let Some(q) = query.strip_prefix('?') {
             let q = q.trim();
             let off = integrations::game_mode_on();
@@ -1218,6 +1371,22 @@ impl Launcher {
                     });
                 })
                 .detach();
+                false
+            }
+            actions::ActionOutcome::SetLauncherOpacity(op) => {
+                self.action_panel = None;
+                let selected_ix = self.state.read(cx).selected_index();
+                let prefs = &mut cx.global_mut::<PrefsState>().0;
+                prefs.opacity = op;
+                prefs.save_async();
+                self.rebuild(cx);
+                self.pending_select = selected_ix;
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::ResetLauncherPosition => {
+                self.action_panel = None;
+                self.recenter(cx);
                 false
             }
             actions::ActionOutcome::StartChat(q) => {
@@ -1726,6 +1895,21 @@ impl Launcher {
         }
     }
 
+    fn recenter(&mut self, cx: &mut Context<Self>) {
+        self.suppress_pos_save = true;
+        let prefs = &mut cx.global_mut::<PrefsState>().0;
+        prefs.pos = None;
+        prefs.save_async();
+        extras::center_active_launcher_window();
+        self.rebuild(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(160)).await;
+            let _ = this.update(cx, |this, _| this.suppress_pos_save = false);
+        })
+        .detach();
+    }
+
     fn entry_at(&self, ix: IndexPath) -> Option<Entry> {
         self.groups.get(ix.section)?.1.get(ix.row).cloned()
     }
@@ -2215,8 +2399,9 @@ impl Render for Launcher {
 
         let snap = shell_snapshot(cx);
         let pal = snap.palette;
+        let prefs = launcher_prefs(cx);
         let (fg, muted, primary) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.accent));
-        let (glass_top, glass_bot) = glass_stops(&pal);
+        let (glass_top, glass_bot) = glass_stops(&pal, prefs.opacity);
         let rim = shell_hsla(pal.rim);
         let line = shell_hsla(pal.line);
         let card = shell_hsla(pal.card);
@@ -2509,16 +2694,26 @@ impl Render for Launcher {
                     .flex_col()
                     .items_center()
                     .gap_2p5()
-                    .child(div().pt_2().child(hero))
                     .child(
                         div()
                             .w_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .cursor_grab()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap_0p5()
-                            .child(div().w_full().text_sm().font_semibold().truncate().text_center().text_color(fg).child(entry.label))
-                            .child(div().w_full().text_xs().truncate().text_center().text_color(muted).child(sub_text)),
+                            .gap_2p5()
+                            .child(div().pt_2().child(hero))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(div().w_full().text_sm().font_semibold().truncate().text_center().text_color(fg).child(entry.label))
+                                    .child(div().w_full().text_xs().truncate().text_center().text_color(muted).child(sub_text)),
+                            ),
                     )
                     .children(cta_el)
                     .when(!extra_rows.is_empty(), |d| {
@@ -2707,12 +2902,11 @@ impl Render for Launcher {
                 .child(format!("v{ver}"))
         });
 
-        // Serene, translucent glass footer — inherits the dark/light glass directly with a 1px hairline.
+        // Serene, translucent glass footer — brand & middle spacer are native drag zones.
         let footer = div()
             .flex_none()
             .flex()
             .items_center()
-            .justify_between()
             .h(px(40.))
             .px_4()
             .border_t_1()
@@ -2721,17 +2915,30 @@ impl Render for Launcher {
             .text_color(shell_hsla(pal.faint))
             .child(
                 div()
+                    .flex_none()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(7.)).rounded_full().bg(primary))
-                    .child(div().font_medium().text_color(muted).child("Arklight"))
+                    .child(
+                        div()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .cursor_grab()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(primary))
+                            .child(div().font_medium().text_color(muted).child("Arklight")),
+                    )
                     .children(muse_chip)
                     .children(timer_chip)
                     .children(update_pill),
             )
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag).cursor_grab())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_3()
@@ -2882,12 +3089,51 @@ impl Render for Launcher {
                 })
         });
 
+        // Sleek top drag handle bar (grab anywhere along the top edge to move freely).
+        let view_center = cx.weak_entity();
+        let top_drag_bar = div()
+            .flex_none()
+            .h(px(20.))
+            .w_full()
+            .px_4()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .cursor_grab()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().w(px(38.)).h(px(3.5)).rounded_full().bg(shell_hsla(pal.track))),
+            )
+            .when(prefs.pos.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("recenter-btn")
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .text_xs()
+                        .text_color(shell_hsla(pal.faint))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                        .on_click(move |_, _, cx| {
+                            let _ = view_center.update(cx, |this, cx| this.recenter(cx));
+                        })
+                        .child("Center"),
+                )
+            });
+
         // Floating Smooth-style frosted search pill across the top.
         let view_clear = cx.weak_entity();
         let search_bar = div()
             .flex_none()
             .px_4()
-            .pt_4()
+            .pt_0p5()
             .pb_2p5()
             .child(
                 div()
@@ -2934,6 +3180,7 @@ impl Render for Launcher {
             .bg(linear_gradient(180., linear_color_stop(glass_top, 0.), linear_color_stop(glass_bot, 1.)))
             .overflow_hidden()
             .text_color(fg)
+            .child(top_drag_bar)
             .child(search_bar)
             .child(
                 div()
@@ -2960,7 +3207,8 @@ struct Toast(SharedString);
 impl Render for Toast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = shell_snapshot(cx).palette;
-        let (glass_top, glass_bot) = glass_stops(&pal);
+        let prefs = launcher_prefs(cx);
+        let (glass_top, glass_bot) = glass_stops(&pal, prefs.opacity);
         div()
             .size_full()
             .flex()
@@ -3018,6 +3266,21 @@ fn toast(text: impl Into<SharedString>, cx: &mut App) {
     .detach();
 }
 
+fn clamp_saved_bounds(pos: (f32, f32), win_size: gpui::Size<gpui::Pixels>, cx: &App) -> Option<Bounds<gpui::Pixels>> {
+    let w = f32::from(win_size.width);
+    let h = f32::from(win_size.height);
+    let (x, y) = pos;
+    let visible = cx.displays().into_iter().any(|d| {
+        let b = d.bounds();
+        let (left, top) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let (right, bottom) = (left + f32::from(b.size.width), top + f32::from(b.size.height));
+        let overlap_x = (x + w).min(right) - x.max(left);
+        let overlap_y = (y + h).min(bottom) - y.max(top);
+        overlap_x >= 160.0 && overlap_y >= 80.0
+    });
+    visible.then(|| Bounds { origin: gpui::point(px(x), px(y)), size: win_size })
+}
+
 fn toggle(cx: &mut App) {
     if let Some(handle) = cx.global::<OpenWindow>().0 {
         if handle.update(cx, |_, window, _| window.remove_window()).is_ok() {
@@ -3031,14 +3294,18 @@ fn toggle(cx: &mut App) {
     // Sync GPUI theme with Smooth's live wallpaper-derived palette & dark/light glass before opening.
     let pal = shell_snapshot(cx).palette;
     apply_theme_from_palette(&pal, cx);
-    let bounds = Bounds::centered(None, size(px(820.), px(520.)), cx);
+    let win_size = size(px(820.), px(528.));
+    let bounds = launcher_prefs(cx)
+        .pos
+        .and_then(|p| clamp_saved_bounds(p, win_size, cx))
+        .unwrap_or_else(|| Bounds::centered(None, win_size, cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: true,
         show: true,
-        is_movable: false,
+        is_movable: true,
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Blurred,
@@ -3131,12 +3398,13 @@ fn main() {
             cx.set_global(legacy_clips);
             cx.set_global(ShellState(shell_bridge_init));
             cx.set_global(FrecencyState(extras::Frecency::load()));
+            cx.set_global(PrefsState(extras::LauncherPrefs::load()));
             cx.set_global(UpdateState::default());
             cx.set_global(IconCache::default());
             if after_update {
                 toast(format!("Updated to Arklight v{}", updater::CURRENT_VERSION), cx);
             }
-            // Background update check on startup (after 5 s) and once every 24 hours.
+            // Background update check on startup (after 5 s) and every 4 hours.
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 loop {
@@ -3149,7 +3417,7 @@ fn main() {
                             cx.global_mut::<UpdateState>().available = Some(info);
                         });
                     }
-                    cx.background_executor().timer(Duration::from_secs(86_400)).await;
+                    cx.background_executor().timer(Duration::from_secs(14_400)).await;
                 }
             })
             .detach();

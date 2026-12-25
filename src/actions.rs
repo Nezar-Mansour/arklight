@@ -132,6 +132,8 @@ pub enum ActionKind {
     RunProgram(String, Vec<String>),
     PostUrl(String, String),
     EnterMode(&'static str),
+    SetLauncherOpacity(Option<f32>),
+    ResetLauncherPosition,
     Quit,
 }
 
@@ -140,6 +142,8 @@ pub enum ActionOutcome {
     Close,
     KeepOpen,
     RefreshShell,
+    SetLauncherOpacity(Option<f32>),
+    ResetLauncherPosition,
     StartChat(String),
     InspectProcess(u32, String),
     PromptRename(PathBuf),
@@ -264,6 +268,13 @@ pub fn actions_for(entry: &Entry) -> Vec<ContextAction> {
         ],
         Target::CheckUpdate => vec![
             act("Check for Updates", None, Some("↵"), IconName::RefreshCw, "Arklight", false, ActionKind::CheckForUpdates),
+        ],
+        Target::SetLauncherOpacity(op) => vec![
+            act("Apply Glass Opacity", None, Some("↵"), IconName::Eye, "Appearance", false, ActionKind::SetLauncherOpacity(*op)),
+            act("Open Visual Shell Look Settings", None, Some("Ctrl ↵"), IconName::Settings, "Appearance", false, ActionKind::OpenShellPanel(smooth_shell::PanelTarget::Settings)),
+        ],
+        Target::ResetLauncherPosition => vec![
+            act("Center Window", None, Some("↵"), IconName::Maximize, "Window", false, ActionKind::ResetLauncherPosition),
         ],
         Target::Quit => vec![
             act("Quit Arklight", None, Some("↵"), IconName::Close, "Arklight", true, ActionKind::Quit),
@@ -1124,6 +1135,8 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::PostUrl(url, body) => {
             cx.background_executor().spawn(async move { integrations::post(&url, &body) }).detach();
         }
+        ActionKind::SetLauncherOpacity(op) => return ActionOutcome::SetLauncherOpacity(op),
+        ActionKind::ResetLauncherPosition => return ActionOutcome::ResetLauncherPosition,
         ActionKind::Quit => {
             if let Some(b) = crate::shell_bridge(cx) {
                 b.shutdown();
