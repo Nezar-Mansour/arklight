@@ -1931,6 +1931,9 @@ impl App {
             )
         };
         if g(&was) != g(&now) {
+            if now.bar.hide == Hide::Always && was.bar.hide != Hide::Always {
+                self.revealed = None;
+            }
             self.take_over();
             self.look_around();
         }
@@ -2038,6 +2041,8 @@ impl App {
         w.running = !self.quit;
         w.trial = self.run.trial;
         w.modules = st.cfg.modules.clone();
+        w.auto_hide_bar = st.cfg.bar.hide == Hide::Always;
+        w.media_island = st.cfg.bar.order.contains(&Island::Media);
         w.win_key = st.cfg.general.win_key;
         w.media_keys = st.cfg.general.media_keys;
         w.do_not_disturb = st.cfg.alerts.do_not_disturb;

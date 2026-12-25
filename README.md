@@ -2,7 +2,7 @@
 
 A Raycast-style launcher **and** modular Windows desktop shell built in Rust — fusing Arklight's [GPUI](https://www.gpui.rs/) command palette with [Smooth](https://github.com/fursonek/smooth)'s native DirectComposition floating glass bar, Dynamic Island center pill, Quick Settings, Rich Clipboard & Stash, Screenshot fly-in, and Live `Alt+Tab` window switcher.
 
-Every shell module can be switched **ON or OFF independently** at runtime — via `shell` in the launcher or the **Modules** page in visual settings — and Arklight starts in **safe side-by-side mode** (`replace_taskbar = false`) by default so the standard Windows taskbar is never hidden unless you opt in.
+Every shell module can be switched **ON or OFF independently** at runtime — via `shell` in the launcher, the bar's right-click menu, or the **Modules** page in visual settings — including **Auto-Hide Bar (Hover at Edge)** so maximized apps take 100% of the screen and hovering the bottom/top edge glides the bar out. A detached crash-recovery guard (`--watch`) always restores the Windows taskbar if Arklight exits or crashes, and `--try` lets you run side-by-side without hiding anything.
 
 ## Highlights (Launcher + Embedded Shell)
 
@@ -18,8 +18,9 @@ Every shell module can be switched **ON or OFF independently** at runtime — vi
 
 ### Embedded Smooth DirectComposition Shell (Individually Toggleable)
 - **Floating Glass Bar & Islands** (`modules.bar`): wallpaper-adaptive live blur or solid glass, app dock with magnification & window previews, clock/weather/status island, CPU/RAM/Disk/Network/GitHub/Screen Time/Wallpaper islands
-- **Optional Taskbar Replacement** (`modules.replace_taskbar`, **OFF by default**): hides Windows taskbar, hosts system tray icons, reserves screen space, and automatically spawns an orphaned recovery guard (`--guard`/`--watch`) plus instant **"Restore Windows Taskbar"** & `arklight --restore`
-- **Dynamic Island Center Pill** (`modules.pill`): live GSMTC media + 5-band WASAPI audio waveform, countdown timers & Focus mode, incoming notifications, 2FA/OTP login code grabber, volume OSD, screenshot fly-in, and live **Muse Glimmer (`:11437`)** generation readout
+- **Taskbar Replacement & Auto-Hide Hover Mode** (`modules.replace_taskbar`, `bar.hide = "always"`): cleanly replaces the Windows taskbar, hosts system tray icons, and arms an orphaned recovery guard (`--watch`). Turn on **Auto-Hide Bar (Hover Edge, Full-Space Apps)** from `shell`, right-click bar, or Settings → Modules to remove the bar strip completely so apps take 100% full screen space and reveal the bar on hover at the bottom or top edge. Instant **"Restore Windows Taskbar"** & `arklight --restore` anytime.
+- **Dynamic Island Center Pill** (`modules.pill`): countdown timers & Focus mode, incoming notifications, 2FA/OTP login code grabber, volume OSD, screenshot fly-in, and live **Muse Glimmer (`:11437`)** generation readout
+- **Dedicated Media Bar Pill** (`Island::Media`): always-accessible glass pill right on the bar with album art, track title/artist, direct **Previous / Play-Pause / Next / Switch Player** buttons, and a live 5-band WASAPI audio waveform (draggable along the bar & independently toggleable)
 - **Quick Settings (`Win+A` / `quick` / `vol` / `bright`)**: Wi-Fi scan & connect, Bluetooth radios & battery levels, master volume + output device switcher + per-app WASAPI audio mixer, DDC/CI external monitor brightness, Windows power modes, and **Screen Color Picker (`pick`)**
 - **Unified Rich Clipboard & File Stash (`Win+V` / `clip`)**: password-manager-safe history capturing text, images, screenshots, `#rrggbb` color swatches, copied files, links, and 2FA codes — synced 1:1 between `Win+V` and Arklight's `clip` mode, with drag-out to any app and Snipping Tool markup
 - **Live `Alt+Tab` Window Switcher** (`modules.alt_tab`): live DWM window thumbnails with type-to-filter, number shortcuts, and `Delete` to close
@@ -35,7 +36,7 @@ Every shell module can be switched **ON or OFF independently** at runtime — vi
 | `Win+A` / `quick` / `bright` | Quick Settings, DDC/CI brightness, Wi-Fi, Bluetooth, Power Mode |
 | `Win+1…9` | Focus or launch app on bar (`Win+Shift+1…9` for new window) |
 | `Alt+Tab` | Live DWM window switcher with type-to-filter |
-| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 15 modules |
+| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 17 modules (incl. Auto-Hide Bar & Media Pill) |
 | `vol` / `audio` | Master volume (`vol 65`), mute, output devices & per-app mixer |
 | `pick` / `color` | Magnified live Screen Color Picker (`#rrggbb`) |
 | `usage` / `muse` | Live Muse Glimmer `:11437` telemetry & AI account limits |

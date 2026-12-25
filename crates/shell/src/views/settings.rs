@@ -171,6 +171,7 @@ pub fn island_name(i: Island) -> &'static str {
     match i {
         Island::Status => tr("Clock and status"),
         Island::Pill => tr("Pill"),
+        Island::Media => "Media controls",
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
@@ -193,14 +194,34 @@ fn rows(l: &mut List, p: Page) {
             l.toggle("Floating Glass Bar", "Glass islands for apps, clock, status & system monitors", cfg.modules.bar, |c| c.modules.bar ^= true);
             l.toggle(
                 "Replace Windows Taskbar",
-                "OFF by default (safe side-by-side). Turning on hides Windows taskbar and arms automatic recovery",
+                "Hides Windows taskbar, hosts system tray & arms automatic crash recovery",
                 cfg.modules.replace_taskbar,
                 |c| {
                     c.modules.replace_taskbar ^= true;
                     c.general.replace_taskbar = c.modules.replace_taskbar;
                 },
             );
+            l.toggle(
+                "Auto-Hide Bar (Full-Space Apps)",
+                "Removes the bar strip so apps take 100% of the screen; hover the bottom or top edge to reveal it",
+                cfg.bar.hide == Hide::Always,
+                |c| c.bar.hide = if c.bar.hide == Hide::Always { Hide::Never } else { Hide::Always },
+            );
             l.toggle("Dynamic Island Pill", "Center pill for media, timers, 2FA codes, screenshots & Muse", cfg.modules.pill, |c| c.modules.pill ^= true);
+            let media_on = cfg.bar.order.contains(&Island::Media);
+            l.switch(
+                "Dedicated Media Pill",
+                "Always-accessible bar pill with album art, Prev / Play-Pause / Next buttons & live waveform",
+                media_on,
+                Act::Set(Rc::new(move |c| {
+                    if media_on {
+                        c.bar.order.retain(|i| *i != Island::Media);
+                    } else if !c.bar.order.contains(&Island::Media) {
+                        let at = c.bar.order.iter().position(|i| *i == Island::Pill).map_or(c.bar.order.len(), |p| p + 1);
+                        c.bar.order.insert(at, Island::Media);
+                    }
+                })),
+            );
             l.toggle(
                 "Windows Key Opens Arklight",
                 "Route Win key & Start button to Arklight launcher (OFF uses Smooth Start menu)",

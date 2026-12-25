@@ -86,6 +86,7 @@ impl Engine {
 pub enum Island {
     Status,
     Pill,
+    Media,
     Apps,
     Memory,
     Cpu,
@@ -98,8 +99,20 @@ pub enum Island {
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Media,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -153,7 +166,7 @@ impl Default for Modules {
     fn default() -> Self {
         Self {
             bar: true,
-            replace_taskbar: false,
+            replace_taskbar: true,
             pill: true,
             quick_settings: true,
             rich_clipboard: true,
@@ -298,7 +311,7 @@ impl Default for General {
             language: Lang::Auto,
             name: String::new(),
             size: Size::Normal,
-            replace_taskbar: false,
+            replace_taskbar: true,
             win_key: true,
             alt_tab: true,
             media_keys: true,
@@ -330,7 +343,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Media, Apps, Ai],
             all_screens: true,
             hide: Hide::Never,
             reserve_space: true,
@@ -503,15 +516,14 @@ mod tests {
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
     }
     #[test]
-    fn modules_default_to_safe_side_by_side_and_round_trip() {
+    fn modules_default_and_round_trip() {
         let c = Config::default();
-        assert!(!c.modules.replace_taskbar, "safe side-by-side mode by default");
-        assert!(!c.general.replace_taskbar);
+        assert!(c.modules.replace_taskbar && c.general.replace_taskbar);
         assert!(c.modules.bar && c.modules.pill && c.modules.start_uses_arklight && c.modules.muse_pill);
         assert!(!c.general.updates, "Arklight manages updates");
-        let parsed = Config::parse("[modules]\nbar = false\nreplace_taskbar = true\nmuse_url = \"https://evil.example\"\n");
+        let parsed = Config::parse("[modules]\nbar = false\nreplace_taskbar = false\nmuse_url = \"https://evil.example\"\n");
         assert!(!parsed.modules.bar);
-        assert!(parsed.modules.replace_taskbar && parsed.general.replace_taskbar);
+        assert!(!parsed.modules.replace_taskbar && !parsed.general.replace_taskbar);
         assert_eq!(parsed.modules.muse_url, "http://127.0.0.1:11437", "non-loopback muse_url is rejected");
     }
 }

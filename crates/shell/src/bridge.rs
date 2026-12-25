@@ -1,7 +1,7 @@
 //! Bidirectional, non-blocking bridge between Arklight's GPUI frontend and the embedded
 //! Smooth DirectComposition shell thread.
 use crate::jobs::{Link, Msg};
-use smooth_core::config::{Config, Modules};
+use smooth_core::config::{Config, Hide, Island, Modules};
 use smooth_core::feeds::Weather;
 use smooth_core::ics::Event;
 use smooth_core::muse::MuseStatus;
@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, RwLock};
 pub enum ModuleKey {
     Bar,
     ReplaceTaskbar,
+    AutoHideBar,
     Pill,
+    MediaIsland,
     StartUsesArklight,
     QuickSettings,
     RichClipboard,
@@ -35,7 +37,9 @@ impl ModuleKey {
     pub const ALL: &'static [ModuleKey] = &[
         ModuleKey::Bar,
         ModuleKey::ReplaceTaskbar,
+        ModuleKey::AutoHideBar,
         ModuleKey::Pill,
+        ModuleKey::MediaIsland,
         ModuleKey::StartUsesArklight,
         ModuleKey::QuickSettings,
         ModuleKey::RichClipboard,
@@ -54,7 +58,9 @@ impl ModuleKey {
         match self {
             ModuleKey::Bar => "Floating Glass Bar",
             ModuleKey::ReplaceTaskbar => "Replace Windows Taskbar",
+            ModuleKey::AutoHideBar => "Auto-Hide Bar (Hover Edge, Full-Space Apps)",
             ModuleKey::Pill => "Dynamic Island Pill",
+            ModuleKey::MediaIsland => "Dedicated Media Pill (Prev / Play-Pause / Next)",
             ModuleKey::StartUsesArklight => "Windows Key Opens Arklight",
             ModuleKey::QuickSettings => "Quick Settings (Win+A)",
             ModuleKey::RichClipboard => "Rich Clipboard & Stash (Win+V)",
@@ -73,8 +79,10 @@ impl ModuleKey {
     pub fn description(self) -> &'static str {
         match self {
             ModuleKey::Bar => "Floating glass islands for apps, clock, status, and system monitors",
-            ModuleKey::ReplaceTaskbar => "Hide Windows taskbar and host system tray (OFF by default; safe side-by-side)",
+            ModuleKey::ReplaceTaskbar => "Hide Windows taskbar, host system tray & arm automatic crash recovery",
+            ModuleKey::AutoHideBar => "Remove bar strip so apps take 100% full screen; hover bottom/top edge to summon",
             ModuleKey::Pill => "Center Dynamic Island pill for media, timers, 2FA codes, screenshots & Muse",
+            ModuleKey::MediaIsland => "Dedicated bar pill with album art, Prev / Play-Pause / Next buttons & waveform",
             ModuleKey::StartUsesArklight => "Route Win key & Start button to Arklight GPUI palette (OFF uses Smooth Start)",
             ModuleKey::QuickSettings => "Wi-Fi, Bluetooth, per-app audio mixer, DDC/CI brightness & power modes",
             ModuleKey::RichClipboard => "Unified clipboard history with images, hex colors, files, links & drag-out",
@@ -94,7 +102,9 @@ impl ModuleKey {
         match self {
             ModuleKey::Bar => cfg.modules.bar,
             ModuleKey::ReplaceTaskbar => cfg.modules.replace_taskbar,
+            ModuleKey::AutoHideBar => cfg.bar.hide == Hide::Always,
             ModuleKey::Pill => cfg.modules.pill,
+            ModuleKey::MediaIsland => cfg.bar.order.contains(&Island::Media),
             ModuleKey::StartUsesArklight => cfg.modules.start_uses_arklight,
             ModuleKey::QuickSettings => cfg.modules.quick_settings,
             ModuleKey::RichClipboard => cfg.modules.rich_clipboard,
@@ -117,7 +127,20 @@ impl ModuleKey {
                 cfg.modules.replace_taskbar = on;
                 cfg.general.replace_taskbar = on;
             }
+            ModuleKey::AutoHideBar => {
+                cfg.bar.hide = if on { Hide::Always } else { Hide::Never };
+            }
             ModuleKey::Pill => cfg.modules.pill = on,
+            ModuleKey::MediaIsland => {
+                if on {
+                    if !cfg.bar.order.contains(&Island::Media) {
+                        let at = cfg.bar.order.iter().position(|i| *i == Island::Pill).map_or(cfg.bar.order.len(), |p| p + 1);
+                        cfg.bar.order.insert(at, Island::Media);
+                    }
+                } else {
+                    cfg.bar.order.retain(|i| *i != Island::Media);
+                }
+            }
             ModuleKey::StartUsesArklight => cfg.modules.start_uses_arklight = on,
             ModuleKey::QuickSettings => cfg.modules.quick_settings = on,
             ModuleKey::RichClipboard => {
@@ -245,6 +268,8 @@ pub struct ShellSnapshot {
     pub running: bool,
     pub trial: bool,
     pub modules: Modules,
+    pub auto_hide_bar: bool,
+    pub media_island: bool,
     pub win_key: bool,
     pub media_keys: bool,
     pub do_not_disturb: bool,
@@ -274,7 +299,9 @@ impl ShellSnapshot {
         match key {
             ModuleKey::Bar => self.modules.bar,
             ModuleKey::ReplaceTaskbar => self.modules.replace_taskbar,
+            ModuleKey::AutoHideBar => self.auto_hide_bar,
             ModuleKey::Pill => self.modules.pill,
+            ModuleKey::MediaIsland => self.media_island,
             ModuleKey::StartUsesArklight => self.modules.start_uses_arklight,
             ModuleKey::QuickSettings => self.modules.quick_settings,
             ModuleKey::RichClipboard => self.modules.rich_clipboard,

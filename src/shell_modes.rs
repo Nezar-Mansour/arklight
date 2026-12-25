@@ -93,6 +93,13 @@ pub fn catalog_entries() -> Vec<Entry> {
             false,
         ),
         cmd(
+            "Auto-Hide Bar (Hover Edge, Full-Space Apps)",
+            "Remove the bar strip so apps take 100% full space; hover the bottom/top edge to summon",
+            ShellCmd::ToggleModule(ModuleKey::AutoHideBar),
+            Some("Toggled Auto-Hide Bar"),
+            false,
+        ),
+        cmd(
             "Restore Windows Taskbar",
             "Immediately show the standard Windows taskbar and disable replacement",
             ShellCmd::RestoreTaskbar,

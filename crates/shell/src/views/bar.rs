@@ -92,7 +92,7 @@ fn detail(st: &State, i: Island) -> String {
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
             let mut all: Vec<String> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
-            if st.cfg.modules.muse_pill {
+            if st.cfg.modules.muse_pill && (st.muse.online || st.muse.game_mode) {
                 all.insert(0, st.muse.short_label());
             }
             let what = if st.cfg.ai.count == Count::Left && on_bar(st).next().is_some() { format!("{} ", tr("Left:")) } else { String::new() };
@@ -137,7 +137,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
-        Island::Status | Island::Apps => None,
+        Island::Status | Island::Apps | Island::Media => None,
     }
 }
 
@@ -237,6 +237,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let day = Date::of(st.now);
     match i {
         Island::Pill => return pill(f, st),
+        Island::Media => return media_pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Status => {
             f.gap(6.0);
@@ -336,8 +337,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Ai => {
             let mut any = false;
             let cfg = &st.cfg.ai;
+            let show_muse = st.cfg.modules.muse_pill && (st.muse.online || st.muse.game_mode);
             let has_plans = on_bar(st).next().is_some();
-            if cfg.detail == Detail::Rings && has_plans && !st.cfg.modules.muse_pill {
+            if cfg.detail == Detail::Rings && has_plans && !show_muse {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
@@ -349,7 +351,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.x += (f.h - 24.0) / 2.0;
                 return;
             }
-            if st.cfg.modules.muse_pill {
+            if show_muse {
                 let m = &st.muse;
                 let dot = if m.game_mode {
                     c.warn
@@ -443,6 +445,92 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
         0 => c.track,
         n => c.accent.alpha([0.35, 0.55, 0.78, 1.0][(n as usize - 1).min(3)]),
     }
+}
+
+fn media_pill(f: &mut Flow, st: &State) {
+    use smooth_platform::media::Cmd;
+    let c = f.c;
+    let tint = music_color(st);
+    f.gap(6.0);
+    if let Some(t) = &st.track {
+        let from = f.x;
+        f.add(26.0, |ui, r| {
+            let r = r.center(26.0, 26.0);
+            match &st.cover {
+                Some(k) => ui.p.image(&k.1, r, 8.0, 1.0),
+                None => ui.picture(&IconRef::App(t.app.clone()), r),
+            }
+        });
+        f.gap(8.0);
+        let tw = f.sh.measure(&t.title, 12.5, 600, None).0.max(f.sh.measure(&t.artist, 10.5, 400, None).0).ceil() + 2.0;
+        let shown = tw.clamp(48.0, 132.0);
+        f.add(shown, |ui, r| {
+            if t.artist.is_empty() {
+                ui.text(&t.title, r, 12.5, 600, c.text);
+            } else {
+                ui.text(&t.title, rect(r.x, 4.0, r.w, 17.0), 12.5, 600, c.text);
+                ui.text(&t.artist, rect(r.x, 20.0, r.w, 15.0), 10.5, 400, c.dim);
+            }
+        });
+        let info_r = rect(from, 3.0, f.x - from, f.h - 6.0);
+        if let Some(ui) = &mut f.ui {
+            let label = if t.artist.is_empty() { t.title.clone() } else { format!("{} – {}", t.title, t.artist) };
+            let s = ui.spot(info_r, &label, 12.0, Act::Toggle(What::Home));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(label);
+        }
+        f.gap(6.0);
+        f.add(28.0, |ui, r| {
+            let btn = r.center(26.0, 26.0);
+            let s = ui.icon_button(btn, g::PREV, tr("Previous"), Act::Media(Cmd::Prev));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+        f.gap(2.0);
+        f.add(30.0, |ui, r| {
+            let btn = r.center(28.0, 28.0);
+            ui.p.circle(btn.cx(), btn.cy(), 13.5, if t.playing { tint.alpha(0.24) } else { c.track });
+            ui.p.icon(if t.playing { g::PAUSE } else { g::PLAY }, btn, 13.0, if t.playing { c.text } else { c.dim });
+            let s = ui.spot(btn, if t.playing { tr("Pause") } else { tr("Play") }, 14.0, Act::Media(Cmd::Toggle));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+        f.gap(2.0);
+        f.add(28.0, |ui, r| {
+            let btn = r.center(26.0, 26.0);
+            let s = ui.icon_button(btn, g::NEXT, tr("Next"), Act::Media(Cmd::Next));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+        if t.sources > 1 {
+            f.gap(2.0);
+            f.add(26.0, |ui, r| {
+                let btn = r.center(24.0, 24.0);
+                let s = ui.icon_button(btn, g::CAST, tr("Another player"), Act::Media(Cmd::Other));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+            });
+        }
+        if t.playing {
+            f.gap(6.0);
+            f.add(22.0, |ui, r| ui.out.wave = Some((r.center(22.0, 16.0), tint)));
+        }
+    } else {
+        f.add(28.0, |ui, r| {
+            let s = ui.icon_button(r.center(26.0, 26.0), g::PREV, tr("Previous"), Act::Media(Cmd::Prev));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+        f.gap(2.0);
+        f.add(30.0, |ui, r| {
+            let btn = r.center(28.0, 28.0);
+            ui.p.circle(btn.cx(), btn.cy(), 13.5, c.track);
+            ui.p.icon(g::PLAY, btn, 13.0, c.dim);
+            let s = ui.spot(btn, tr("Play"), 14.0, Act::Media(Cmd::Toggle));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+        f.gap(2.0);
+        f.add(28.0, |ui, r| {
+            let s = ui.icon_button(r.center(26.0, 26.0), g::NEXT, tr("Next"), Act::Media(Cmd::Next));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+        });
+    }
+    f.gap(6.0);
 }
 
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {

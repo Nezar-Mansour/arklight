@@ -85,8 +85,17 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
         }
         Menu::Bar => {
+            use smooth_core::config::Hide;
+            let auto_hide = st.cfg.bar.hide == Hide::Always;
             vec![
                 i(g::APPS, "Arklight Modules", Act::Open(What::Settings(Page::Modules))),
+                i(
+                    g::HIDE,
+                    if auto_hide { "Keep bar always visible" } else { "Auto-hide bar (hover at edge)" },
+                    Act::Set(std::rc::Rc::new(move |c| {
+                        c.bar.hide = if auto_hide { Hide::Never } else { Hide::Always };
+                    })),
+                ),
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
                 None,

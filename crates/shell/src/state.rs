@@ -556,6 +556,7 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
+        let dedicated_media = self.cfg.modules.bar && self.cfg.bar.order.contains(&Island::Media);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
         } else if shot.is_some() && shot > toast {
@@ -569,13 +570,13 @@ impl State {
             Pill::Timer
         } else if self.cfg.modules.muse_pill && self.muse.online && self.muse.generating && !self.muse.game_mode {
             Pill::Muse
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if !dedicated_media && self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if !dedicated_media && self.track.is_some() {
             Pill::Media
         } else {
             Pill::Idle
