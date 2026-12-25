@@ -91,12 +91,26 @@ fn detail(st: &State, i: Island) -> String {
         Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
-            let mut all: Vec<String> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
-            if st.cfg.modules.muse_pill && (st.muse.online || st.muse.game_mode) {
+            let now = utc(st);
+            let mut all: Vec<String> = on_bar(st)
+                .map(|(p, w)| {
+                    let (w5, ww) = plan_dual_windows(p, now);
+                    match (w5, ww) {
+                        (Some(a), Some(b)) => format!(
+                            "{} (5h {} · Wk {})",
+                            p.name,
+                            percent(st.cfg.ai.shown(a.used / 100.0)),
+                            percent(st.cfg.ai.shown(b.used / 100.0))
+                        ),
+                        _ => format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0))),
+                    }
+                })
+                .collect();
+            if st.cfg.modules.muse_pill && st.muse.online && !st.muse.game_mode {
                 all.insert(0, st.muse.short_label());
             }
             let what = if st.cfg.ai.count == Count::Left && on_bar(st).next().is_some() { format!("{} ", tr("Left:")) } else { String::new() };
-            what + &all.join(", ")
+            what + &all.join("  ·  ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         _ => String::new(),
@@ -337,59 +351,53 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Ai => {
             let mut any = false;
             let cfg = &st.cfg.ai;
-            let show_muse = st.cfg.modules.muse_pill && (st.muse.online || st.muse.game_mode);
-            let has_plans = on_bar(st).next().is_some();
-            if cfg.detail == Detail::Rings && has_plans && !show_muse {
-                // One small thing, quiet until a limit is nearly used up. The rest is a click away.
-                f.x = (f.h - 24.0) / 2.0;
-                f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
-                        let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+            let now = utc(st);
+            let show_muse = st.cfg.modules.muse_pill && st.muse.online && !st.muse.game_mode;
+            let plans: Vec<_> = on_bar(st).collect();
+            // Compact padding for circular dual-ring AI icon medallions.
+            if !plans.is_empty() && !show_muse && cfg.detail == Detail::Rings {
+                f.x = 6.0;
+                for (i, (p, main_w)) in plans.iter().take(4).enumerate() {
+                    if i > 0 {
+                        f.gap(6.0);
                     }
-                });
-                f.x += (f.h - 24.0) / 2.0;
+                    let (w5, ww) = plan_dual_windows(p, now);
+                    let fallback = main_w.clone();
+                    f.add(34.0, |ui, r| draw_ai_medallion(ui, r, p, w5.as_ref(), ww.as_ref(), &fallback));
+                }
+                f.gap(6.0);
                 return;
             }
             if show_muse {
                 let m = &st.muse;
-                let dot = if m.game_mode {
-                    c.warn
-                } else if m.generating {
-                    c.accent
-                } else if m.online {
-                    c.good
-                } else {
-                    c.faint
-                };
+                let dot = if m.generating { c.accent } else { c.good };
                 f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.6, dot));
                 f.gap(7.0);
-                let label = if m.game_mode {
-                    "Game".into()
-                } else if !m.online {
-                    "Muse".into()
-                } else if m.generating && m.tok_per_sec > 0.5 {
+                let label = if m.generating && m.tok_per_sec > 0.5 {
                     format!("{:.0} t/s", m.tok_per_sec)
                 } else if m.generating {
                     "Muse…".into()
                 } else {
                     "Muse".into()
                 };
-                f.text(&label, 12.5, if m.online { 600 } else { 400 }, if m.online { c.text } else { c.dim });
+                f.text(&label, 12.5, 600, c.text);
                 any = true;
             }
-            for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(v);
-                f.gap(if any { 12.0 } else { 0.0 });
+            for (p, w) in plans.iter().take(4) {
+                let (w5, ww) = plan_dual_windows(p, now);
+                f.gap(if any { 8.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
-                f.gap(7.0);
-                if cfg.detail == Detail::Names {
-                    f.text(&p.name, 12.5, 400, c.dim);
-                    f.gap(5.0);
+                f.add(34.0, |ui, r| draw_ai_medallion(ui, r, p, w5.as_ref(), ww.as_ref(), w));
+                if cfg.detail != Detail::Rings {
+                    let v = w.used / 100.0;
+                    let shown = cfg.shown(v);
+                    f.gap(6.0);
+                    if cfg.detail == Detail::Names {
+                        f.text(&p.name, 12.5, 400, c.dim);
+                        f.gap(5.0);
+                    }
+                    f.sized(&percent(shown), "88%", 13.0, 600, c.text);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
             }
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
@@ -439,6 +447,123 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
 /// Seconds since 1970 in UTC; the state keeps local time.
 pub fn utc(_: &State) -> i64 {
     smooth_platform::util::now()
+}
+
+/// Extract the primary 5-hour/session window and Weekly window for a dual-ring AI medallion.
+fn plan_dual_windows(p: &smooth_core::usage::Plan, now: i64) -> (Option<smooth_core::usage::Window>, Option<smooth_core::usage::Window>) {
+    let whole: Vec<_> = p.windows.iter().filter(|w| w.label.is_empty()).collect();
+    let pool: Vec<_> = if whole.is_empty() { p.windows.iter().collect() } else { whole };
+    let w5 = pool.iter().find(|w| w.length > 0 && w.length <= 86_400).map(|w| w.current(now));
+    let ww = pool.iter().find(|w| w.length > 86_400).map(|w| w.current(now));
+    (w5, ww)
+}
+
+/// Match an AI plan (`claude`, `antigravity`, `codex`) to its installed desktop app icon id, if present.
+fn ai_app_icon_id(st: &State, p: &smooth_core::usage::Plan) -> Option<String> {
+    let id = p.id.to_ascii_lowercase();
+    let maker = p.maker.to_ascii_lowercase();
+    let find = |pred: &dyn Fn(&smooth_platform::apps::App) -> bool| st.apps.iter().find(|a| pred(a)).map(|a| a.id.clone());
+    if id.contains("claude") || maker.contains("claude") {
+        find(&|a| a.name.eq_ignore_ascii_case("claude") || a.id.to_ascii_lowercase().contains("claude"))
+    } else if id.contains("antigravity") || maker.contains("antigravity") {
+        find(&|a| a.name.eq_ignore_ascii_case("antigravity") || a.id.to_ascii_lowercase().contains("antigravity"))
+    } else if id.contains("codex") || maker.contains("codex") || maker.contains("openai") {
+        find(&|a| a.id.to_ascii_lowercase().contains("codex") || a.name.eq_ignore_ascii_case("codex") || a.name.eq_ignore_ascii_case("chatgpt"))
+    } else {
+        find(&|a| a.name.eq_ignore_ascii_case(&p.name))
+    }
+}
+
+/// Brand-tinted ring colors for outer (5-hour) and inner (weekly) rings, shifting to warn/bad when running low.
+fn ai_ring_color(c: &Palette, id: &str, used_frac: f32, outer: bool) -> Color {
+    if used_frac > 0.92 {
+        return c.bad;
+    }
+    if used_frac > 0.80 {
+        return c.warn;
+    }
+    let id = id.to_ascii_lowercase();
+    if id.contains("claude") {
+        if outer { smooth_core::color::rgb(0xe07b53) } else { smooth_core::color::rgb(0xf5b882) }
+    } else if id.contains("antigravity") {
+        if outer { smooth_core::color::rgb(0x60a5fa) } else { smooth_core::color::rgb(0xa78bfa) }
+    } else if id.contains("codex") {
+        if outer { smooth_core::color::rgb(0x34d399) } else { smooth_core::color::rgb(0x94a3b8) }
+    } else if outer {
+        c.accent
+    } else {
+        c.dim
+    }
+}
+
+/// Draw crisp vector fallback brand emblem inside the center of a dual-ring AI medallion.
+fn draw_ai_fallback_mark(ui: &mut Ui, cx: f32, cy: f32, p: &smooth_core::usage::Plan) {
+    let id = p.id.to_ascii_lowercase();
+    if id.contains("claude") {
+        let col = smooth_core::color::rgb(0xe07b53);
+        let r = 5.4;
+        for k in 0..4 {
+            let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, cs) = a.sin_cos();
+            ui.p.line((cx - r * cs, cy - r * s), (cx + r * cs, cy + r * s), 1.45, col);
+        }
+        ui.p.circle(cx, cy, 1.8, col);
+    } else if id.contains("antigravity") {
+        let col = smooth_core::color::rgb(0x60a5fa);
+        ui.p.line((cx - 4.4, cy + 4.4), (cx, cy - 4.8), 1.7, col);
+        ui.p.line((cx, cy - 4.8), (cx + 4.4, cy + 4.4), 1.7, col);
+        ui.p.line((cx - 2.3, cy + 1.2), (cx + 2.3, cy + 1.2), 1.4, smooth_core::color::rgb(0xa78bfa));
+    } else if id.contains("codex") {
+        let col = smooth_core::color::rgb(0x34d399);
+        let r = 4.8;
+        for k in 0..3 {
+            let a = (k as f32) * std::f32::consts::FRAC_PI_3;
+            let (s, cs) = a.sin_cos();
+            ui.p.line((cx - r * cs, cy - r * s), (cx + r * cs, cy + r * s), 1.45, col);
+        }
+        ui.p.circle(cx, cy, 2.0, ui.c.solid);
+        ui.p.ring(cx, cy, 2.2, 1.2, 1.0, col, col);
+    } else {
+        let ch: String = p.name.chars().next().unwrap_or('A').to_uppercase().collect();
+        ui.center(&ch, rect(cx - 7.0, cy - 7.0, 14.0, 14.0), 10.5, 700, ui.c.text);
+    }
+}
+
+/// Dual-ring AI medallion: outer ring = 5-hour session, inner ring = weekly, AI app logo centered inside.
+fn draw_ai_medallion(
+    ui: &mut Ui,
+    r: Rect,
+    p: &smooth_core::usage::Plan,
+    w5: Option<&smooth_core::usage::Window>,
+    ww: Option<&smooth_core::usage::Window>,
+    fallback: &smooth_core::usage::Window,
+) {
+    let c = ui.c;
+    let cfg = &ui.st.cfg.ai;
+    let (cx, cy) = (r.cx(), r.cy());
+    match (w5, ww) {
+        (Some(a), Some(b)) => {
+            let u5 = a.used / 100.0;
+            let uw = b.used / 100.0;
+            ui.p.ring(cx, cy, 15.2, 2.2, cfg.shown(u5), ai_ring_color(&c, &p.id, u5, true), load_track(&c, u5));
+            ui.p.ring(cx, cy, 11.7, 2.2, cfg.shown(uw), ai_ring_color(&c, &p.id, uw, false), load_track(&c, uw));
+        }
+        (Some(one), None) | (None, Some(one)) => {
+            let u = one.used / 100.0;
+            ui.p.ring(cx, cy, 14.2, 2.5, cfg.shown(u), ai_ring_color(&c, &p.id, u, true), load_track(&c, u));
+        }
+        (None, None) => {
+            let u = fallback.used / 100.0;
+            ui.p.ring(cx, cy, 14.2, 2.5, cfg.shown(u), ai_ring_color(&c, &p.id, u, true), load_track(&c, u));
+        }
+    }
+    if let Some(app_id) = ai_app_icon_id(ui.st, p) {
+        if let Some(bmp) = ui.st.icon(&app_id) {
+            ui.p.image(&bmp, r.center(14.0, 14.0), 7.0, 1.0);
+            return;
+        }
+    }
+    draw_ai_fallback_mark(ui, cx, cy, p);
 }
 pub fn level_color(c: &Palette, level: u8) -> Color {
     match level {

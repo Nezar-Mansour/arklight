@@ -289,16 +289,15 @@ pub fn antigravity(json: &str, seen: i64) -> Option<Plan> {
     })
 }
 
-/// Loopback `/api/quotas` JSON from PhoneBox (`http://127.0.0.1:8765/api/quotas`), skipping errored providers.
+/// Loopback `/api/quotas` JSON from PhoneBox (`http://127.0.0.1:8765/api/quotas`).
+/// Keeps cached limits from providers with a refresh warning only when a valid future/non-zero quota exists.
 pub fn phonebox(json: &str, seen: i64) -> Vec<Plan> {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
     let Some(providers) = v.get("providers").and_then(Value::as_array) else { return vec![] };
     providers
         .iter()
         .filter_map(|p| {
-            if p.get("error").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) {
-                return None;
-            }
+            let has_error = p.get("error").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty());
             let id = p.get("id").and_then(Value::as_str)?.trim().to_ascii_lowercase();
             let name = p.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
             let limits = p.get("limits").and_then(Value::as_array)?;
@@ -321,6 +320,9 @@ pub fn phonebox(json: &str, seen: i64) -> Vec<Plan> {
                     Some(Window { label, used, resets_at, length })
                 })
                 .collect();
+            if has_error && !windows.iter().any(|w| w.used > 0.0 && (w.resets_at == 0 || w.resets_at > seen)) {
+                return None;
+            }
             let p_seen = p.get("updatedAt").and_then(moment).unwrap_or(seen);
             (!id.is_empty() && !windows.is_empty()).then(|| Plan {
                 id,
@@ -431,14 +433,17 @@ mod tests {
     #[test]
     fn reads_phonebox_quotas_and_skips_errored_providers() {
         let raw = r#"{"providers":[
-            {"id":"claude","name":"Claude","limits":[{"label":"5-hour session","percent":0,"resetsAt":null,"windowSec":18000}],"error":"No Claude Code sign-in here","updatedAt":1798132545518},
+            {"id":"empty_err","name":"Broken","limits":[{"label":"5-hour session","percent":0,"resetsAt":null,"windowSec":18000}],"error":"Signed out","updatedAt":1798132545518},
+            {"id":"claude","name":"Claude","limits":[{"label":"5-hour session","percent":0,"resetsAt":null,"windowSec":18000},{"label":"Weekly","percent":29,"resetsAt":1798398000000,"windowSec":604800}],"error":"No Claude Code sign-in here","updatedAt":1798132545518},
             {"id":"codex","name":"Codex","limits":[{"label":"5-hour","percent":12,"resetsAt":null,"windowSec":18000},{"label":"Weekly","percent":24,"resetsAt":1798452524000,"windowSec":604800}],"error":null,"updatedAt":1798192346572}
         ]}"#;
-        let plans = phonebox(raw, 10);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].id, "codex");
-        assert_eq!(plans[0].seen, 1_798_192_346);
-        assert_eq!(plans[0].windows[1].used, 24.0);
-        assert_eq!(plans[0].windows[1].resets_at, 1_798_452_524);
+        let plans = phonebox(raw, 1_798_200_000);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].id, "claude");
+        assert_eq!(plans[0].windows[1].used, 29.0);
+        assert_eq!(plans[1].id, "codex");
+        assert_eq!(plans[1].seen, 1_798_192_346);
+        assert_eq!(plans[1].windows[1].used, 24.0);
+        assert_eq!(plans[1].windows[1].resets_at, 1_798_452_524);
     }
 }
