@@ -249,6 +249,91 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
     list.iter().filter_map(plan).collect()
 }
 
+/// Output of the official Antigravity CLI (`agy usage --json`).
+pub fn antigravity(json: &str, seen: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let groups = v.pointer("/command/data/groups").or_else(|| v.pointer("/data/groups"))?.as_array()?;
+    let mut windows = Vec::new();
+    for g in groups {
+        let gname = g.get("name").and_then(Value::as_str).unwrap_or_default();
+        let is_gemini = gname.to_ascii_lowercase().contains("gemini");
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else { continue };
+        for b in buckets {
+            let Some(rem) = num(b, &["remaining_fraction", "remainingFraction"]) else { continue };
+            let used = ((1.0 - rem) * 100.0).clamp(0.0, 100.0) as f32;
+            let wkind = b.get("window").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+            let length = if wkind == "5h" || b.get("id").and_then(Value::as_str).is_some_and(|i| i.ends_with("-5h")) {
+                5 * 3600
+            } else {
+                7 * DAY
+            };
+            let resets_at = b.get("reset_time").or_else(|| b.get("resetTime")).and_then(moment).unwrap_or(0);
+            let label = if is_gemini {
+                String::new()
+            } else {
+                let short = if gname.to_ascii_lowercase().contains("claude") { "Claude & GPT" } else { gname };
+                format!("{short} {}", if length < DAY { "5h" } else { "7d" })
+            };
+            windows.push(Window { label, used, resets_at, length });
+        }
+    }
+    // Primary Gemini windows first (5h before weekly), then secondary labeled buckets.
+    windows.sort_by_key(|w| (!w.label.is_empty(), w.length));
+    (!windows.is_empty()).then(|| Plan {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        maker: "Antigravity".into(),
+        windows,
+        seen,
+        spare: 0,
+    })
+}
+
+/// Loopback `/api/quotas` JSON from PhoneBox (`http://127.0.0.1:8765/api/quotas`), skipping errored providers.
+pub fn phonebox(json: &str, seen: i64) -> Vec<Plan> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
+    let Some(providers) = v.get("providers").and_then(Value::as_array) else { return vec![] };
+    providers
+        .iter()
+        .filter_map(|p| {
+            if p.get("error").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) {
+                return None;
+            }
+            let id = p.get("id").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+            let name = p.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+            let limits = p.get("limits").and_then(Value::as_array)?;
+            let windows: Vec<Window> = limits
+                .iter()
+                .filter_map(|l| {
+                    let used = (num(l, &["percent"])? as f32).clamp(0.0, 100.0);
+                    let resets_at = l.get("resetsAt").and_then(moment).unwrap_or(0);
+                    let length = num(l, &["windowSec"]).map(secs).unwrap_or(0);
+                    let raw_lbl = l.get("label").and_then(Value::as_str).unwrap_or_default();
+                    let label = if raw_lbl.is_empty()
+                        || raw_lbl.to_ascii_lowercase().contains("5-hour")
+                        || raw_lbl.to_ascii_lowercase().contains("weekly")
+                        || raw_lbl.eq_ignore_ascii_case("5h")
+                    {
+                        String::new()
+                    } else {
+                        raw_lbl.to_string()
+                    };
+                    Some(Window { label, used, resets_at, length })
+                })
+                .collect();
+            let p_seen = p.get("updatedAt").and_then(moment).unwrap_or(seen);
+            (!id.is_empty() && !windows.is_empty()).then(|| Plan {
+                id,
+                maker: name.clone(),
+                name,
+                windows,
+                seen: p_seen,
+                spare: 0,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +408,37 @@ mod tests {
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
+    }
+    #[test]
+    fn reads_antigravity_cli_json() {
+        let raw = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.70,"reset_time":"2026-12-28T09:09:15Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":"2026-12-26T04:44:16Z"}
+            ]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
+            ]}
+        ]}}}"#;
+        let p = antigravity(raw, 42).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str(), p.seen), ("antigravity", "Antigravity", 42));
+        assert_eq!(p.windows.len(), 3);
+        assert!(p.windows[0].label.is_empty() && (p.windows[0].used - 8.0).abs() < 0.01 && p.windows[0].length == 5 * 3600);
+        assert!(p.windows[1].label.is_empty() && (p.windows[1].used - 30.0).abs() < 0.01 && p.windows[1].length == 7 * DAY);
+        assert_eq!(p.windows[2].label, "Claude & GPT 5h");
+        assert_eq!(p.main(Number::Fullest, 0).unwrap().used.round(), 30.0);
+    }
+    #[test]
+    fn reads_phonebox_quotas_and_skips_errored_providers() {
+        let raw = r#"{"providers":[
+            {"id":"claude","name":"Claude","limits":[{"label":"5-hour session","percent":0,"resetsAt":null,"windowSec":18000}],"error":"No Claude Code sign-in here","updatedAt":1798132545518},
+            {"id":"codex","name":"Codex","limits":[{"label":"5-hour","percent":12,"resetsAt":null,"windowSec":18000},{"label":"Weekly","percent":24,"resetsAt":1798452524000,"windowSec":604800}],"error":null,"updatedAt":1798192346572}
+        ]}"#;
+        let plans = phonebox(raw, 10);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].id, "codex");
+        assert_eq!(plans[0].seen, 1_798_192_346);
+        assert_eq!(plans[0].windows[1].used, 24.0);
+        assert_eq!(plans[0].windows[1].resets_at, 1_798_452_524);
     }
 }

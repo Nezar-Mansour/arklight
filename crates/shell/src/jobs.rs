@@ -385,6 +385,8 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.codex {
             all.extend(codex());
         }
+        all.extend(antigravity_cli());
+        all.extend(phonebox_quotas());
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -403,15 +405,77 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
             all.extend(own);
         }
         all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
+        // Claude, Antigravity and Codex first, accounts of one service together.
         let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "antigravity" => 1,
+            "codex" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         link.send(Msg::Limits(all, found));
     });
+}
+
+/// Official Antigravity CLI (`agy usage --json`), cached 3 minutes; silent no-op if `agy` is not installed.
+fn antigravity_cli() -> Option<Plan> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    static KEPT: Mutex<Option<(Instant, Option<Plan>)>> = Mutex::new(None);
+    {
+        let g = KEPT.lock().unwrap();
+        if let Some((at, plan)) = g.as_ref() {
+            if at.elapsed().as_secs() < 180 {
+                return plan.clone();
+            }
+        }
+    }
+    let bin = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join(r"agy\bin\agy.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("agy"));
+    let out = Command::new(&bin)
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| usage::antigravity(&String::from_utf8_lossy(&o.stdout), os::util::now()));
+    *KEPT.lock().unwrap() = Some((Instant::now(), out.clone()));
+    out
+}
+
+/// Loopback PhoneBox `/api/quotas` (`127.0.0.1:8765`), cached 55 s; silent no-op if PhoneBox is not running.
+fn phonebox_quotas() -> Vec<Plan> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    static KEPT: Mutex<Option<(Instant, Vec<Plan>)>> = Mutex::new(None);
+    {
+        let g = KEPT.lock().unwrap();
+        if let Some((at, plans)) = g.as_ref() {
+            if at.elapsed().as_secs() < 55 {
+                return plans.clone();
+            }
+        }
+    }
+    let addr: SocketAddr = ([127, 0, 0, 1], 8765).into();
+    let parsed = TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+        .ok()
+        .and_then(|mut s| {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            s.write_all(b"GET /api/quotas HTTP/1.0\r\nHost: 127.0.0.1:8765\r\nConnection: close\r\n\r\n").ok()?;
+            let mut raw = Vec::new();
+            s.take(256 * 1024).read_to_end(&mut raw).ok()?;
+            let text = String::from_utf8_lossy(&raw);
+            let (_, body) = text.split_once("\r\n\r\n")?;
+            Some(usage::phonebox(body, os::util::now()))
+        })
+        .unwrap_or_default();
+    *KEPT.lock().unwrap() = Some((Instant::now(), parsed.clone()));
+    parsed
 }
 /// A page, asked for at most every five minutes.
 fn fetched(url: &str) -> String {
