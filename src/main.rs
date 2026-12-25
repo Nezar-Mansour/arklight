@@ -32,6 +32,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Icon, IconName, IndexPath, Root, Sizable, StyledExt, Theme, ThemeMode,
     command::{Command, CommandGroup, CommandItem, CommandState},
+    input::{Input, InputEvent, InputState},
     text::TextView,
 };
 use nucleo_matcher::{
@@ -376,7 +377,26 @@ fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::WebSearch { .. } | Target::OpenUrl(_) => ("Web", IconName::Globe, tint(190.)),
         Target::Window(..) => ("Window", IconName::PanelLeft, tint(330.)),
         Target::System(_) | Target::Quit => ("System", IconName::Settings, hsla(0., 0., 0.7, 1.)),
-        Target::Mode(_) => ("Mode", IconName::ChevronRight, tint(265.)),
+        Target::Mode(prefix) => match *prefix {
+            "shell " => ("Shell", IconName::Settings, tint(215.)),
+            "vol " => ("Audio", IconName::Bell, tint(200.)),
+            "quick " => ("Quick", IconName::PanelLeft, tint(190.)),
+            "pick " => ("Color", IconName::Eye, tint(330.)),
+            "usage " => ("Usage", IconName::Cpu, tint(265.)),
+            "timer " => ("Timer", IconName::RefreshCw, tint(38.)),
+            "todo " => ("Todo", IconName::Check, tint(145.)),
+            "otp " => ("2FA", IconName::Bell, tint(150.)),
+            "media " => ("Media", IconName::Play, tint(340.)),
+            "clip " => ("Clip", IconName::Copy, tint(155.)),
+            "win " => ("Windows", IconName::PanelLeft, tint(320.)),
+            "screenshots " => ("Shots", IconName::Eye, tint(290.)),
+            "arke " => ("Arke", IconName::Folder, tint(265.)),
+            "ps " => ("Argus", IconName::Cpu, tint(8.)),
+            "tor " => ("Torrent", IconName::Network, tint(195.)),
+            ";" => ("Snippets", IconName::FileText, tint(170.)),
+            ":" => ("Emoji", IconName::Star, tint(48.)),
+            _ => ("Tool", IconName::Globe, tint(210.)),
+        },
         Target::Run(..) => ("LLM", IconName::Cpu, tint(280.)),
         Target::Post(..) => ("PhoneBox", IconName::Bell, tint(160.)),
         Target::Game(..) => ("Game", IconName::SquareTerminal, tint(10.)),
@@ -463,12 +483,12 @@ fn shell_alpha(c: smooth_shell::ShellColor, a: f32) -> Hsla {
 /// Top and bottom glass stops for the frosted launcher surface, matched to Smooth's live palette.
 fn glass_stops(pal: &smooth_shell::ShellPalette) -> (Hsla, Hsla) {
     if pal.dark {
-        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.14).clamp(0.72, 0.88));
-        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.18).clamp(0.80, 0.94));
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.14).clamp(0.76, 0.88));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.18).clamp(0.84, 0.94));
         (top, bot)
     } else {
-        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.04).clamp(0.80, 0.92));
-        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.06).clamp(0.86, 0.95));
+        let top = shell_alpha(pal.tint.0, (pal.tint.0.a + 0.04).clamp(0.82, 0.92));
+        let bot = shell_alpha(pal.tint.1, (pal.tint.1.a + 0.06).clamp(0.88, 0.95));
         (top, bot)
     }
 }
@@ -486,9 +506,9 @@ fn apply_theme_from_palette(pal: &smooth_shell::ShellPalette, cx: &mut App) {
     let t = Theme::global_mut(cx);
     let clear = hsla(0., 0., 0., 0.);
     let sel_bg = if pal.dark {
-        pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.42).alpha(0.15)
+        smooth_shell::ShellColor::WHITE.alpha(0.095)
     } else {
-        pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.72).alpha(0.55)
+        smooth_shell::ShellColor::WHITE.alpha(0.76)
     };
     t.popover = clear;
     t.background = clear;
@@ -510,43 +530,56 @@ fn apply_theme_from_palette(pal: &smooth_shell::ShellPalette, cx: &mut App) {
 fn kbd(key: impl Into<SharedString>, pal: &smooth_shell::ShellPalette) -> gpui::Div {
     div()
         .px_1p5()
-        .py(px(1.))
+        .py(px(1.5))
         .rounded(px(5.))
         .bg(shell_hsla(pal.track))
-        .border_1()
-        .border_color(shell_hsla(pal.line))
-        .text_color(shell_hsla(pal.text))
+        .text_color(shell_hsla(pal.dim))
         .child(key.into())
 }
 
 fn hint(label: impl Into<SharedString>, key: impl Into<SharedString>, pal: &smooth_shell::ShellPalette) -> gpui::Div {
-    div().flex().items_center().gap_1p5().child(label.into()).child(kbd(key, pal))
+    div().flex().items_center().gap_1p5().child(kbd(key, pal)).child(label.into())
 }
 
-fn tag_pill(tag: &'static str, pal: &smooth_shell::ShellPalette) -> gpui::Div {
-    let (bg, border, text) = match tag {
-        "ON" => (shell_alpha(pal.good, 0.16), shell_alpha(pal.good, 0.36), shell_hsla(pal.good)),
-        "OFF" => (shell_hsla(pal.card), shell_hsla(pal.line), shell_hsla(pal.faint)),
-        "2FA" => (shell_alpha(pal.warn, 0.16), shell_alpha(pal.warn, 0.36), shell_hsla(pal.warn)),
-        "Shell" | "Panel" | "Update" | "Mode" | "Copy" => (
-            shell_alpha(pal.accent, 0.15),
-            shell_alpha(pal.accent, 0.32),
-            shell_hsla(pal.accent),
-        ),
-        _ => (shell_hsla(pal.card), shell_hsla(pal.line), shell_hsla(pal.dim)),
-    };
-    div()
-        .flex_none()
-        .px_2()
-        .py(px(2.))
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_xs()
-        .font_medium()
-        .text_color(text)
-        .child(tag)
+/// Quiet right-aligned tag — Smooth-style understated text, reserving pills only for live status.
+fn row_tag(tag: &'static str, pal: &smooth_shell::ShellPalette) -> gpui::Div {
+    match tag {
+        "ON" => div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(1.5))
+            .rounded_full()
+            .bg(shell_alpha(pal.good, 0.14))
+            .text_xs()
+            .font_medium()
+            .text_color(shell_hsla(pal.good))
+            .child(div().size(px(5.)).rounded_full().bg(shell_hsla(pal.good)))
+            .child("ON"),
+        "2FA" => div()
+            .flex_none()
+            .px_2()
+            .py(px(1.5))
+            .rounded_full()
+            .bg(shell_alpha(pal.warn, 0.15))
+            .text_xs()
+            .font_medium()
+            .text_color(shell_hsla(pal.warn))
+            .child("2FA"),
+        "Update" => div()
+            .flex_none()
+            .px_2()
+            .py(px(1.5))
+            .rounded_full()
+            .bg(shell_alpha(pal.accent, 0.16))
+            .text_xs()
+            .font_medium()
+            .text_color(shell_hsla(pal.accent))
+            .child("Update"),
+        _ => div().flex_none().text_xs().text_color(shell_hsla(pal.faint)).child(tag),
+    }
 }
 
 fn fmt_timer_short(secs: u64) -> String {
@@ -554,14 +587,6 @@ fn fmt_timer_short(secs: u64) -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
-}
-
-fn short_chip_text(s: &str, max_chars: usize) -> String {
-    if s.chars().count() > max_chars {
-        format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>())
-    } else {
-        s.to_string()
-    }
 }
 
 fn short_hint_label(label: &str) -> SharedString {
@@ -680,6 +705,7 @@ struct RenameState {
 }
 
 struct Launcher {
+    input: Entity<InputState>,
     state: Entity<CommandState>,
     query: String,
     files: Vec<Entry>,
@@ -714,12 +740,22 @@ struct Launcher {
     watching_audio: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
+    _input_sub: gpui::Subscription,
 }
 
 impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files, shell controls and commands…"));
+        input.update(cx, |s, cx| s.focus(window, cx));
         let state = cx.new(|cx| CommandState::new(window, cx));
-        state.update(cx, |state, cx| state.focus(window, cx));
+        let _input_sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                let q = input.read(cx).value().to_string();
+                if q != this.query {
+                    this.set_query(&q, cx);
+                }
+            }
+        });
         // Close when the user clicks away, like Raycast (and stop per-app audio watch if active).
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -738,6 +774,7 @@ impl Launcher {
             let _ = view.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
         });
         let mut this = Self {
+            input,
             state,
             query: String::new(),
             files: Vec::new(),
@@ -760,6 +797,7 @@ impl Launcher {
             tor_loading: false,
             watching_audio: false,
             _keys: keys,
+            _input_sub,
         };
         this.rebuild(cx);
         // Fetch Arke v0.14.0 state in background so active selection & open tabs appear quickly.
@@ -776,6 +814,40 @@ impl Launcher {
         })
         .detach();
         this
+    }
+
+    fn set_query_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if self.chat.is_some() {
+            "Ask a follow-up…"
+        } else {
+            "Search apps, files, shell controls and commands…"
+        };
+        self.input.update(cx, |s, cx| {
+            s.set_placeholder(placeholder, window, cx);
+            s.set_value(text.to_string(), window, cx);
+            s.focus(window, cx);
+        });
+        self.set_query(text, cx);
+    }
+
+    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let flat: Vec<IndexPath> = self
+            .groups
+            .iter()
+            .enumerate()
+            .flat_map(|(si, (_, rows))| (0..rows.len()).map(move |ri| IndexPath::default().section(si).row(ri)))
+            .collect();
+        if flat.is_empty() {
+            return;
+        }
+        let cur = self.state.read(cx).selected_index().and_then(|ix| flat.iter().position(|p| *p == ix));
+        let next = match cur {
+            Some(i) => (i as isize + delta).rem_euclid(flat.len() as isize) as usize,
+            None => if delta >= 0 { 0 } else { flat.len() - 1 },
+        };
+        let target = flat[next];
+        self.state.update(cx, |s, cx| s.set_selected_index(Some(target), window, cx));
+        cx.notify();
     }
 
     fn arke_selection_entries(&self) -> Vec<Entry> {
@@ -825,9 +897,27 @@ impl Launcher {
         }
         if query.is_empty() {
             let sel = self.arke_selection_entries();
-            let modes: Vec<Entry> = cx
-                .global::<Catalog>()
-                .0
+            let catalog = &cx.global::<Catalog>().0;
+            // Lead with your real most-used apps/projects (colorful real icons!) instead of a wall of generic rows.
+            let mut frequent: Vec<(u32, Entry)> = catalog
+                .iter()
+                .filter(|e| !matches!(e.target, Target::Mode(_) | Target::Quit | Target::CheckUpdate | Target::System(_)))
+                .filter_map(|e| {
+                    let b = frecency.map(|f| f.bonus(e.label.as_ref())).unwrap_or(0);
+                    (b > 0).then(|| (b, e.clone()))
+                })
+                .collect();
+            frequent.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut top_apps: Vec<Entry> = frequent.into_iter().take(5).map(|(_, e)| e).collect();
+            if top_apps.is_empty() {
+                top_apps = catalog
+                    .iter()
+                    .filter(|e| matches!(e.target, Target::App(_)))
+                    .take(5)
+                    .cloned()
+                    .collect();
+            }
+            let modes: Vec<Entry> = catalog
                 .iter()
                 .filter(|e| matches!(e.target, Target::Mode(_)))
                 .cloned()
@@ -853,9 +943,13 @@ impl Launcher {
                 self.shown.extend(sel.iter().cloned());
                 self.groups.push(("Selected in Arke".into(), sel));
             }
+            if !top_apps.is_empty() {
+                self.shown.extend(top_apps.iter().cloned());
+                self.groups.push(("Frequent".into(), top_apps));
+            }
             if !modes.is_empty() {
                 self.shown.extend(modes.iter().cloned());
-                self.groups.push(("Suggestions".into(), modes));
+                self.groups.push(("Commands & Modes".into(), modes));
             }
             return;
         }
@@ -1167,7 +1261,7 @@ impl Launcher {
             }
             actions::ActionOutcome::EnterMode(prefix) => {
                 self.action_panel = None;
-                self.state.update(cx, |state, cx| state.set_query(prefix, window, cx));
+                self.set_query_text(prefix, window, cx);
                 false
             }
             actions::ActionOutcome::TogglePinClipboard(text) => {
@@ -1367,7 +1461,7 @@ impl Launcher {
         }
         let worker = chat.clone();
         std::thread::spawn(move || integrations::ask(question, worker));
-        self.state.update(cx, |state, cx| state.set_query("", window, cx));
+        self.set_query_text("", window, cx);
         self.query.clear();
         let scroll = self.chat_scroll.clone();
         self.chat_task = Some(cx.spawn(async move |this, cx| loop {
@@ -1541,21 +1635,27 @@ impl Launcher {
 
         // 5. Layered `Esc` dismissal
         if k.key == "escape" {
+            cx.stop_propagation();
             if self.armed.is_some() {
                 self.armed = None;
                 self.rebuild(cx);
                 cx.notify();
-                cx.stop_propagation();
                 return;
             }
             if self.chat.is_some() {
                 self.chat = None;
                 self.chat_task = None;
-                self.rebuild(cx);
+                self.set_query_text("", window, cx);
                 cx.notify();
-                cx.stop_propagation();
                 return;
             }
+            if !self.query.is_empty() {
+                self.set_query_text("", window, cx);
+                cx.notify();
+                return;
+            }
+            window.remove_window();
+            return;
         }
 
         // 6. Screenshots grid
@@ -1610,6 +1710,19 @@ impl Launcher {
                 }
             }
             cx.stop_propagation();
+        } else if k.key == "up" && !k.modifiers.control && !k.modifiers.alt {
+            self.move_selection(-1, window, cx);
+            cx.stop_propagation();
+        } else if k.key == "down" && !k.modifiers.control && !k.modifiers.alt {
+            self.move_selection(1, window, cx);
+            cx.stop_propagation();
+        } else if k.key == "enter" && !k.modifiers.control && !k.modifiers.alt {
+            if let Some(ix) = self.state.read(cx).selected_index() {
+                if self.confirm(ix, window, cx) {
+                    window.remove_window();
+                }
+            }
+            cx.stop_propagation();
         }
     }
 
@@ -1656,7 +1769,7 @@ impl Launcher {
             }
             Target::Ask(_) => return false,
             Target::Mode(prefix) => {
-                self.state.update(cx, |state, cx| state.set_query(*prefix, window, cx));
+                self.set_query_text(prefix, window, cx);
                 return false;
             }
             Target::System(c) if c.needs_confirm() && self.armed.as_ref() != Some(&entry.label) => {
@@ -1705,6 +1818,7 @@ impl Launcher {
         self.ps_loading = ps_query(&lower).is_some();
         self.tor_loading = tor_query(&lower).is_some();
         self.rebuild(cx);
+        self.pending_select = (!self.groups.is_empty()).then_some(IndexPath::default().section(0).row(0));
         cx.notify();
         self.search = None;
         if want_audio
@@ -2143,19 +2257,19 @@ impl Render for Launcher {
             }
             let armed = detail.as_ref() == "Press Enter again to confirm";
             let warn_col = shell_hsla(pal.bad);
-            let tile_bg = shell_hsla(pal.card);
-            let tile_border = shell_hsla(pal.line);
             let swatch_rim = shell_hsla(pal.rim);
-            let glyph_alpha = if pal.dark { 0.18 } else { 0.13 };
+            let glyph_alpha = if pal.dark { 0.14 } else { 0.12 };
             CommandItem::new().label(e.label.clone()).child(move |_, _| {
                 let entry_rc = entry_rc.clone();
                 let view_rc = view_rc.clone();
+                let has_detail = !detail.is_empty();
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .w_full()
                     .min_w_0()
+                    .pr_3()
                     .py_0p5()
                     .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                         let entry = entry_rc.clone();
@@ -2164,18 +2278,15 @@ impl Render for Launcher {
                     .child(match (swatch_color, real.clone(), art.clone()) {
                         (Some(rgba), _, _) => div()
                             .flex_none()
-                            .size(px(30.))
-                            .rounded(px(8.))
+                            .size(px(28.))
+                            .rounded(px(7.))
                             .bg(rgba)
                             .border_1()
                             .border_color(swatch_rim),
                         (None, _, Some(path)) => div()
                             .flex_none()
-                            .size(px(30.))
-                            .rounded(px(8.))
-                            .bg(tile_bg)
-                            .border_1()
-                            .border_color(tile_border)
+                            .size(px(28.))
+                            .rounded(px(7.))
                             .overflow_hidden()
                             .flex()
                             .items_center()
@@ -2184,44 +2295,45 @@ impl Render for Launcher {
                         (None, real, None) => match real {
                             Some(image) => div()
                                 .flex_none()
-                                .size(px(30.))
-                                .rounded(px(8.))
-                                .bg(tile_bg)
-                                .border_1()
-                                .border_color(tile_border)
+                                .size(px(28.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(img(ImageSource::Render(image)).size(px(22.))),
+                                .child(img(ImageSource::Render(image)).size(px(26.))),
                             None => div()
                                 .flex_none()
-                                .size(px(30.))
+                                .size(px(28.))
                                 .rounded(px(8.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .bg(Hsla { a: glyph_alpha, ..tint })
-                                .border_1()
-                                .border_color(Hsla { a: 0.28, ..tint })
                                 .text_color(tint)
-                                .child(icon.clone()),
+                                .child(Icon::new(icon.clone()).size_4()),
                         },
                     })
-                    .child(div().flex_none().text_color(fg).font_medium().child(label.clone()))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .truncate()
-                            .text_color(if armed { warn_col } else { muted })
-                            .child(detail.clone()),
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_medium().truncate().text_color(fg).child(label.clone()))
+                            .when(has_detail, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(if armed { warn_col } else { muted })
+                                        .child(detail.clone()),
+                                )
+                            }),
                     )
-                    .child(tag_pill(tag, &pal))
+                    .child(row_tag(tag, &pal))
             })
         };
 
-        let (on_query, on_confirm, on_select) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        let (on_confirm, on_select) = (cx.weak_entity(), cx.weak_entity());
         let empty_text: SharedString = if self.ps_loading {
             "Loading processes from Argus…".into()
         } else if self.tor_loading {
@@ -2231,23 +2343,15 @@ impl Render for Launcher {
         };
         let chatting = self.chat.is_some();
         let has_overlay = self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some();
-        let show_quick_bar = self.query.trim().is_empty() && !chatting && self.shots.is_none();
-        let list_max_h = if show_quick_bar { px(382.) } else { px(426.) };
+        let show_preview = !chatting && self.shots.is_none();
 
         let mut palette = Command::new(&self.state)
+            .searchable(false)
             .filterable(false)
             .bordered(false)
             .large()
-            .max_h(list_max_h)
-            .placeholder(if chatting {
-                "Ask a follow-up…"
-            } else {
-                "Search apps, files, shell controls, and commands…"
-            })
+            .max_h(px(396.))
             .empty(move |_, _, cx| div().p_6().text_sm().text_color(cx.theme().muted_foreground).child(empty_text.clone()))
-            .on_query(move |q, _, cx| {
-                let _ = on_query.update(cx, |this, cx| this.set_query(q, cx));
-            })
             .on_select(move |_, _, cx| {
                 let _ = on_select.update(cx, |_, cx| cx.notify());
             })
@@ -2259,19 +2363,238 @@ impl Render for Launcher {
             })
             .on_cancel(|window, _| window.remove_window());
 
+        // Right-hand Smooth-style Liquid Glass Preview & Actions Card.
+        let selected_entry = self.selected_entry(cx);
+        let preview_card = show_preview.then(|| {
+            let hover_bg = shell_hsla(pal.glow);
+            let inner = if let Some(entry) = selected_entry.clone() {
+                let (tag, icon, tint) = kind(&entry);
+                let real = icon_key(&entry.target).and_then(|k| cx.global::<IconCache>().loaded.get(&k).cloned());
+                let art = match &entry.target {
+                    Target::Game(g) => g.icon.as_ref().filter(|p| p.extension().is_some_and(|x| x == "jpg")).cloned(),
+                    _ => None,
+                };
+                let swatch = match &entry.target {
+                    Target::StashItem(item) => item.color().map(|c| (gpui::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 }, c.hex())),
+                    _ => None,
+                };
+                let is_img_stash = matches!(&entry.target, Target::StashItem(i) if matches!(i.kind, smooth_shell::StashKind::Image(_)));
+                let acts = actions::actions_for(&entry);
+                let primary_act = acts.first().cloned();
+                let extra_acts: Vec<_> = acts.iter().skip(1).take(4).cloned().collect();
+                let has_more = acts.len() > 5;
+                let sub_text: SharedString = if entry.detail.is_empty()
+                    || ["Application", "Arke command", "System", "Web", "Window", "Copy", "Arklight", "Extension"].contains(&entry.detail.as_ref())
+                {
+                    tag.into()
+                } else {
+                    entry.detail.clone()
+                };
+                let hero: gpui::Div = match (swatch, is_img_stash, real, art) {
+                    (Some((rgba, hex)), _, _, _) => div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().w(px(120.)).h(px(56.)).rounded(px(12.)).bg(rgba).border_1().border_color(rim))
+                        .child(div().text_xs().font_medium().text_color(muted).child(hex)),
+                    (_, true, Some(img_rc), _) => div()
+                        .w(px(176.))
+                        .h(px(96.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(shell_hsla(pal.well))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(gpui::StyledImage::object_fit(img(ImageSource::Render(img_rc)).size_full(), gpui::ObjectFit::Contain)),
+                    (_, _, _, Some(path)) => div()
+                        .w(px(140.))
+                        .h(px(78.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .child(gpui::StyledImage::object_fit(img(path).size_full(), gpui::ObjectFit::Cover)),
+                    (_, _, Some(img_rc), None) => div()
+                        .size(px(56.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(ImageSource::Render(img_rc)).size(px(52.))),
+                    _ => div()
+                        .size(px(52.))
+                        .rounded(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(Hsla { a: if pal.dark { 0.16 } else { 0.13 }, ..tint })
+                        .text_color(tint)
+                        .child(Icon::new(icon).size_6()),
+                };
+
+                let view_cta = cx.weak_entity();
+                let entry_cta = entry.clone();
+                let cta_el = primary_act.map(|act| {
+                    let act_kind = act.kind.clone();
+                    let cta_label = act.label.clone();
+                    let accent_hover = shell_hsla(pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.12));
+                    div()
+                        .id("preview-primary-btn")
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(primary)
+                        .text_color(shell_hsla(pal.on_accent))
+                        .text_xs()
+                        .font_semibold()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(accent_hover))
+                        .on_click(move |_, window, cx| {
+                            let _ = view_cta.update(cx, |this, cx| {
+                                Self::record_frecency(entry_cta.label.as_ref(), cx);
+                                if this.run_action(&act_kind, window, cx) {
+                                    window.remove_window();
+                                }
+                            });
+                        })
+                        .child(cta_label)
+                });
+
+                let view_extra = cx.weak_entity();
+                let entry_extra_lbl = entry.label.clone();
+                let extra_rows: Vec<gpui::AnyElement> = extra_acts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, act)| {
+                        let v = view_extra.clone();
+                        let lbl = entry_extra_lbl.clone();
+                        let kind_a = act.kind.clone();
+                        let col = if act.destructive { shell_hsla(pal.bad) } else { fg };
+                        let ico_col = if act.destructive { shell_hsla(pal.bad) } else { muted };
+                        div()
+                            .id(("preview-act", i))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_, window, cx| {
+                                let _ = v.update(cx, |this, cx| {
+                                    Self::record_frecency(lbl.as_ref(), cx);
+                                    if this.run_action(&kind_a, window, cx) {
+                                        window.remove_window();
+                                    }
+                                });
+                            })
+                            .child(div().flex_none().text_color(ico_col).child(Icon::new(act.icon).size_3p5()))
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(col).child(act.label))
+                            .children(act.shortcut.map(|s| div().flex_none().text_xs().text_color(shell_hsla(pal.faint)).child(s)))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let view_more = cx.weak_entity();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2p5()
+                    .child(div().pt_2().child(hero))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_0p5()
+                            .child(div().w_full().text_sm().font_semibold().truncate().text_center().text_color(fg).child(entry.label))
+                            .child(div().w_full().text_xs().truncate().text_center().text_color(muted).child(sub_text)),
+                    )
+                    .children(cta_el)
+                    .when(!extra_rows.is_empty(), |d| {
+                        d.child(div().w_full().h(px(1.)).bg(line))
+                            .child(div().w_full().flex_1().min_h_0().flex().flex_col().gap_0p5().children(extra_rows))
+                    })
+                    .when(has_more, |d| {
+                        d.child(
+                            div()
+                                .id("preview-more-acts")
+                                .w_full()
+                                .pt_1()
+                                .text_xs()
+                                .text_center()
+                                .text_color(shell_hsla(pal.faint))
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(fg))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view_more.update(cx, |this, cx| this.open_action_panel_for_current(cx));
+                                })
+                                .child("More actions · Ctrl K"),
+                        )
+                    })
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .rounded(px(12.))
+                            .bg(shell_alpha(pal.accent, 0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(primary)
+                            .child(Icon::new(IconName::Search).size_5()),
+                    )
+                    .child(div().text_sm().font_medium().text_color(fg).child("Arklight"))
+                    .child(div().text_xs().text_center().text_color(muted).child("Type to search apps, files, shell controls, or ? to ask Muse"))
+            };
+
+            div()
+                .flex_none()
+                .w(px(268.))
+                .h_full()
+                .rounded(px(14.))
+                .bg(card)
+                .border_1()
+                .border_color(line)
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(inner)
+        });
+
         // Dynamic footer hints from the currently selected item/mode
         let selected_hints: Vec<gpui::Div> = if chatting {
             vec![hint("Send", "↵", &pal)]
         } else if self.shots.is_some() {
             vec![hint("Copy", "↵", &pal), hint("Paste", "Ctrl ↵", &pal)]
-        } else if let Some(entry) = self.selected_entry(cx) {
-            let acts = actions::actions_for(&entry);
+        } else if let Some(entry) = selected_entry.as_ref() {
+            let acts = actions::actions_for(entry);
             let mut h = Vec::new();
             if let Some(first) = acts.first() {
                 h.push(hint(short_hint_label(first.label.as_ref()), "↵", &pal));
             }
-            if let Some(second) = acts.get(1) {
-                h.push(hint(short_hint_label(second.label.as_ref()), "Ctrl ↵", &pal));
+            if !show_preview {
+                if let Some(second) = acts.get(1) {
+                    h.push(hint(short_hint_label(second.label.as_ref()), "Ctrl ↵", &pal));
+                }
             }
             h
         } else {
@@ -2279,21 +2602,17 @@ impl Render for Launcher {
         };
 
         let view_for_actions_btn = cx.weak_entity();
-        let pill_hover_bg = shell_alpha(pal.accent, if pal.dark { 0.20 } else { 0.14 });
-        let pill_hover_border = shell_alpha(pal.accent, 0.42);
+        let subtle_hover = shell_hsla(pal.glow);
         let actions_pill = div()
             .id("footer-actions-btn")
             .flex()
             .items_center()
             .gap_1p5()
-            .px_2()
-            .py(px(3.))
-            .rounded(px(7.))
-            .bg(card)
-            .border_1()
-            .border_color(line)
+            .px_1p5()
+            .py(px(2.))
+            .rounded(px(6.))
             .cursor_pointer()
-            .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+            .hover(move |s| s.bg(subtle_hover))
             .on_click(move |_, _, cx| {
                 let _ = view_for_actions_btn.update(cx, |this, cx| {
                     if this.action_panel.is_some() {
@@ -2304,17 +2623,15 @@ impl Render for Launcher {
                     }
                 });
             })
-            .child("Actions")
-            .child(kbd("Ctrl K", &pal));
+            .child(kbd("Ctrl K", &pal))
+            .child("Actions");
 
         let esc_label = if has_overlay || chatting || self.armed.is_some() { "Back" } else { "Close" };
 
-        // Live clickable telemetry chips in the footer (hidden automatically when idle/offline).
-        let muse_chip = (snap.muse.online || snap.muse.game_mode).then(|| {
+        // Quiet live telemetry badges (only shown when genuinely active — never noisy!).
+        let muse_chip = (snap.muse.online && !snap.muse.game_mode).then(|| {
             let view_m = cx.weak_entity();
-            let (dot_col, label) = if snap.muse.game_mode {
-                (shell_hsla(pal.warn), "Game".to_string())
-            } else if snap.muse.generating && snap.muse.tok_per_sec > 0.5 {
+            let (dot_col, label) = if snap.muse.generating && snap.muse.tok_per_sec > 0.5 {
                 (primary, format!("Muse {:.0} t/s", snap.muse.tok_per_sec))
             } else if snap.muse.generating {
                 (primary, "Muse…".to_string())
@@ -2330,15 +2647,11 @@ impl Render for Launcher {
                 .py(px(2.))
                 .rounded_full()
                 .bg(card)
-                .border_1()
-                .border_color(line)
-                .text_color(fg)
+                .text_color(muted)
                 .cursor_pointer()
-                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+                .hover(move |s| s.bg(subtle_hover).text_color(fg))
                 .on_click(move |_, window, cx| {
-                    let _ = view_m.update(cx, |this, cx| {
-                        this.state.update(cx, |s, cx| s.set_query("usage ", window, cx));
-                    });
+                    let _ = view_m.update(cx, |this, cx| this.set_query_text("usage ", window, cx));
                 })
                 .child(div().size(px(6.)).rounded_full().bg(dot_col))
                 .child(label)
@@ -2357,44 +2670,14 @@ impl Render for Launcher {
                 .py(px(2.))
                 .rounded_full()
                 .bg(shell_alpha(pal.accent, 0.14))
-                .border_1()
-                .border_color(shell_alpha(pal.accent, 0.30))
                 .text_color(fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+                .hover(move |s| s.bg(subtle_hover))
                 .on_click(move |_, window, cx| {
-                    let _ = view_t.update(cx, |this, cx| {
-                        this.state.update(cx, |s, cx| s.set_query("timer ", window, cx));
-                    });
+                    let _ = view_t.update(cx, |this, cx| this.set_query_text("timer ", window, cx));
                 })
                 .child(div().size(px(6.)).rounded_full().bg(dot))
                 .child(text)
-        });
-
-        let media_chip = snap.track.as_ref().filter(|t| t.playing && !t.title.is_empty()).map(|t| {
-            let view_p = cx.weak_entity();
-            let title = short_chip_text(&t.title, 18);
-            div()
-                .id("footer-media-chip")
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .py(px(2.))
-                .rounded_full()
-                .bg(card)
-                .border_1()
-                .border_color(line)
-                .text_color(fg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
-                .on_click(move |_, window, cx| {
-                    let _ = view_p.update(cx, |this, cx| {
-                        this.state.update(cx, |s, cx| s.set_query("media ", window, cx));
-                    });
-                })
-                .child(div().text_color(primary).child(Icon::new(IconName::Play).size_3()))
-                .child(title)
         });
 
         let update_pill = cx.try_global::<UpdateState>().and_then(|u| u.available.clone()).filter(|_| !has_overlay).map(|info| {
@@ -2415,8 +2698,6 @@ impl Render for Launcher {
                 .rounded_full()
                 .cursor_pointer()
                 .bg(shell_alpha(pal.accent, 0.18))
-                .border_1()
-                .border_color(shell_alpha(pal.accent, 0.36))
                 .text_color(primary)
                 .hover(move |s| s.bg(shell_alpha(pal.accent, 0.28)))
                 .on_click(move |_, _, cx| {
@@ -2426,97 +2707,34 @@ impl Render for Launcher {
                 .child(format!("v{ver}"))
         });
 
-        // Interactive Quick-Mode Frosted Pill Bar (shown when idle on empty query).
-        let quick_bar = show_quick_bar.then(|| {
-            let modes: [(&str, &'static str, IconName); 9] = [
-                ("Shell", "shell ", IconName::Settings),
-                ("Clip", "clip ", IconName::Copy),
-                ("Audio", "vol ", IconName::Bell),
-                ("Quick", "quick ", IconName::PanelLeft),
-                ("Usage", "usage ", IconName::Cpu),
-                ("Timer", "timer ", IconName::RefreshCw),
-                ("Todo", "todo ", IconName::Check),
-                ("Media", "media ", IconName::Play),
-                ("Ask ?", "? ", IconName::Bot),
-            ];
-            let view_q = cx.weak_entity();
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(line)
-                .children(modes.into_iter().enumerate().map(|(i, (label, prefix, icon))| {
-                    let v = view_q.clone();
-                    div()
-                        .id(("qmode", i))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py(px(4.))
-                        .rounded_full()
-                        .bg(card)
-                        .border_1()
-                        .border_color(line)
-                        .text_xs()
-                        .font_medium()
-                        .text_color(muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border).text_color(fg))
-                        .on_click(move |_, window, cx| {
-                            let _ = v.update(cx, |this, cx| {
-                                this.state.update(cx, |s, cx| s.set_query(prefix, window, cx));
-                            });
-                        })
-                        .child(div().text_color(primary).child(Icon::new(icon).size_3p5()))
-                        .child(label)
-                }))
-        });
-
-        let footer_bg = shell_alpha(pal.well, if pal.dark { 0.55 } else { 0.45 });
+        // Serene, translucent glass footer — inherits the dark/light glass directly with a 1px hairline.
         let footer = div()
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(44.))
+            .h(px(40.))
             .px_4()
-            .bg(footer_bg)
             .border_t_1()
             .border_color(line)
             .text_xs()
-            .text_color(muted)
+            .text_color(shell_hsla(pal.faint))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .rounded_full()
-                            .bg(shell_alpha(pal.accent, 0.22))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(7.)).rounded_full().bg(primary)),
-                    )
-                    .child(div().font_medium().text_color(fg).child("Arklight"))
+                    .child(div().size(px(7.)).rounded_full().bg(primary))
+                    .child(div().font_medium().text_color(muted).child("Arklight"))
                     .children(muse_chip)
                     .children(timer_chip)
-                    .children(media_chip)
                     .children(update_pill),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2p5()
+                    .gap_3()
                     .children(selected_hints)
                     .child(actions_pill)
                     .child(hint(esc_label, "Esc", &pal)),
@@ -2528,11 +2746,11 @@ impl Render for Launcher {
             palette = palette.empty(move |_, _, _| {
                 div()
                     .id("chat")
-                    .max_h(px(426.))
+                    .max_h(px(396.))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .px_5()
-                    .py_3()
+                    .px_2()
+                    .py_2()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2552,13 +2770,11 @@ impl Render for Launcher {
                             .child(
                                 div().flex().justify_end().child(
                                     div()
-                                        .max_w(px(540.))
-                                        .px_3()
+                                        .max_w(px(560.))
+                                        .px_3p5()
                                         .py_2()
                                         .rounded(px(12.))
-                                        .bg(shell_alpha(pal.accent, 0.22))
-                                        .border_1()
-                                        .border_color(shell_alpha(pal.accent, 0.36))
+                                        .bg(shell_alpha(pal.accent, 0.20))
                                         .text_color(fg)
                                         .child(t.question.clone()),
                                 ),
@@ -2567,7 +2783,7 @@ impl Render for Launcher {
                             .when(!t.answer.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .p_3()
+                                        .p_3p5()
                                         .rounded(px(12.))
                                         .bg(card)
                                         .border_1()
@@ -2596,10 +2812,10 @@ impl Render for Launcher {
                 div().child(
                     div()
                         .id("shots")
-                        .max_h(px(426.))
+                        .max_h(px(396.))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
-                        .p_3()
+                        .p_1()
                         .flex()
                         .flex_wrap()
                         .gap_3()
@@ -2608,7 +2824,7 @@ impl Render for Launcher {
                             let view_r = view.clone();
                             div()
                                 .id(("shot", i))
-                                .w(px(172.))
+                                .w(px(184.))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -2621,7 +2837,7 @@ impl Render for Launcher {
                                 })
                                 .child(
                                     div()
-                                        .h(px(106.))
+                                        .h(px(110.))
                                         .rounded(px(10.))
                                         .overflow_hidden()
                                         .border_2()
@@ -2666,15 +2882,46 @@ impl Render for Launcher {
                 })
         });
 
-        let sheen_peak = shell_alpha(pal.accent, if pal.dark { 0.48 } else { 0.36 });
-        let sheen_clear = shell_alpha(pal.accent, 0.0);
-        let top_sheen = div()
+        // Floating Smooth-style frosted search pill across the top.
+        let view_clear = cx.weak_entity();
+        let search_bar = div()
             .flex_none()
-            .w_full()
-            .h(px(1.5))
-            .flex()
-            .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(sheen_clear, 0.), linear_color_stop(sheen_peak, 1.))))
-            .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(sheen_peak, 0.), linear_color_stop(sheen_clear, 1.))));
+            .px_4()
+            .pt_4()
+            .pb_2p5()
+            .child(
+                div()
+                    .h(px(46.))
+                    .px_3p5()
+                    .rounded(px(12.))
+                    .bg(shell_hsla(pal.well))
+                    .border_1()
+                    .border_color(line)
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(div().flex_none().text_color(muted).child(Icon::new(IconName::Search).size_4()))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input).large().appearance(false).p_0()))
+                    .when(!self.query.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("clear-query-btn")
+                                .flex_none()
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                                .on_click(move |_, window, cx| {
+                                    let _ = view_clear.update(cx, |this, cx| this.set_query_text("", window, cx));
+                                })
+                                .child(Icon::new(IconName::Close).size_3()),
+                        )
+                    }),
+            );
 
         div()
             .relative()
@@ -2687,9 +2934,18 @@ impl Render for Launcher {
             .bg(linear_gradient(180., linear_color_stop(glass_top, 0.), linear_color_stop(glass_bot, 1.)))
             .overflow_hidden()
             .text_color(fg)
-            .child(top_sheen)
-            .child(div().flex_1().min_h_0().child(palette))
-            .children(quick_bar)
+            .child(search_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_3()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().min_h_0().child(palette))
+                    .children(preview_card),
+            )
             .child(footer)
             .children(backdrop)
             .children(inspector_el)
@@ -2775,7 +3031,7 @@ fn toggle(cx: &mut App) {
     // Sync GPUI theme with Smooth's live wallpaper-derived palette & dark/light glass before opening.
     let pal = shell_snapshot(cx).palette;
     apply_theme_from_palette(&pal, cx);
-    let bounds = Bounds::centered(None, size(px(760.), px(544.)), cx);
+    let bounds = Bounds::centered(None, size(px(820.), px(520.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
