@@ -50,6 +50,8 @@ pub enum Cmd {
     Refresh,
     /// Look around for networks and devices.
     Scan,
+    /// Lightweight Bluetooth paired + battery refresh (does not trigger Wi-Fi WlanScan).
+    ScanBluetooth,
     WifiPower(bool),
     BluetoothPower(bool),
     Connect(String, Option<String>),
@@ -265,6 +267,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
+            let scan_bt = matches!(cmd, Cmd::Scan | Cmd::ScanBluetooth);
             match cmd {
                 Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
                 Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
@@ -308,6 +311,8 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         Err(e) => net.blocked = e == ERROR_ACCESS_DENIED.0,
                     }
                 }
+            }
+            if scan_bt {
                 net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
             }
             if last.as_ref() != Some(&net) {

@@ -283,7 +283,10 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     match &i.kind {
         StashKind::Image(p) => more.extend([(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]),
         StashKind::Files(f) => more.extend(f.first().map(|f| (g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())))),
-        StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
+        StashKind::Text(_) => {
+            more.push((g::EDIT, "Edit in Floating Pad", Act::EditText(i.id)));
+            more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into()))));
+        }
         StashKind::Code { .. } => {}
     }
     more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });

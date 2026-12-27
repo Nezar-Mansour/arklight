@@ -54,6 +54,15 @@ pub fn ocr_query(lower: &str) -> Option<&str> {
 pub fn chat_query(lower: &str) -> Option<&str> {
     strip_word(lower, &["chat", "aichat"])
 }
+pub fn pad_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["pad", "textpad", "notepad"])
+}
+pub fn rec_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["rec", "record", "recorder"])
+}
+pub fn widgets_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["widgets", "widget"])
+}
 
 pub fn is_shell_mode(lower: &str) -> bool {
     shell_query(lower).is_some()
@@ -69,6 +78,9 @@ pub fn is_shell_mode(lower: &str) -> bool {
         || shelf_query(lower).is_some()
         || ocr_query(lower).is_some()
         || chat_query(lower).is_some()
+        || pad_query(lower).is_some()
+        || rec_query(lower).is_some()
+        || widgets_query(lower).is_some()
 }
 
 /// Top-level catalog entries exposing Smooth shell controls & visual panels in default search.
@@ -98,6 +110,9 @@ pub fn catalog_entries() -> Vec<Entry> {
         mode("Window Layouts", "Type layout or layout save <name> to snapshot & restore windows", "layout "),
         mode("Floating Drop Shelf (Win+Shift+D)", "Type shelf to stage files & drag all out or ZIP", "shelf "),
         mode("AI Quick Chat (AGY, Claude Code, Codex)", "Type chat or chat <prompt> to start a session with any AI CLI", "chat "),
+        mode("Floating Clipboard Text Pad", "Type pad to edit clipboard text, format JSON, redact secrets & paste back", "pad "),
+        mode("Region Screen Recorder (MP4 / GIF · Win+Shift+R)", "Type rec to record any region or window to MP4 or GIF", "rec "),
+        mode("Liquid Glass Desktop Widgets", "Type widgets to toggle Clock, Now Playing, System Vitals & AI cards", "widgets "),
         mode("Shell modules & toggles", "Type shell or bar to toggle any module ON/OFF", "shell "),
         mode("Volume & audio mixer", "Type vol, vol 65, or audio for outputs & per-app mixer", "vol "),
         mode("Quick settings & brightness", "Type quick or bright 70 for brightness, Wi-Fi, BT & power", "quick "),
@@ -110,6 +125,20 @@ pub fn catalog_entries() -> Vec<Entry> {
             "Take Screenshot (Snip)",
             "Capture a window, region, or full screen with Arklight's Liquid Glass snipper (PrintScreen)",
             ShellCmd::StartSnip,
+            None,
+            false,
+        ),
+        cmd(
+            "Record Screen Region (MP4 / GIF · Win+Shift+R)",
+            "Select any region or window to record to MP4 / GIF and fly straight into the Pill",
+            ShellCmd::StartRecord(smooth_shell::RecordFormat::Auto),
+            None,
+            false,
+        ),
+        cmd(
+            "Open Floating Clipboard Text Pad",
+            "Edit, trim, prettify JSON, dedupe, or redact text in a floating Liquid Glass pad",
+            ShellCmd::OpenTextPad(None),
             None,
             false,
         ),
@@ -163,6 +192,7 @@ pub fn catalog_entries() -> Vec<Entry> {
             false,
         ),
         panel("Open Visual Shell Settings", "Configure bar, appearance, glass, modules & feeds", PanelTarget::SettingsModules),
+        panel("Open Desktop Widgets Settings", "Toggle Clock, Now Playing, System Vitals & AI desktop cards", PanelTarget::SettingsWidgets),
         panel("Open AI Quick Chat Widget (AGY · Claude · Codex)", "Prompt box to start or continue Antigravity, Claude Code & Codex chats", PanelTarget::AiChat),
         panel("Open Rust Companion Suite Hub", "Install or manage Arke, Argus & FrameRust", PanelTarget::SettingsSuite),
         panel("Open Floating Drop Shelf", "Glass staging shelf for multi-folder drag-and-drop & ZIP", PanelTarget::Shelf),
@@ -922,6 +952,138 @@ pub fn chat_entries(q: &str) -> Vec<Entry> {
     out
 }
 
+/// `pad` / `notepad` mode: open recent clipboard text or typed text in the Floating Clipboard Text Pad.
+pub fn pad_entries(q: &str, snap: &ShellSnapshot) -> Vec<Entry> {
+    let trimmed = q.trim();
+    let mut out = Vec::new();
+    if !trimmed.is_empty() {
+        out.push(Entry {
+            label: format!("Open Floating Pad with: {}", one_line(trimmed)).into(),
+            detail: "Edit, trim, format JSON, dedupe, sort, redact & paste back".into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::OpenTextPad(Some(trimmed.to_string())),
+                toast_msg: None,
+                keep_open: false,
+            },
+        });
+    }
+    for item in snap.stash.iter() {
+        if let StashKind::Text(ref t) = item.kind
+            && (trimmed.is_empty() || t.to_lowercase().contains(&trimmed.to_lowercase()))
+        {
+            out.push(Entry {
+                label: format!("Edit in Floating Pad: {}", one_line(t)).into(),
+                detail: "Updates Stash & clipboard · Ctrl+Enter pastes back".into(),
+                target: Target::ShellCmd {
+                    cmd: ShellCmd::EditStashText(item.id),
+                    toast_msg: None,
+                    keep_open: false,
+                },
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out.push(Entry {
+        label: "Open Blank Floating Text Pad".into(),
+        detail: "Always-on-top scratch editor with 1-click Trim, 1-Line, JSON, Dedupe & Redact".into(),
+        target: Target::ShellCmd {
+            cmd: ShellCmd::OpenTextPad(None),
+            toast_msg: None,
+            keep_open: false,
+        },
+    });
+    out
+}
+
+/// `rec` / `record` mode: start or stop the Region MP4 / GIF Screen Recorder.
+pub fn rec_entries(snap: &ShellSnapshot) -> Vec<Entry> {
+    let mut out = Vec::new();
+    if snap.recording {
+        out.push(Entry {
+            label: "Stop Active Screen Recording".into(),
+            detail: "Saves to Pictures\\Screenshots, copies file & flies into the Dynamic Island Pill".into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::StopRecord,
+                toast_msg: Some("Stopping recording…".into()),
+                keep_open: false,
+            },
+        });
+    }
+    out.push(Entry {
+        label: "Record Region or Window (MP4 / Auto · Win+Shift+R)".into(),
+        detail: "Uses crisp 24 FPS H.264 MP4 when ffmpeg is installed, else built-in GIF".into(),
+        target: Target::ShellCmd {
+            cmd: ShellCmd::StartRecord(smooth_shell::RecordFormat::Auto),
+            toast_msg: None,
+            keep_open: false,
+        },
+    });
+    out.push(Entry {
+        label: "Record Region as Animated GIF".into(),
+        detail: "Pure-Rust looping GIF — ideal for instant sharing on Discord, GitHub & Slack".into(),
+        target: Target::ShellCmd {
+            cmd: ShellCmd::StartRecord(smooth_shell::RecordFormat::Gif),
+            toast_msg: None,
+            keep_open: false,
+        },
+    });
+    out.push(Entry {
+        label: "Record Region as MP4 Video (ffmpeg)".into(),
+        detail: "24 FPS H.264 MP4 (falls back cleanly to GIF if ffmpeg is not installed)".into(),
+        target: Target::ShellCmd {
+            cmd: ShellCmd::StartRecord(smooth_shell::RecordFormat::Mp4),
+            toast_msg: None,
+            keep_open: false,
+        },
+    });
+    out.push(Entry {
+        label: "Open Liquid Glass Snipper (PrintScreen)".into(),
+        detail: "Click the red camera button on the toolbar to record any selected region".into(),
+        target: Target::ShellCmd {
+            cmd: ShellCmd::StartSnip,
+            toast_msg: None,
+            keep_open: false,
+        },
+    });
+    out
+}
+
+/// `widgets` mode: 1-click ON/OFF toggles for draggable Liquid Glass Desktop Widgets.
+pub fn widgets_entries(q: &str, snap: &ShellSnapshot) -> Vec<Entry> {
+    let ql = q.trim().to_lowercase();
+    let keys = [
+        ModuleKey::WidgetClock,
+        ModuleKey::WidgetMedia,
+        ModuleKey::WidgetVitals,
+        ModuleKey::WidgetAi,
+        ModuleKey::WidgetsOnTop,
+    ];
+    let mut out = Vec::new();
+    for key in keys {
+        let on = snap.module_enabled(key);
+        let badge = if on { "[ON] " } else { "[OFF] " };
+        if !ql.is_empty()
+            && !key.label().to_lowercase().contains(&ql)
+            && !key.description().to_lowercase().contains(&ql)
+        {
+            continue;
+        }
+        out.push(Entry {
+            label: format!("{badge}{}", key.label()).into(),
+            detail: key.description().into(),
+            target: Target::ShellModule { key, enabled: on },
+        });
+    }
+    out.push(Entry {
+        label: "Open Visual Desktop Widgets Settings".into(),
+        detail: "Toggle widgets, pin-on-top & reset saved positions".into(),
+        target: Target::ShellPanel(PanelTarget::SettingsWidgets),
+    });
+    out
+}
+
 /// Unified `clip` mode backed by Smooth's rich `Stash` (images, hex colors, files, links, 2FA, text).
 pub fn stash_entries(rest: &str, snap: &ShellSnapshot) -> Vec<Entry> {
     let words: Vec<String> = rest.split_whitespace().map(|w| w.to_lowercase()).collect();
@@ -972,7 +1134,7 @@ fn stash_display(item: &StashItem) -> (String, String) {
             } else if item.link().is_some() {
                 (one_line(t), format!("{pin}Link · Enter pastes · Ctrl+K opens"))
             } else {
-                (one_line(t), format!("{pin}Enter pastes · Ctrl+Enter copies"))
+                (one_line(t), format!("{pin}Enter pastes · Ctrl+K Floating Pad & transforms"))
             }
         }
         StashKind::Code { code, from } => (format!("{code} ({from})"), format!("{pin}2FA Code · Enter pastes")),

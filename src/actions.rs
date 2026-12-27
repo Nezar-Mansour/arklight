@@ -125,6 +125,8 @@ pub enum ActionKind {
     StashPin(u64),
     StashDelete(u64),
     StashClear,
+    EditStashText(u64),
+    TransformStashText { text: String, transform: smooth_shell::TextTransform, paste: bool },
     DrawOnImage(PathBuf),
 
     // General
@@ -706,12 +708,32 @@ fn stash_item_actions(item: &smooth_shell::StashItem) -> Vec<ContextAction> {
     ];
     match &item.kind {
         smooth_shell::StashKind::Text(t) => {
+            out.insert(
+                2,
+                act(
+                    "Edit in Floating Text Pad",
+                    Some("Edit, Trim, JSON, Dedupe, Redact & Paste Back".into()),
+                    Some("Ctrl E"),
+                    IconName::FileText,
+                    "Clipboard",
+                    false,
+                    ActionKind::EditStashText(item.id),
+                ),
+            );
             let trimmed = t.trim();
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 out.push(act("Open URL in Browser", None, None, IconName::Globe, "Actions", false, ActionKind::OpenUrl(trimmed.to_string())));
             }
             out.push(act("Save as Snippet", None, None, IconName::Plus, "Actions", false, ActionKind::SaveClipboardAsSnippet(t.clone())));
             out.push(act("Ask Local LLM", None, None, IconName::Bot, "LLM", false, ActionKind::AskLlm(format!("Help me with this:\n\n{t}"))));
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                out.push(act("Prettify JSON & Copy", None, None, IconName::FileText, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::PrettyJson, paste: false }));
+            }
+            out.push(act("Redact Secrets, Emails & IPs (Copy)", None, None, IconName::EyeOff, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::Redact, paste: false }));
+            out.push(act("Join to Single Line (Copy)", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::OneLine, paste: false }));
+            out.push(act("Deduplicate Lines (Copy)", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::Dedupe, paste: false }));
+            out.push(act("Strip Blank Lines (Copy)", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::StripEmpty, paste: false }));
+            out.push(act("Sort Lines A–Z (Copy)", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::TransformStashText { text: t.clone(), transform: smooth_shell::TextTransform::Sort, paste: false }));
             out.push(act("Paste Uppercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(t.to_uppercase())));
             out.push(act("Paste Lowercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(t.to_lowercase())));
             out.push(act("Paste Trimmed", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(trimmed.to_string())));
@@ -887,6 +909,21 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             toast("Cleared unpinned stash", cx);
             return ActionOutcome::RefreshShell;
         }
+        ActionKind::EditStashText(id) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::EditStashText(id));
+            }
+        }
+        ActionKind::TransformStashText { text, transform, paste } => match smooth_shell::transform_text(&text, transform) {
+            Ok(out) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                if paste {
+                    std::thread::spawn(extras::paste);
+                }
+                toast(transform.done_label(), cx);
+            }
+            Err(e) => warn(e, cx),
+        },
         ActionKind::DrawOnImage(path) => {
             std::thread::spawn(move || {
                 let _ = smooth_platform::apps::draw_on(&path.to_string_lossy());
@@ -1552,6 +1589,8 @@ mod tests {
             picture: None,
         };
         let clip = actions_for(&mk(Target::StashItem(copied), "https://example.com"));
+        assert!(clip.iter().any(|a| a.label.as_ref() == "Edit in Floating Text Pad"));
+        assert!(clip.iter().any(|a| a.label.as_ref() == "Redact Secrets, Emails & IPs (Copy)"));
         assert!(clip.iter().any(|a| a.label.as_ref() == "Open URL in Browser"));
         assert!(clip.iter().any(|a| a.label.as_ref() == "Pin to Top"));
 

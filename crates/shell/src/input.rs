@@ -1041,6 +1041,13 @@ impl App {
             Key::Ocr => self.start_ocr(0),
             Key::DropShelf => toggle(self, What::Shelf),
             Key::Scratchpad => self.trigger_launcher(Some("note ")),
+            Key::Record => {
+                if crate::recorder::is_recording() {
+                    crate::recorder::stop();
+                } else {
+                    self.start_record(0, crate::recorder::Format::Auto);
+                }
+            }
             Key::StayOnTop => self.toggle_stay_on_top(),
         }
     }

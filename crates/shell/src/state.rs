@@ -75,6 +75,7 @@ pub enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Modules,
+    Widgets,
     Suite,
     General,
     Look,
@@ -89,7 +90,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 13] = [Page::Modules, Page::Suite, Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 14] = [Page::Modules, Page::Widgets, Page::Suite, Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,6 +192,10 @@ pub enum Act {
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
+    /// Open a clipboard text item in the Floating Clipboard Text Pad.
+    EditText(u64),
+    /// Open the Floating Clipboard Text Pad with initial text (or blank).
+    OpenTextPad(String),
     /// Extract text from a saved picture with offline WinRT OCR.
     OcrImage(String),
     /// Download & launch an official Rust Companion Suite installer (`arke`, `argus`, `framerust`).
@@ -240,6 +245,9 @@ pub enum Act {
     Update,
     ColorPicker,
     Snip,
+    RecordStart,
+    RecordPause,
+    RecordStop,
     RestoreTaskbar,
     Quit,
     RestartExplorer,
@@ -345,6 +353,8 @@ pub struct Shot {
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
+    /// Active region GIF / MP4 screen recording.
+    Recording,
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     /// Local Pyroclast / Muse Glimmer actively generating tokens.
@@ -434,6 +444,7 @@ pub struct State {
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
+    pub recording: Option<crate::recorder::RecordingInfo>,
 
     // The interface itself.
     pub tab: Tab,
@@ -525,6 +536,7 @@ impl State {
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            recording: None,
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
@@ -601,7 +613,9 @@ impl State {
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         let dedicated_media = self.cfg.modules.bar && self.cfg.bar.order.contains(&Island::Media);
-        if self.volume_until.is_some_and(|t| t > now) {
+        if self.recording.is_some() {
+            Pill::Recording
+        } else if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.

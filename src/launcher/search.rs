@@ -186,6 +186,12 @@ impl Launcher {
             Some("Offline Screen OCR")
         } else if shell_modes::chat_query(&lower).is_some() {
             Some("AI Quick Chat (AGY · Claude · Codex)")
+        } else if shell_modes::pad_query(&lower).is_some() {
+            Some("Floating Clipboard Text Pad")
+        } else if shell_modes::rec_query(&lower).is_some() {
+            Some("Region Screen Recorder (MP4 / GIF)")
+        } else if shell_modes::widgets_query(&lower).is_some() {
+            Some("Liquid Glass Desktop Widgets")
         } else if scratchpad::query(&lower).is_some() {
             Some("Persistent Scratchpad")
         } else if layouts::query(&lower).is_some() {
@@ -252,6 +258,12 @@ impl Launcher {
             shell_modes::ocr_entries()
         } else if let Some(rest) = shell_modes::chat_query(&lower) {
             shell_modes::chat_entries(rest)
+        } else if let Some(rest) = shell_modes::pad_query(&lower) {
+            shell_modes::pad_entries(rest, &shell_snapshot(cx))
+        } else if shell_modes::rec_query(&lower).is_some() {
+            shell_modes::rec_entries(&shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::widgets_query(&lower) {
+            shell_modes::widgets_entries(rest, &shell_snapshot(cx))
         } else if let Some(rest) = scratchpad::query(&lower) {
             scratchpad::entries(rest)
         } else if let Some(rest) = layouts::query(&lower) {

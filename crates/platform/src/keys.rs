@@ -37,6 +37,8 @@ pub enum Key {
     DropShelf,
     /// Win+Shift+N: open Arklight's persistent Scratchpad.
     Scratchpad,
+    /// Win+Shift+R: start or stop Arklight's Region GIF / MP4 Screen Recorder.
+    Record,
     /// Win+Ctrl+T: pin or unpin the active window always-on-top.
     StayOnTop,
 }
@@ -63,6 +65,8 @@ pub static OCR_CAPTURE: AtomicBool = AtomicBool::new(false);
 pub static DROP_SHELF: AtomicBool = AtomicBool::new(false);
 /// Intercept `Win+Shift+N` to open Arklight's persistent Scratchpad.
 pub static SCRATCHPAD: AtomicBool = AtomicBool::new(false);
+/// Intercept `Win+Shift+R` to start or stop the Region GIF / MP4 Screen Recorder.
+pub static RECORD_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Intercept `Win+Ctrl+T` to toggle always-on-top on the active window.
 pub static STAY_ON_TOP: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
@@ -120,6 +124,7 @@ struct On {
     ocr: bool,
     drop_shelf: bool,
     scratchpad: bool,
+    record: bool,
     stay_on_top: bool,
     switching: bool,
 }
@@ -259,6 +264,8 @@ impl Machine {
                     0x44 if on.drop_shelf && self.shift => Some(Key::DropShelf),
                     // Win+Shift+N: persistent Scratchpad.
                     0x4E if on.scratchpad && self.shift => Some(Key::Scratchpad),
+                    // Win+Shift+R: Region GIF / MP4 Screen Recorder.
+                    0x52 if on.record && self.shift => Some(Key::Record),
                     _ => None,
                 };
                 if let Some(k) = k {
@@ -318,6 +325,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     ocr: OCR_CAPTURE.load(Relaxed),
                     drop_shelf: DROP_SHELF.load(Relaxed),
                     scratchpad: SCRATCHPAD.load(Relaxed),
+                    record: RECORD_CAPTURE.load(Relaxed),
                     stay_on_top: STAY_ON_TOP.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
@@ -409,6 +417,7 @@ mod tests {
         ocr: true,
         drop_shelf: true,
         scratchpad: true,
+        record: true,
         stay_on_top: true,
         switching: false,
     };
@@ -423,6 +432,7 @@ mod tests {
         ocr: false,
         drop_shelf: false,
         scratchpad: false,
+        record: false,
         stay_on_top: false,
         switching: false,
     };
@@ -549,6 +559,10 @@ mod tests {
         // Win+Shift+N -> Scratchpad
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (shift, true), (0x4E, true), (0x4E, false), (shift, false), (LWIN, false)]);
         assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::Scratchpad) });
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+        // Win+Shift+R -> Record
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (shift, true), (0x52, true), (0x52, false), (shift, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::Record) });
         assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
         // Win+Ctrl+T -> StayOnTop (both Win-first and Ctrl-first)
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (ctrl, true), (0x54, true), (0x54, false), (ctrl, false), (LWIN, false)]);

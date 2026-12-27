@@ -275,6 +275,7 @@ impl App {
                     VK_RETURN if ctrl => Act::StashCopy(id),
                     VK_RETURN => Act::Paste(id),
                     VK_P if ctrl => Act::StashPin(id),
+                    VK_E if ctrl => Act::EditText(id),
                     // These belong to the text of the search as long as they can do something there.
                     VK_C if ctrl && !self.st.clip_picked.is_empty() && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopyPicked,
                     VK_C if ctrl && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopy(id),
@@ -508,6 +509,57 @@ impl App {
         util::thread("edit", move || {
             apps::draw_on(&path);
         });
+    }
+
+    /// Open a clipboard text entry in a floating Liquid Glass Text Pad.
+    pub fn edit_text(&mut self, id: u64) {
+        let Some(text) = self.st.stash.get(id).and_then(|i| match &i.kind {
+            StashKind::Text(t) | StashKind::Code { code: t, .. } => Some(t.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let to = self.before().max(0);
+        let target = if to != 0 && wins::exists(to) { to } else { self.in_use().unwrap_or(0) };
+        self.close(false);
+        crate::text_pad::open(Some(id), text, self.st.pal, self.link.clone(), target);
+    }
+
+    /// Open a floating Liquid Glass Text Pad with arbitrary initial text (or blank).
+    pub fn open_text_pad(&mut self, initial: String) {
+        let to = self.before().max(0);
+        let target = if to != 0 && wins::exists(to) { to } else { self.in_use().unwrap_or(0) };
+        self.close(false);
+        crate::text_pad::open(None, initial, self.st.pal, self.link.clone(), target);
+    }
+
+    /// Apply edits sent back from a Floating Clipboard Text Pad (update Stash, copy, optional paste).
+    pub fn text_pad_done(&mut self, stash_id: Option<u64>, text: String, paste_to: Option<isize>) {
+        if let Some(id) = stash_id {
+            if let Some(item) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
+                item.kind = StashKind::Text(text.clone());
+                item.at = util::now();
+                self.unsaved.stash = true;
+                self.after(Tick::Save, 500);
+                self.dirty |= topic::LISTS;
+            } else if !text.is_empty() {
+                self.keep(StashKind::Text(text.clone()));
+            }
+        } else if !text.is_empty() {
+            self.keep(StashKind::Text(text.clone()));
+        }
+        let kind = StashKind::Text(text);
+        if let Some(to) = paste_to.filter(|h| *h != 0 && wins::exists(*h)) {
+            let blocked = wins::is_shell(wins::pid(util::hwnd(to)))
+                || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
+            if !blocked && !self.run.hands_off {
+                self.pasting = Some(Pasting { what: Some(kind), to, since: Instant::now(), there: None });
+                self.later(Tick::Paste, 0);
+                return;
+            }
+        }
+        let _ = self.put(&kind);
+        self.say(tr("Copied"), "Updated from Text Pad");
     }
 
     // Dragging it into another program.

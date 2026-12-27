@@ -194,7 +194,15 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 }
 
 /// Corner radius of the glass.
-pub fn radius(w: &What, h: f32) -> f32 {
+pub fn radius(st: &State, w: &What, h: f32) -> f32 {
+    if st.cfg.look.material == smooth_core::config::Material::CrispPixel {
+        return match w {
+            What::Island(_) => 8.0,
+            What::Menu(_) | What::Tip(_) => 6.0,
+            What::Carried(_) => 8.0,
+            _ => 10.0,
+        };
+    }
     match w {
         What::Island(_) => (h / 2.0).min(24.0),
         What::Menu(_) => 18.0,

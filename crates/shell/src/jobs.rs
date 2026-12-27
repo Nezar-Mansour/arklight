@@ -83,6 +83,18 @@ pub enum Msg {
     SuiteInstalled(String, Result<String, String>),
     /// Live local Pyroclast / Muse Glimmer telemetry.
     Muse(smooth_core::muse::MuseStatus),
+    /// Floating Clipboard Text Pad finished copying or pasting edited text.
+    TextPadDone { stash_id: Option<u64>, text: String, paste_to: Option<isize> },
+    /// Live region screen recording state started/stopped.
+    Recording(Option<crate::recorder::RecordingInfo>),
+    /// Region GIF / MP4 screen recording finished exporting.
+    Recorded(Result<String, String>),
+    /// User dragged a desktop widget to a new screen position.
+    WidgetMoved { id: String, x: i32, y: i32 },
+    /// User clicked the close button on a desktop widget.
+    WidgetClosed(String),
+    /// User right-clicked a desktop widget to toggle always-on-top vs desktop layer.
+    WidgetTogglePin,
     /// Command sent from Arklight's GPUI frontend.
     Bridge(crate::bridge::ShellCmd),
 }

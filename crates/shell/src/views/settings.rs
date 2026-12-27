@@ -19,6 +19,7 @@ const ROW_RADIUS: f32 = 14.0;
 fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::Modules => (g::APPS, "Modules"),
+        Page::Widgets => (g::WINDOW, "Widgets"),
         Page::Suite => (g::DOWNLOAD, "Rust Suite"),
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
@@ -281,9 +282,28 @@ fn rows(l: &mut List, p: Page) {
                 cfg.modules.live_lyrics,
                 |c| c.modules.live_lyrics ^= true,
             );
+            l.toggle(
+                "Bluetooth & Controller Battery Pill",
+                "Show Dynamic Island connect & low-battery (≤15%) alerts for paired Bluetooth devices",
+                cfg.modules.bluetooth_pill,
+                |c| c.modules.bluetooth_pill ^= true,
+            );
             l.toggle("Live Muse Glimmer Telemetry (:11437)", "Shows local Pyroclast / Muse tok/s & status in AI island and pill", cfg.modules.muse_pill, |c| c.modules.muse_pill ^= true);
             l.section("Safety & Recovery");
             l.button("Windows Taskbar", "Restore the standard Windows taskbar immediately at any time", "Restore Taskbar", Act::RestoreTaskbar);
+        }
+        Page::Widgets => {
+            l.section("Liquid Glass Desktop Widgets");
+            l.note("Drag any enabled widget anywhere on your desktop — positions save automatically. Right-click a widget to toggle Pin on Top.");
+            l.toggle("Clock & Weather", "Large clock, date, personalized greeting & live weather", cfg.widgets.clock, |c| c.widgets.clock ^= true);
+            l.toggle("Now Playing & Synced Lyrics", "Current track, live LRCLIB lyric line & playback buttons", cfg.widgets.media, |c| c.widgets.media ^= true);
+            l.toggle("System Vitals", "Live CPU % ring, RAM % ring & network down/up speeds", cfg.widgets.vitals, |c| c.widgets.vitals ^= true);
+            l.toggle("AI Quotas & Muse", "Claude, Antigravity & Codex 5h/Weekly bars plus Muse :11437", cfg.widgets.ai, |c| c.widgets.ai ^= true);
+            l.section("Behavior");
+            l.toggle("Pin Widgets Always-On-Top", "Keep desktop widgets floating above open windows (OFF rests them on the desktop)", cfg.widgets.pin_on_top, |c| c.widgets.pin_on_top ^= true);
+            if !cfg.widgets.positions.is_empty() {
+                l.button("Widget Positions", "Reset all desktop widgets back to their default right-edge stack", "Reset Positions", Act::Set(Rc::new(|c| c.widgets.positions.clear())));
+            }
         }
         Page::Suite => {
             l.section("Core Rust Companion Trio");
@@ -324,7 +344,37 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Look => {
             l.section(tr("Glass"));
+            l.pick(
+                "Surface material",
+                "Switch instantly between Liquid Glass, Matte Frost, OLED Pure Black, and Crisp Pixel",
+                picks!(
+                    cfg.look.material,
+                    look.material;
+                    "Liquid Glass" => Material::LiquidGlass,
+                    "Matte" => Material::Matte,
+                    "OLED" => Material::Oled,
+                    "Crisp Pixel" => Material::CrispPixel
+                ),
+            );
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
+            l.toggle(
+                "Auto Day / Night Schedule",
+                &format!("Light from {:02}:00 to {:02}:00, Dark overnight", cfg.look.day_hour, cfg.look.night_hour),
+                cfg.look.schedule,
+                |c| c.look.schedule ^= true,
+            );
+            if cfg.look.schedule {
+                l.pick(
+                    "Day starts (Light)",
+                    "",
+                    picks!(cfg.look.day_hour, look.day_hour; "06:00" => 6, "07:00" => 7, "08:00" => 8, "09:00" => 9),
+                );
+                l.pick(
+                    "Night starts (Dark)",
+                    "",
+                    picks!(cfg.look.night_hour, look.night_hour; "18:00" => 18, "19:00" => 19, "20:00" => 20, "21:00" => 21),
+                );
+            }
             l.pick(
                 tr("Background"),
                 tr("Live blurs what is behind; wallpaper costs less"),
@@ -447,6 +497,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
                 ("PrintScreen", "Liquid Glass screenshot snipper"),
+                ("Win + Shift + R", "Region MP4 / GIF screen recorder"),
                 ("Win + Shift + T", "Instant offline OCR text extractor"),
                 ("Win + Shift + D", "Floating Drop Shelf (batch drag & ZIP)"),
                 ("Win + Shift + N", "Instant persistent Scratchpad"),

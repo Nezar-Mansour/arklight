@@ -20,6 +20,7 @@ irm https://raw.githubusercontent.com/Nezar-Mansour/arklight/main/scripts/instal
 - **Rust Companion Suite Hub (`suite`)**: live installed detection + 1-click official GitHub Release installers for Arke, Argus, and FrameRust, with contextual install cards if a tool isn't installed yet
 - **Persistent Scratchpad (`note` / `Win+Shift+N`)**: instant markdown notes & toggleable checklists (`- [ ]`) saved to `%APPDATA%\arklight\scratchpad.md`
 - **Multi-Monitor Window Layouts (`layout`)**: snapshot & restore open windows across every monitor (`layout save Coding`), plus instant **Stay-On-Top (`Win+Ctrl+T`)**
+- **Floating Clipboard Text Pad (`pad` / `Ctrl+E` in `Win+V` & `clip`)**: pop any clipboard text out into an always-on-top Liquid Glass floating editor to tweak, delete, or add text — complete with 1-click **Trim**, **1-Line**, **Prettify JSON**, **Dedupe**, **Sort**, **Strip Blank**, **Redact Secrets/Emails/IPs**, **Cycle Case**, **Undo**, monospace toggle, live char/word/line counts, **Save `.txt`**, **+ Scratchpad**, **Copy**, and **Paste Back (`Ctrl+Enter`)**
 - **Screenshots Grid (`ss` / `screenshots`) & Instant Image Tools**: multi-select (`Ctrl+Click` / `Shift+Click`), Explorer-grade multi-file drag-out, Pin Open (`Ctrl+P`), 60s Mode Memory, plus 1-click **Beautify Mockup Frame**, **Compress for Discord (< 8 MB)**, **Resize 50%**, and **Offline OCR**
 - **rustTorrent (`tor` / `torrent`)**: live torrent progress, speeds, pause/resume, and folder jumps via rtbit API
 - **Tier 3 Script Extensions**: drop JSON manifests into `%APPDATA%\arklight\extensions\*.json` (`copy`, `toast`, `open-url`, `run`)
@@ -28,7 +29,10 @@ irm https://raw.githubusercontent.com/Nezar-Mansour/arklight/main/scripts/instal
 - **Snippets (`;`), Emoji & Textmoji (`:`), Git Projects (`proj`), Windows (`win`), PhoneBox (`notify `)**
 
 ### Embedded Smooth DirectComposition Shell (Individually Toggleable)
-- **Native Liquid Glass Snipper (`PrintScreen`) & Offline OCR (`Win+Shift+T`)**: window-hover snapping, custom region + 8 resize handles, Arrow / Box / Pen / Highlight / Mosaic Blur tools, Arke-powered zero-Explorer Save popover, **1-Click Studio Beautifier Frame (`M`)**, **Pin Floating Screenshot On-Screen (`Ctrl+P`)** with aspect-locked resize & scroll opacity, and **Offline Windows OCR (`T` / `Win+Shift+T`)**
+- **Native Liquid Glass Snipper (`PrintScreen`), Offline OCR (`Win+Shift+T`) & Region Screen Recorder (`Win+Shift+R`)**: window-hover snapping, custom region + 8 resize handles, Arrow / Box / Pen / Highlight / Mosaic Blur tools, Arke-powered zero-Explorer Save popover, **1-Click Studio Beautifier Frame (`M`)**, **Pin Floating Screenshot On-Screen (`Ctrl+P`)** with aspect-locked resize & scroll opacity, **Offline Windows OCR (`T` / `Win+Shift+T`)**, and **Region MP4 / Animated GIF Screen Recorder (`Win+Shift+R` / `rec`)** with a capture-excluded border, live `● 00:08 · MP4/GIF` Dynamic Island Pill controls, and auto-fly-in to clipboard & Pill
+- **Surface Material Presets & Day/Night Schedule (`glass` / `material` / Settings → Appearance)**: instant switching between **Liquid Glass**, **Matte Frost**, **OLED Pure Black (`#000000`)**, and **Crisp Pixel** sharp-cornered glass, plus automatic local-time **Day / Night Theme Schedule**
+- **Draggable Liquid Glass Desktop Widgets (`widgets` / Settings → Widgets)**: optional native desktop cards for **Clock & Weather**, **Now Playing + Synced Lyrics**, **System Vitals (CPU/RAM/Net)**, and **AI Quotas & Muse** — drag anywhere (positions saved automatically), hover `×` to hide, right-click to toggle Pin-on-Top vs Desktop layer
+- **Bluetooth & Controller Battery Connect Pill**: lightweight paired-device & battery polling that pops a Dynamic Island Pill toast whenever Bluetooth headphones or controllers connect or drop to ≤15% battery
 - **Floating Drop Shelf (`Win+Shift+D` / `shelf`)**: Dropover-style staging glass shelf — drag files onto the Dynamic Island Pill from anywhere, stack across folders, then drag all out in one motion, copy, or bundle into a pure-Rust ZIP archive
 - **Live Downloads Fly-In**: zero-CPU `ReadDirectoryChangesW` watcher on `%USERPROFILE%\Downloads` that flies newly finished downloads straight into the Dynamic Island Pill for instant drag-out, staging, or reveal in Arke
 - **Dedicated Media Bar Pill (`Island::Media`) & Live Synced Lyrics**: album art, direct Prev / Play-Pause / Next controls, live 5-band WASAPI waveform, and time-synced **LRCLIB** song lyrics in both the Media Pill and Home Media card
@@ -46,19 +50,22 @@ irm https://raw.githubusercontent.com/Nezar-Mansour/arklight/main/scripts/instal
 | Trigger | Action |
 | --- | --- |
 | `Alt+Space` / `Win` | Open Arklight GPUI palette (`Ctrl+Alt+Space` if taken; `Win` routes to Arklight when `start_uses_arklight` is ON) |
-| `PrintScreen` | Liquid Glass Snipper (`T` OCR, `M` Beautify Frame, `Ctrl+P` Pin Floating Shot, `Ctrl+S` Arke Save) |
+| `PrintScreen` | Liquid Glass Snipper (`T` OCR, `M` Beautify Frame, `Ctrl+P` Pin Floating Shot, Record button, `Ctrl+S` Arke Save) |
+| `Win+Shift+R` / `rec` | Region MP4 / Animated GIF Screen Recorder (press again or click Pill Stop to finish) |
 | `Win+Shift+T` / `ocr` | Instant offline Windows OCR text capture from screen |
 | `Win+Shift+D` / `shelf` | Toggle Floating Drop Shelf (batch drag-out & ZIP bundle) |
 | `Win+Shift+N` / `note` | Open Instant Persistent Scratchpad (`scratchpad.md`) |
 | `Win+Ctrl+T` | Pin / unpin active window always-on-top |
-| `Win+V` / `clip` | Unified rich clipboard & file stash (multi-select & drag-out) |
+| `Win+V` / `clip` / `pad` | Unified rich clipboard & file stash (`Ctrl+E` or `pad` opens the Floating Clipboard Text Pad) |
 | `Win+A` / `quick` / `bright` | Quick Settings, DDC/CI brightness, Wi-Fi, Bluetooth, Power Mode |
 | `Win+1…9` | Focus or launch app on bar (`Win+Shift+1…9` for new window) |
 | `Alt+Tab` | Live DWM window switcher with type-to-filter |
 | `suite` / `bundle` | Rust Companion Suite Hub (1-click install/launch Arke, Argus, FrameRust) |
 | `layout` | Named multi-monitor window layouts (`layout save Coding`) |
 | `ss` / `screenshots` | Visual screenshots grid with multi-select, drag-out & image tools |
-| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 21 shell modules |
+| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all shell modules |
+| `widgets` | Toggle draggable Liquid Glass desktop widgets (Clock, Media, Vitals, AI) & Pin-on-Top |
+| `glass` / `material` | Live transparency slider, Material presets (Liquid Glass, Matte, OLED, Crisp Pixel) & Day/Night schedule |
 | `vol` / `audio` | Master volume (`vol 65`), mute, output devices & per-app mixer |
 | `pick` / `color` | Magnified live Screen Color Picker (`#rrggbb`) |
 | `chat` | Start or continue an interactive chat with Antigravity (AGY), Claude Code, or Codex |

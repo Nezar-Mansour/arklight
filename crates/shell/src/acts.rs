@@ -177,6 +177,8 @@ impl App {
             }
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
+            Act::EditText(id) => self.edit_text(id),
+            Act::OpenTextPad(text) => self.open_text_pad(text),
             Act::StashPin(id) => {
                 if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
                     i.pinned ^= true;
@@ -459,6 +461,9 @@ impl App {
                     self.act(Act::Url("ms-screenclip:".into()), at);
                 }
             }
+            Act::RecordStart => self.start_record(120, crate::recorder::Format::Auto),
+            Act::RecordPause => self.toggle_record_pause(),
+            Act::RecordStop => crate::recorder::stop(),
             Act::RestoreTaskbar => {
                 self.set(|c| {
                     c.modules.replace_taskbar = false;

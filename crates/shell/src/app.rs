@@ -10,8 +10,8 @@ use crate::views::topic;
 use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::color::{rgb, Color, Palette};
+use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, Material, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -84,6 +84,8 @@ pub enum Tick {
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+    /// Lightweight Bluetooth device & battery poll for connect/low-battery pills.
+    Bluetooth,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -163,6 +165,10 @@ pub struct App {
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
+    /// Last seen Bluetooth devices `(connected, battery)` for connect / low-battery pills.
+    bt_seen: HashMap<String, (bool, Option<u8>)>,
+    bt_ready: bool,
+    bt_low_warned: std::collections::HashSet<String>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Where it is, on which input window.
@@ -225,6 +231,8 @@ pub struct App {
     on_launcher: Option<crate::LauncherCallback>,
     /// Shared read-only snapshot mirrored for Arklight's GPUI modes.
     bridge_snap: Option<Arc<RwLock<crate::bridge::ShellSnapshot>>>,
+    /// Optional draggable Liquid Glass desktop widgets.
+    desk_widgets: crate::desk_widgets::DeskWidgetManager,
     quit: bool,
 }
 
@@ -296,6 +304,9 @@ impl App {
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
+            bt_seen: HashMap::new(),
+            bt_ready: false,
+            bt_low_warned: std::collections::HashSet::new(),
             hover: None,
             pointer: None,
             last: (0, 0),
@@ -334,6 +345,7 @@ impl App {
             pins_were: vec![],
             on_launcher,
             bridge_snap,
+            desk_widgets: Default::default(),
             quit: false,
         };
         a.tidy();
@@ -352,8 +364,10 @@ impl App {
         for t in [Tick::Minute, Tick::Light, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
+        a.after(Tick::Bluetooth, 4_000);
         a.arrived();
         a.publish_snapshot();
+        a.sync_desk_widgets();
         Ok(a)
     }
 
@@ -376,6 +390,27 @@ impl App {
     pub fn start_ocr(&mut self, delay_ms: u64) {
         self.close(false);
         crate::snip::open(self.st.pal, self.link.clone(), delay_ms, crate::snip::SnipMode::Ocr);
+    }
+
+    pub fn start_record(&mut self, delay_ms: u64, fmt: crate::recorder::Format) {
+        if crate::recorder::is_recording() {
+            crate::recorder::stop();
+            return;
+        }
+        self.close(false);
+        crate::snip::open(self.st.pal, self.link.clone(), delay_ms, crate::snip::SnipMode::Record(fmt));
+    }
+
+    pub fn toggle_record_pause(&mut self) {
+        let now_paused = crate::recorder::toggle_pause();
+        if let Some(rec) = &mut self.st.recording {
+            if now_paused {
+                rec.paused_at = Some(Instant::now());
+            } else if let Some(at) = rec.paused_at.take() {
+                rec.paused_secs += at.elapsed().as_secs();
+            }
+            self.dirty |= topic::PILL;
+        }
     }
 
     /// Pin or unpin the active desktop window always-on-top (`Win+Ctrl+T`).
@@ -529,6 +564,7 @@ impl App {
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
             self.publish_snapshot();
+            self.sync_desk_widgets();
         }
         let now = Instant::now();
         let mut next = None::<Instant>;
@@ -584,7 +620,7 @@ impl App {
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let stats = self.st.cfg.widgets.vitals || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -603,12 +639,14 @@ impl App {
         // The second hand: a running timer, a song in Home, or live synced lyrics in the Media Pill.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
-        let live_lyrics = self.st.cfg.modules.live_lyrics && self.st.lyrics.is_some() && bar && self.st.cfg.bar.order.contains(&Island::Media);
+        let live_lyrics = self.st.cfg.modules.live_lyrics
+            && self.st.lyrics.is_some()
+            && (self.st.cfg.widgets.media || (bar && self.st.cfg.bar.order.contains(&Island::Media)));
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if (home || live_lyrics) && playing {
+        } else if self.st.recording.is_some() || (home || live_lyrics) && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -636,6 +674,13 @@ impl App {
         match t {
             Tick::Minute => {
                 self.st.now = util::local_now();
+                if self.st.cfg.look.schedule {
+                    let was_dark = self.st.pal.dark;
+                    self.look();
+                    if self.st.pal.dark != was_dark {
+                        self.restyle();
+                    }
+                }
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -647,7 +692,9 @@ impl App {
                 }
                 let media_tick = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home)
                     || (self.st.cfg.modules.live_lyrics && self.st.lyrics.is_some());
-                self.dirty |= topic::TIMER | if media_tick { topic::MEDIA } else { 0 };
+                self.dirty |= topic::TIMER
+                    | if media_tick { topic::MEDIA } else { 0 }
+                    | if self.st.recording.is_some() { topic::PILL } else { 0 };
             }
             Tick::Stats => {
                 let top = match self.shown.panel.as_ref().map(|p| &p.what) {
@@ -790,6 +837,14 @@ impl App {
                 }
             }
             Tick::TrayClick => self.tray_click = None,
+            Tick::Bluetooth => {
+                if self.st.cfg.modules.bluetooth_pill && !self.game && self.st.net.bluetooth == Some(true) {
+                    let _ = self.to.net.send(net::Cmd::ScanBluetooth);
+                }
+                if self.st.cfg.modules.bluetooth_pill {
+                    self.after(Tick::Bluetooth, 15_000);
+                }
+            }
         }
     }
 
@@ -1055,9 +1110,33 @@ impl App {
                 }
             }
             Msg::Net(n) => {
-                if st.net != n {
-                    st.net = n;
+                let mut bt_toasts: Vec<(String, String)> = Vec::new();
+                if n.bluetooth != Some(true) {
+                    self.bt_seen.clear();
+                    self.bt_ready = false;
+                    self.bt_low_warned.clear();
+                } else if !n.devices.is_empty() || self.bt_ready {
+                    if !self.bt_ready {
+                        self.bt_seen = n.devices.iter().map(|d| (d.name.clone(), (d.connected, d.battery))).collect();
+                        for d in &n.devices {
+                            if d.connected && d.battery.is_some_and(|b| b <= 15) {
+                                self.bt_low_warned.insert(d.name.clone());
+                            }
+                        }
+                        self.bt_ready = true;
+                    } else {
+                        if self.st.cfg.modules.bluetooth_pill && !self.quiet() && !self.game {
+                            bt_toasts = bluetooth_alerts(&self.bt_seen, &n.devices, &mut self.bt_low_warned);
+                        }
+                        self.bt_seen = n.devices.iter().map(|d| (d.name.clone(), (d.connected, d.battery))).collect();
+                    }
+                }
+                if self.st.net != n {
+                    self.st.net = n;
                     self.dirty |= topic::NET;
+                }
+                for (title, body) in bt_toasts {
+                    self.say(&title, &body);
                 }
             }
             Msg::Screens(v) => {
@@ -1298,6 +1377,52 @@ impl App {
                     self.publish_snapshot();
                 }
             }
+            Msg::TextPadDone { stash_id, text, paste_to } => {
+                self.text_pad_done(stash_id, text, paste_to);
+                self.publish_snapshot();
+            }
+            Msg::Recording(info) => {
+                self.st.recording = info;
+                self.dirty |= topic::PILL;
+                self.publish_snapshot();
+            }
+            Msg::Recorded(res) => match res {
+                Ok(path) => {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .map_or_else(|| "Recording".into(), |n| n.to_string_lossy().into_owned());
+                    if self.st.cfg.modules.downloads_flyin {
+                        self.offer_download(path);
+                    } else {
+                        self.keep(StashKind::Files(vec![path]));
+                        self.say("Recording saved & copied", &name);
+                    }
+                    self.publish_snapshot();
+                }
+                Err(e) => self.say("Recording failed", &e),
+            },
+            Msg::WidgetMoved { id, x, y } => {
+                self.set(move |c| {
+                    c.widgets.positions.insert(id, (x, y));
+                });
+            }
+            Msg::WidgetClosed(id) => {
+                self.set(move |c| match id.as_str() {
+                    "clock" => c.widgets.clock = false,
+                    "media" => c.widgets.media = false,
+                    "vitals" => c.widgets.vitals = false,
+                    "ai" => c.widgets.ai = false,
+                    _ => {}
+                });
+            }
+            Msg::WidgetTogglePin => {
+                let next = !self.st.cfg.widgets.pin_on_top;
+                self.set(move |c| c.widgets.pin_on_top = next);
+                self.say(
+                    "Desktop Widgets",
+                    if next { "Pinned always-on-top" } else { "Resting on desktop" },
+                );
+            }
             Msg::Bridge(cmd) => {
                 self.handle_bridge(cmd);
                 self.publish_snapshot();
@@ -1315,10 +1440,16 @@ impl App {
             Lang::En => false,
             Lang::Pl => true,
         });
-        let dark = match cfg.look.theme {
-            Theme::Dark => true,
-            Theme::Light => false,
-            Theme::Auto => sys.dark,
+        let dark = if cfg.look.material == Material::Oled {
+            true
+        } else if cfg.look.schedule {
+            smooth_core::config::scheduled_dark(self.st.now, cfg.look.day_hour, cfg.look.night_hour)
+        } else {
+            match cfg.look.theme {
+                Theme::Dark => true,
+                Theme::Light => false,
+                Theme::Auto => sys.dark,
+            }
         };
         let accent = Color::parse(&cfg.look.accent).unwrap_or(self.st.accent);
         self.motion = Motion {
@@ -1330,11 +1461,39 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        let mut pal = match cfg.look.material {
+            Material::LiquidGlass => Palette::new(dark, accent, cfg.look.tint),
+            Material::Matte => {
+                let mut p = Palette::new(dark, accent, cfg.look.tint.max(0.82));
+                p.rim = if dark { Color::WHITE.alpha(0.09) } else { Color::BLACK.alpha(0.09) };
+                p
+            }
+            Material::Oled => {
+                let mut p = Palette::new(true, accent, 0.95);
+                p.solid = rgb(0x000000);
+                p.tint = (rgb(0x000000).alpha(0.96), rgb(0x000000).alpha(0.98));
+                p.card = Color::WHITE.alpha(0.05);
+                p.well = Color::WHITE.alpha(0.045);
+                p.rim = Color::WHITE.alpha(0.14);
+                p
+            }
+            Material::CrispPixel => {
+                let mut p = Palette::new(dark, accent, 0.92);
+                p.rim = if dark { accent.alpha(0.45) } else { accent.alpha(0.55) };
+                p.line = if dark { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.14) };
+                p
+            }
+        };
+        if cfg.look.material == Material::Oled {
+            pal.dark = true;
+        }
+        self.st.pal = pal;
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
+        !self.st.look.transparency
+            || self.st.cfg.look.glass == Glass::Solid
+            || matches!(self.st.cfg.look.material, Material::Oled | Material::CrispPixel)
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();
@@ -1435,6 +1594,7 @@ impl App {
         let ocr_capture = on && (m.replace_printscreen || g.win_key);
         let drop_shelf = on && m.drop_shelf;
         let scratchpad = on && g.win_key && self.has_launcher();
+        let record_capture = on && (m.replace_printscreen || g.win_key);
         let stay_on_top = on && g.win_key;
         let downloads_flyin = m.downloads_flyin;
         let replace = m.replace_taskbar;
@@ -1449,8 +1609,9 @@ impl App {
         keys::OCR_CAPTURE.store(ocr_capture, Relaxed);
         keys::DROP_SHELF.store(drop_shelf, Relaxed);
         keys::SCRATCHPAD.store(scratchpad, Relaxed);
+        keys::RECORD_CAPTURE.store(record_capture, Relaxed);
         keys::STAY_ON_TOP.store(stay_on_top, Relaxed);
-        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip || snip_capture || ocr_capture || drop_shelf || scratchpad || stay_on_top) {
+        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip || snip_capture || ocr_capture || drop_shelf || scratchpad || record_capture || stay_on_top) {
             keys::start(self.link.post(Msg::Key));
         } else {
             self.release_keys();
@@ -1683,7 +1844,7 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.recording.is_some() || st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -2213,6 +2374,9 @@ impl App {
                 jobs::lyrics(&self.link, key, tr.title.clone(), tr.artist.clone(), tr.duration);
             }
         }
+        if was.modules.bluetooth_pill != now.modules.bluetooth_pill && now.modules.bluetooth_pill {
+            self.after(Tick::Bluetooth, 500);
+        }
         if !now.alerts.shots || !now.feeds.clipboard || !now.modules.screenshot_flyin {
             self.drop_shot();
         }
@@ -2289,6 +2453,8 @@ impl App {
         os::privacy::stop_watch();
         os::apps::stop_watch();
         os::downloads::stop();
+        crate::recorder::stop();
+        self.desk_widgets.stop();
         let _ = self.to.audio.send(audio::Cmd::Stop);
         let _ = self.to.media.send(media::Cmd::Stop);
         let _ = self.to.net.send(net::Cmd::Stop);
@@ -2305,6 +2471,99 @@ impl App {
         }
     }
 
+    fn sync_desk_widgets(&mut self) {
+        let st = &self.st;
+        let w = &st.cfg.widgets;
+        let now_utc = util::now();
+        let day = smooth_core::date::Date::of(st.now);
+        let time_str = st.clock(smooth_core::date::minutes(st.now));
+        let date_str = smooth_core::i18n::long_date(day);
+        let greeting = crate::views::bar::greeting(st);
+        let weather = st.weather.as_ref().map(|wx| {
+            format!("{} {}", crate::views::bar::sky_glyph(wx.sky, wx.day), crate::views::bar::degrees(st, wx.temp))
+        });
+        let (has_track, title, artist, playing, lyric) = match &st.track {
+            Some(t) => {
+                let lyr = if st.cfg.modules.live_lyrics && t.playing {
+                    st.lyrics.as_ref().and_then(|l| l.current(t.now()).map(str::to_string))
+                } else {
+                    None
+                };
+                (true, t.title.clone(), t.artist.clone(), t.playing, lyr)
+            }
+            None => (false, String::new(), String::new(), false, None),
+        };
+        let mem = if st.stats.mem_total > 0 {
+            st.stats.mem_used as f32 / st.stats.mem_total as f32
+        } else {
+            0.0
+        };
+        let mem_text = if st.stats.mem_total > 0 {
+            format!("{} / {}", crate::ui::bytes(st.stats.mem_used), crate::ui::bytes(st.stats.mem_total))
+        } else {
+            "Sampling…".into()
+        };
+        let mut ai_items = Vec::new();
+        for p in st.accounts.iter().take(3) {
+            let whole: Vec<_> = p.windows.iter().filter(|win| win.label.is_empty()).collect();
+            let pool: Vec<_> = if whole.is_empty() { p.windows.iter().collect() } else { whole };
+            let w5 = pool.iter().find(|win| win.length > 0 && win.length <= 86_400).map(|win| win.current(now_utc));
+            let ww = pool.iter().find(|win| win.length > 86_400).map(|win| win.current(now_utc));
+            let id_l = p.id.to_ascii_lowercase();
+            let accent = if id_l.contains("claude") {
+                rgb(0xe07b53)
+            } else if id_l.contains("antigravity") {
+                rgb(0x60a5fa)
+            } else if id_l.contains("codex") {
+                rgb(0x34d399)
+            } else {
+                st.pal.accent
+            };
+            let fmt = |used: f32| crate::views::bar::percent(st.cfg.ai.shown(used / 100.0));
+            let shown = |used: f32| st.cfg.ai.shown(used / 100.0);
+            if let Some(primary) = w5.as_ref().or(ww.as_ref()).or_else(|| pool.first().copied()) {
+                let sec = if w5.is_some() { ww.as_ref() } else { None };
+                ai_items.push(crate::desk_widgets::AiBarItem {
+                    name: p.name.clone(),
+                    accent,
+                    primary_pct: shown(primary.used),
+                    primary_lbl: if w5.is_some() { format!("5h {}", fmt(primary.used)) } else { fmt(primary.used) },
+                    secondary_pct: sec.map(|s| shown(s.used)),
+                    secondary_lbl: sec.map(|s| format!("Wk {}", fmt(s.used))),
+                });
+            }
+        }
+        let muse_label = if st.cfg.modules.muse_pill && st.muse.online && !st.muse.game_mode {
+            Some(format!("● {}", st.muse.short_label()))
+        } else {
+            None
+        };
+        let model = crate::desk_widgets::WidgetModel {
+            pal: st.pal,
+            material: st.cfg.look.material,
+            pin_on_top: w.pin_on_top,
+            enabled: [w.clock, w.media, w.vitals, w.ai],
+            positions: w.positions.clone(),
+            time_str,
+            date_str,
+            greeting,
+            weather,
+            title,
+            artist,
+            lyric,
+            playing,
+            has_track,
+            cpu: st.stats.cpu,
+            mem,
+            mem_text,
+            down_text: crate::views::bar::speed(st.stats.down),
+            up_text: crate::views::bar::speed(st.stats.up),
+            ai_items,
+            muse_label,
+        };
+        self.desk_widgets.sync(model, &self.link);
+    }
+
     fn publish_snapshot(&self) {
         let Some(snap) = &self.bridge_snap else { return };
         let Ok(mut w) = snap.write() else { return };
@@ -2313,7 +2572,10 @@ impl App {
         w.trial = self.run.trial;
         w.palette = st.pal;
         w.look_tint = st.cfg.look.tint;
+        w.material = st.cfg.look.material;
+        w.day_night_schedule = st.cfg.look.schedule;
         w.modules = st.cfg.modules.clone();
+        w.widgets = st.cfg.widgets.clone();
         w.auto_hide_bar = st.cfg.bar.hide == Hide::Always;
         w.media_island = st.cfg.bar.order.contains(&Island::Media);
         w.ai_chat_island = st.cfg.bar.order.contains(&Island::AiChat);
@@ -2349,6 +2611,7 @@ impl App {
             None
         };
         w.shelf_count = st.shelf.len();
+        w.recording = st.recording.is_some();
         w.timer = st.timer.as_ref().map(|t| crate::bridge::TimerSnapshot {
             total: t.total,
             left_secs: t.left().as_secs(),
@@ -2394,6 +2657,7 @@ impl App {
                     PanelTarget::Shelf => What::Shelf,
                     PanelTarget::Settings => What::Settings(Page::General),
                     PanelTarget::SettingsModules => What::Settings(Page::Modules),
+                    PanelTarget::SettingsWidgets => What::Settings(Page::Widgets),
                     PanelTarget::SettingsSuite => What::Settings(Page::Suite),
                     PanelTarget::SettingsAi => What::Settings(Page::Ai),
                     PanelTarget::AiLimits => What::Widget(Island::Ai),
@@ -2412,6 +2676,8 @@ impl App {
             ShellCmd::StartColorPicker => self.act(Act::ColorPicker, kb),
             ShellCmd::StartSnip => self.start_snip(120),
             ShellCmd::StartOcr => self.start_ocr(120),
+            ShellCmd::StartRecord(fmt) => self.start_record(120, fmt),
+            ShellCmd::StopRecord => crate::recorder::stop(),
             ShellCmd::ToggleDropShelf => self.act(Act::Toggle(What::Shelf), kb),
             ShellCmd::ToggleStayOnTop => self.toggle_stay_on_top(),
             ShellCmd::InstallCompanion(id) => self.act(Act::InstallCompanion(id), kb),
@@ -2444,6 +2710,9 @@ impl App {
             ShellCmd::SetTint(v) => {
                 let v = v.clamp(0.30, 0.95);
                 self.set(move |c| c.look.tint = v);
+            }
+            ShellCmd::SetMaterial(m) => {
+                self.set(move |c| c.look.material = m);
             }
             ShellCmd::RefreshScreens => {
                 let _ = self.to.light.send(power::Cmd::Refresh);
@@ -2503,6 +2772,8 @@ impl App {
             ShellCmd::StashPin(id) => self.act(Act::StashPin(id), kb),
             ShellCmd::StashDelete(id) => self.act(Act::StashDelete(id), kb),
             ShellCmd::StashClear => self.act(Act::StashClear, kb),
+            ShellCmd::EditStashText(id) => self.edit_text(id),
+            ShellCmd::OpenTextPad(text) => self.open_text_pad(text.unwrap_or_default()),
             ShellCmd::CopyCode => self.act(Act::CopyCode, kb),
             ShellCmd::Notify { title, body } => self.say(&title, &body),
             ShellCmd::Shutdown => self.quit(),
@@ -2538,4 +2809,71 @@ pub fn start(
         RoUninitialize();
     }
     res
+}
+
+/// Detect newly connected Bluetooth devices and low-battery drops (`<= 15%`) for Dynamic Island toasts.
+fn bluetooth_alerts(
+    prev: &HashMap<String, (bool, Option<u8>)>,
+    cur: &[os::net::Bluetooth],
+    low_warned: &mut std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for d in cur {
+        let was_connected = prev.get(&d.name).is_some_and(|(c, _)| *c);
+        if d.connected && !was_connected {
+            let body = match d.battery {
+                Some(b) => format!("Bluetooth · {b}% battery"),
+                None => "Bluetooth device connected".into(),
+            };
+            out.push((format!("{} connected", d.name), body));
+            if d.battery.is_some_and(|b| b <= 15) {
+                low_warned.insert(d.name.clone());
+            }
+        } else if d.connected {
+            if let Some(b) = d.battery {
+                if b <= 15 {
+                    if low_warned.insert(d.name.clone()) {
+                        out.push((format!("{} low battery", d.name), format!("{b}% remaining")));
+                    }
+                } else if b >= 20 {
+                    low_warned.remove(&d.name);
+                }
+            }
+        } else {
+            low_warned.remove(&d.name);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod bt_tests {
+    use super::*;
+    use smooth_platform::net::Bluetooth;
+
+    #[test]
+    fn bluetooth_connect_and_low_battery_fire_once() {
+        let mut prev = HashMap::new();
+        prev.insert("DualSense".into(), (false, None));
+        prev.insert("AirPods".into(), (true, Some(40)));
+        let mut low = std::collections::HashSet::new();
+
+        let cur = vec![
+            Bluetooth { name: "DualSense".into(), connected: true, battery: Some(85) },
+            Bluetooth { name: "AirPods".into(), connected: true, battery: Some(12) },
+        ];
+        let alerts = bluetooth_alerts(&prev, &cur, &mut low);
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0], ("DualSense connected".into(), "Bluetooth · 85% battery".into()));
+        assert_eq!(alerts[1], ("AirPods low battery".into(), "12% remaining".into()));
+
+        // Next poll with identical state produces no repeat toasts.
+        let prev2: HashMap<_, _> = cur.iter().map(|d| (d.name.clone(), (d.connected, d.battery))).collect();
+        assert!(bluetooth_alerts(&prev2, &cur, &mut low).is_empty());
+
+        // Recharging above 20% resets low-battery latch.
+        let charged = vec![Bluetooth { name: "AirPods".into(), connected: true, battery: Some(50) }];
+        assert!(bluetooth_alerts(&prev2, &charged, &mut low).is_empty());
+        assert!(!low.contains("AirPods"));
+    }
 }

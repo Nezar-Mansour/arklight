@@ -17,6 +17,7 @@ smooth-motion.workspace = true
 smooth-compose.workspace = true
 smooth-platform.workspace = true
 serde_json.workspace = true
+gif = "0.14"
 windows.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true

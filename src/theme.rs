@@ -38,9 +38,9 @@ pub(crate) fn glass_stops(pal: &smooth_shell::ShellPalette, custom_opacity: Opti
     }
 }
 
-/// Match `glass`, `opacity`, `fade`, or `transparent` queries for live transparency tuning.
+/// Match `glass`, `material`, `opacity`, `fade`, or `transparent` queries for live surface tuning.
 pub(crate) fn glass_query(lower: &str) -> Option<&str> {
-    ["transparency", "transparent", "opacity", "glass", "fade"]
+    ["transparency", "transparent", "opacity", "material", "glass", "fade"]
         .iter()
         .find_map(|p| lower.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with(' ')))
 }
@@ -67,6 +67,33 @@ pub(crate) fn glass_entries(rest: &str, prefs: &extras::LauncherPrefs, snap: &sm
         ("Deep Smoked (78%)", Some(0.78), "Dark smoked glass"),
         ("Auto (Match Smooth Bar Tint)", None, "Follows Smooth's Glass tint slider automatically"),
     ];
+    for (name, mat, desc) in [
+        ("Material: Liquid Glass", smooth_shell::SurfaceMaterial::LiquidGlass, "Live frosted glass blur with specular rim"),
+        ("Material: Matte Frost", smooth_shell::SurfaceMaterial::Matte, "Softened high-opacity matte glass"),
+        ("Material: OLED Pure Black", smooth_shell::SurfaceMaterial::Oled, "True #000000 OLED surface with crisp edge"),
+        ("Material: Crisp Pixel", smooth_shell::SurfaceMaterial::CrispPixel, "High-contrast solid glass with sharp corners"),
+    ] {
+        if rest.is_empty() || name.to_lowercase().contains(rest) || desc.to_lowercase().contains(rest) {
+            let active = snap.material == mat;
+            out.push(Entry {
+                label: name.into(),
+                detail: if active { format!("Active · {desc}") } else { desc.to_string() }.into(),
+                target: Target::ShellCmd {
+                    cmd: smooth_shell::ShellCmd::SetMaterial(mat),
+                    toast_msg: Some(format!("Switched to {name}")),
+                    keep_open: true,
+                },
+            });
+        }
+    }
+    if rest.is_empty() || "day night schedule auto light dark".contains(rest) {
+        let on = snap.day_night_schedule;
+        out.push(Entry {
+            label: format!("{}Auto Day / Night Theme Schedule", if on { "[ON] " } else { "[OFF] " }).into(),
+            detail: "Switches Light/Dark automatically at configured sunrise & sunset hours".into(),
+            target: Target::ShellModule { key: smooth_shell::ModuleKey::DayNightSchedule, enabled: on },
+        });
+    }
     for (name, val, desc) in presets {
         let is_active = match (active_custom, val) {
             (None, None) => true,

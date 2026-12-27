@@ -41,6 +41,10 @@ choice!(
     Seat { Bar, Panel, Hidden }
 );
 choice!(Glass { Live, Wallpaper, Solid });
+choice!(
+    /// Surface material aesthetic for the bar, panels, and floating windows.
+    Material { LiquidGlass, Matte, Oled, CrispPixel }
+);
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -125,6 +129,7 @@ impl Island {
 #[serde(default)]
 pub struct Config {
     pub modules: Modules,
+    pub widgets: Widgets,
     pub general: General,
     pub look: Look,
     pub bar: Bar,
@@ -162,6 +167,8 @@ pub struct Modules {
     pub downloads_flyin: bool,
     /// Show live synced song lyrics (LRCLIB) in the Home media card and Media Pill.
     pub live_lyrics: bool,
+    /// Show Dynamic Island Pill toast when Bluetooth headphones/controllers connect or drop ≤15% battery.
+    pub bluetooth_pill: bool,
     /// Enable the floating Dropover-style Drop Shelf (`Win+Shift+D`) for batching drags.
     pub drop_shelf: bool,
     /// Route the Windows key & Start button to Arklight's Raycast-style GPUI launcher.
@@ -170,6 +177,20 @@ pub struct Modules {
     pub muse_pill: bool,
     /// Loopback base URL for Pyroclast / Muse Glimmer telemetry.
     pub muse_url: String,
+}
+
+/// Optional draggable Liquid Glass desktop widgets (Clock, Media, Vitals, AI Quotas).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Widgets {
+    pub clock: bool,
+    pub media: bool,
+    pub vitals: bool,
+    pub ai: bool,
+    /// When true, widgets stay always-on-top; when false, they rest cleanly on the desktop.
+    pub pin_on_top: bool,
+    /// Saved top-left `(x, y)` coordinates per widget id (`clock`, `media`, `vitals`, `ai`).
+    pub positions: BTreeMap<String, (i32, i32)>,
 }
 
 impl Default for Modules {
@@ -185,6 +206,7 @@ impl Default for Modules {
             replace_printscreen: true,
             downloads_flyin: true,
             live_lyrics: true,
+            bluetooth_pill: true,
             drop_shelf: true,
             start_uses_arklight: true,
             muse_pill: true,
@@ -217,6 +239,11 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
+    pub material: Material,
+    /// Automatically switch Light/Dark based on local time (`day_hour`..`night_hour`).
+    pub schedule: bool,
+    pub day_hour: u8,
+    pub night_hour: u8,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
@@ -342,6 +369,10 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
+            material: Material::LiquidGlass,
+            schedule: false,
+            day_hour: 7,
+            night_hour: 19,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),
@@ -350,6 +381,20 @@ impl Default for Look {
             marquee: true,
             album_colour: true,
         }
+    }
+}
+
+/// True when the local time `local_now` (seconds since epoch in local zone) falls in the dark window.
+pub fn scheduled_dark(local_now: i64, day_hour: u8, night_hour: u8) -> bool {
+    let hour = (crate::date::minutes(local_now) / 60).rem_euclid(24) as u8;
+    let day = day_hour.min(23);
+    let night = night_hour.min(23);
+    if day < night {
+        !(day..night).contains(&hour)
+    } else if day > night {
+        (night..day).contains(&hour)
+    } else {
+        true
     }
 }
 impl Default for Bar {
@@ -437,6 +482,7 @@ impl Config {
         }
         let mut c = Config {
             modules: section(&t, "modules"),
+            widgets: section(&t, "widgets"),
             general: section(&t, "general"),
             look: section(&t, "look"),
             bar: section(&t, "bar"),
@@ -470,6 +516,8 @@ impl Config {
         }
         self.general.replace_taskbar = self.modules.replace_taskbar;
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.look.day_hour = self.look.day_hour.min(23);
+        self.look.night_hour = self.look.night_hour.min(23);
         if !self.look.accent.is_empty() && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
@@ -539,5 +587,14 @@ mod tests {
         assert!(!parsed.modules.bar);
         assert!(!parsed.modules.replace_taskbar && !parsed.general.replace_taskbar);
         assert_eq!(parsed.modules.muse_url, "http://127.0.0.1:11437", "non-loopback muse_url is rejected");
+    }
+    #[test]
+    fn day_night_schedule_switches_at_configured_hours() {
+        let at_hour = |h: i64| h * 3600;
+        assert!(scheduled_dark(at_hour(6), 7, 19));
+        assert!(!scheduled_dark(at_hour(7), 7, 19));
+        assert!(!scheduled_dark(at_hour(18), 7, 19));
+        assert!(scheduled_dark(at_hour(19), 7, 19));
+        assert!(scheduled_dark(at_hour(23), 7, 19));
     }
 }

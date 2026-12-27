@@ -122,6 +122,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
     match i {
         Island::Pill => Some(match st.pill() {
+            Pill::Recording => ("Stop recording".into(), Act::RecordStop),
             Pill::Toast => {
                 let t = st.toast.as_ref()?;
                 (
@@ -860,6 +861,33 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
+        Pill::Recording => {
+            let Some(rec) = &st.recording else { return };
+            let paused = rec.is_paused();
+            let secs = rec.elapsed_secs();
+            let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
+            f.gap(12.0);
+            f.add(10.0, |ui, r| {
+                ui.p.circle(r.cx(), r.cy(), 4.5, if paused { c.warn } else { c.bad });
+            });
+            f.gap(8.0);
+            f.sized(&clock, "88:88", 14.5, 600, c.text);
+            f.gap(6.0);
+            f.text(if paused { "Paused" } else { rec.format }, 12.0, 600, if paused { c.warn } else { c.dim });
+            f.gap(8.0);
+            f.add(30.0, |ui, r| {
+                let b = r.center(28.0, 28.0);
+                ui.icon_button(b, if paused { g::PLAY } else { g::PAUSE }, if paused { "Resume" } else { "Pause" }, Act::RecordPause);
+            });
+            f.gap(2.0);
+            f.add(30.0, |ui, r| {
+                let b = r.center(28.0, 28.0);
+                ui.p.circle(b.cx(), b.cy(), 13.0, c.bad.alpha(0.22));
+                ui.p.icon(g::STOP, b, 12.0, c.bad);
+                ui.spot(b, "Stop recording", 13.0, Act::RecordStop);
+            });
+            f.gap(8.0);
+        }
         Pill::Idle => {
             f.gap(18.0);
             f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));

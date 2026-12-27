@@ -89,9 +89,12 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             let auto_hide = st.cfg.bar.hide == Hide::Always;
             vec![
                 i(g::APPS, "Arklight Modules", Act::Open(What::Settings(Page::Modules))),
+                i(g::WINDOW, "Desktop Widgets", Act::Open(What::Settings(Page::Widgets))),
                 i(g::DOWNLOAD, "Rust Companion Suite", Act::Open(What::Settings(Page::Suite))),
                 i(g::CODE, "AI Quick Chat (AGY · Claude · Codex)", Act::Open(What::Widget(smooth_core::config::Island::AiChat))),
                 i(g::STASH, "Drop Shelf (Win+Shift+D)", Act::Toggle(What::Shelf)),
+                i(g::EDIT, "Floating Text Pad", Act::OpenTextPad(String::new())),
+                i(g::CAMERA, "Record Region (Win+Shift+R)", Act::RecordStart),
                 i(
                     g::HIDE,
                     if auto_hide { "Keep bar always visible" } else { "Auto-hide bar (hover at edge)" },
@@ -134,7 +137,12 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
                     }
                 }
-                StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
+                StashKind::Text(_) => {
+                    v.push(i(g::EDIT, "Edit in Floating Pad", Act::EditText(*id)));
+                    if let Some(l) = x.link() {
+                        v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
+                    }
+                }
                 StashKind::Image(p) => {
                     v.extend([
                         i(g::WINDOW, tr("Open"), Act::Url(p.clone())),

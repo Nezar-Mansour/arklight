@@ -60,6 +60,8 @@ pub enum SnipMode {
     Normal,
     /// Instant offline WinRT OCR mode: drag or click a window to extract text straight to clipboard.
     Ocr,
+    /// Region MP4 / GIF screen recorder: drag or click a window to start recording immediately.
+    Record(crate::recorder::Format),
 }
 
 /// Optional studio gradient & rounded-shadow mockup frame baked onto exported screenshots.
@@ -137,6 +139,7 @@ enum Btn {
     Ocr,
     Beautify,
     Pin,
+    Record,
     SaveAs,
     Cancel,
     Copy,
@@ -173,6 +176,7 @@ enum Outcome {
     Copy,
     Ocr,
     Pin,
+    Record,
     SaveTo { path: PathBuf, open_in_arke: bool },
 }
 
@@ -754,7 +758,7 @@ impl SnipState {
         let tools_w = tools.len() as f32 * btn_s + (tools.len() - 1) as f32 * gap;
         let swatches_w = SWATCHES.len() as f32 * swatch_s + (SWATCHES.len() - 1) as f32 * swatch_gap;
         let edit_w = 3.0 * btn_s + 2.0 * gap; // Undo, Redo, Fullscreen
-        let pro_w = 3.0 * btn_s + 2.0 * gap; // OCR, Beautify, Pin
+        let pro_w = 4.0 * btn_s + 3.0 * gap; // OCR, Beautify, Pin, Record
         let actions_w = btn_s + gap + btn_s + gap + copy_w; // Save, Cancel, Copy
         let total_w = pad_x * 2.0 + tools_w + div_w + swatches_w + div_w + edit_w + div_w + pro_w + div_w + actions_w;
 
@@ -790,7 +794,7 @@ impl SnipState {
         }
         cur -= gap;
         cur += div_w;
-        for b in [Btn::Ocr, Btn::Beautify, Btn::Pin] {
+        for b in [Btn::Ocr, Btn::Beautify, Btn::Pin, Btn::Record] {
             spots.push(BtnSpot { r: rect(cur, cy - btn_s / 2.0, btn_s, btn_s), btn: b });
             cur += btn_s + gap;
         }
@@ -820,6 +824,7 @@ impl SnipState {
             Btn::Ocr => self.outcome = Some(Outcome::Ocr),
             Btn::Beautify => self.beautify = self.beautify.next(),
             Btn::Pin => self.outcome = Some(Outcome::Pin),
+            Btn::Record => self.outcome = Some(Outcome::Record),
             Btn::SaveAs => self.open_save_dialog(initial_save_folders(), os::util::arke_exe().is_some()),
             Btn::Cancel => self.outcome = Some(Outcome::Cancel),
             Btn::Copy => self.outcome = Some(Outcome::Copy),
@@ -981,8 +986,10 @@ impl SnipState {
                 if let Some(w) = self.hover_win {
                     self.sel = Some(self.clamp_rect(w));
                     self.hover_win = None;
-                    if self.mode == SnipMode::Ocr {
-                        self.outcome = Some(Outcome::Ocr);
+                    match self.mode {
+                        SnipMode::Ocr => self.outcome = Some(Outcome::Ocr),
+                        SnipMode::Record(_) => self.outcome = Some(Outcome::Record),
+                        SnipMode::Normal => {}
                     }
                 }
             }
@@ -990,8 +997,10 @@ impl SnipState {
                 let r = self.clamp_rect(rect_from_points(x0, y0, fx, fy));
                 if r.w >= MIN_SEL && r.h >= MIN_SEL {
                     self.sel = Some(r);
-                    if self.mode == SnipMode::Ocr {
-                        self.outcome = Some(Outcome::Ocr);
+                    match self.mode {
+                        SnipMode::Ocr => self.outcome = Some(Outcome::Ocr),
+                        SnipMode::Record(_) => self.outcome = Some(Outcome::Record),
+                        SnipMode::Normal => {}
                     }
                 } else {
                     self.sel = None;
@@ -1978,10 +1987,11 @@ impl Renderer {
                     self.rt.DrawLine(v2(st.cursor.0, mon.r.y), v2(st.cursor.0, mon.r.bottom()), &g, 1.0, None);
                     self.rt.DrawLine(v2(mon.r.x, st.cursor.1), v2(mon.r.right(), st.cursor.1), &g, 1.0, None);
                 }
-                let hint = if st.mode == SnipMode::Ocr {
-                    "Drag over any text to extract (OCR)  ·  Click a window  ·  Esc Cancel"
-                } else {
-                    "Click a window or drag to capture  ·  F Full screen  ·  T OCR  ·  Esc Cancel"
+                let hint = match st.mode {
+                    SnipMode::Ocr => "Drag over any text to extract (OCR)  ·  Click a window  ·  Esc Cancel",
+                    SnipMode::Record(crate::recorder::Format::Gif) => "Drag a region or click a window to record Animated GIF  ·  Esc Cancel",
+                    SnipMode::Record(_) => "Drag a region or click a window to record MP4 / GIF  ·  Esc Cancel",
+                    SnipMode::Normal => "Click a window or drag to capture  ·  F Full screen  ·  T OCR  ·  Esc Cancel",
                 };
                 let hw = (470.0 * sc).min(mon.r.w - 32.0 * sc);
                 let hh = 36.0 * sc;
@@ -1997,7 +2007,7 @@ impl Renderer {
 
                 // Subtle vertical dividers between groups.
                 if let Some(db) = self.brush(pal.line) {
-                    for idx in [5usize, 11, 14, 17] {
+                    for idx in [5usize, 11, 14, 18] {
                         if let (Some(a), Some(b)) = (spots.get(idx), spots.get(idx + 1)) {
                             let dx = (a.r.right() + b.r.x) / 2.0;
                             self.rt.DrawLine(v2(dx, bar.y + 10.0 * sc), v2(dx, bar.bottom() - 10.0 * sc), &db, 1.0, None);
@@ -2053,7 +2063,7 @@ impl Renderer {
                                 }
                             }
                         }
-                        Btn::Undo | Btn::Redo | Btn::Fullscreen | Btn::Ocr | Btn::Beautify | Btn::Pin | Btn::SaveAs | Btn::Cancel => {
+                        Btn::Undo | Btn::Redo | Btn::Fullscreen | Btn::Ocr | Btn::Beautify | Btn::Pin | Btn::Record | Btn::SaveAs | Btn::Cancel => {
                             let enabled = match spot.btn {
                                 Btn::Undo => !st.annotations.is_empty(),
                                 Btn::Redo => !st.redo.is_empty(),
@@ -2082,6 +2092,7 @@ impl Renderer {
                                 Btn::Ocr => "\u{E8C1}",
                                 Btn::Beautify => "\u{E734}",
                                 Btn::Pin => "\u{E718}",
+                                Btn::Record => "\u{E714}",
                                 Btn::SaveAs => "\u{E74E}",
                                 Btn::Cancel => "\u{E711}",
                                 _ => "",
@@ -2090,7 +2101,7 @@ impl Renderer {
                                 pal.on_accent
                             } else if !enabled {
                                 pal.faint
-                            } else if spot.btn == Btn::Cancel && hovered {
+                            } else if spot.btn == Btn::Record || (spot.btn == Btn::Cancel && hovered) {
                                 pal.bad
                             } else {
                                 pal.text
@@ -2467,6 +2478,21 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
     }
     let Some(sel) = sess.st.sel else { return Ok(()) };
 
+    if outcome == Outcome::Record {
+        let screen_rect = (
+            cap.vx + sel.x.round() as i32,
+            cap.vy + sel.y.round() as i32,
+            sel.w.round() as i32,
+            sel.h.round() as i32,
+        );
+        let fmt = match sess.st.mode {
+            SnipMode::Record(f) => f,
+            _ => crate::recorder::Format::Auto,
+        };
+        crate::recorder::start(screen_rect, link, fmt);
+        return Ok(());
+    }
+
     let raw_baked = bake_crop(&cap.desktop, sel, &sess.st.annotations);
     if outcome == Outcome::Ocr {
         let link = link.clone();
@@ -2521,7 +2547,7 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
                 link.send(Msg::Snipped { path: Some(path_str), saved_as: true });
             }
         }
-        Outcome::Cancel | Outcome::Ocr => {}
+        Outcome::Cancel | Outcome::Ocr | Outcome::Record => {}
     }
     Ok(())
 }
