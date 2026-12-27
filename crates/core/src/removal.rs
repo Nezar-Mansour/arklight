@@ -28,6 +28,14 @@ pub enum Remove {
     /// It has none that is known for sure. The list of Windows has to do.
     List,
 }
+impl Remove {
+    /// The folder that is this app's alone, ending in `\`.
+    pub fn folder(&self) -> Option<String> {
+        let Remove::Entry(e) = self else { return None };
+        let place = path(&e.place);
+        (!shared(&place)).then(|| place + "\\")
+    }
+}
 
 fn path(s: &str) -> String {
     s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()

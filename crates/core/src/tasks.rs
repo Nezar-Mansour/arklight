@@ -117,7 +117,7 @@ impl Resting {
     }
 }
 
-/// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
+/// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`, or its folder, ending in `\`.
 pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     if !aumid.is_empty() {
@@ -153,6 +153,8 @@ pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize>
             own.len() > 2 && name.starts_with(own) && dir.len() > d.len() && dir.starts_with(&d)
         })
     })
+    // Games that a shared launcher starts are known by their folder only.
+    .or_else(|| apps.iter().position(|a| a.1.ends_with('\\') && dir.starts_with(&a.1.to_lowercase())))
 }
 
 /// Something pinned to the Windows taskbar.
@@ -239,6 +241,15 @@ mod tests {
         assert_eq!(good, s(&["Edge", "Steam", "Vpn", "Gone", r"C:\other.exe", r"D:\only.exe"]));
         assert_eq!(mend(&good, &shortcuts, &apps), good);
         assert_eq!(mend(&pins, &shortcuts, &[]), pins, "before the apps are known");
+    }
+    #[test]
+    fn a_game_started_by_a_launcher_goes_by_its_folder() {
+        let apps = [("Riot", r"C:\Riot\Client\Services.exe"), ("League", r"c:\riot\league\")];
+        let ux = r"C:\Riot\League\LeagueClientUx.exe";
+        assert_eq!(match_app(r"c:\riot\league\leagueclient.exe", ux, &apps), Some(1));
+        assert_eq!(match_app("", r"C:\Riot\League\Game\League.exe", &apps), Some(1));
+        assert_eq!(match_app("", r"C:\Riot\League2\other.exe", &apps), None);
+        assert_eq!(mend(&s(&[ux]), &[], &apps), s(&["League"]), "a pinned window helper cannot be started");
     }
     #[test]
     fn profiles_of_a_browser_stay_apart() {

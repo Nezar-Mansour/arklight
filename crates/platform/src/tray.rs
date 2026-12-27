@@ -159,6 +159,18 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(out as isize)
 }
 
+/// Programs look on this window for Explorer's list of apps, to put their windows on the taskbar or take them off.
+/// Without it a window that was hidden once stays marked as hidden for good.
+fn share_apps(h: HWND) {
+    const LIST: PCWSTR = w!("TaskbandHWND");
+    unsafe {
+        let Some(list) = explorer().map(|e| GetPropW(e, LIST)).filter(|l| !l.is_invalid()) else { return };
+        if GetPropW(h, LIST) != list {
+            let _ = SetPropW(h, LIST, Some(list));
+        }
+    }
+}
+
 const RAISE: usize = 1;
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -195,6 +207,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 ok
             }
             WM_TIMER => {
+                // Explorer may start after us, or again.
+                share_apps(h);
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -215,6 +229,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = RemovePropW(h, w!("TaskbandHWND"));
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -236,6 +251,7 @@ pub fn start(post: Post<Event>) {
         RegisterClassW(&wc);
         HOST.set(Some(Host { icons: vec![], post }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
+        share_apps(h);
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
         // Programs running as administrator are allowed to talk to us, and so are the ones below.

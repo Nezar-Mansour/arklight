@@ -22,7 +22,7 @@ pub struct App {
     /// The name Windows knows it by, valid under `shell:AppsFolder`; a `steam:` link for games.
     pub id: String,
     pub name: String,
-    /// The program behind the shortcut, if there is one.
+    /// The program behind the shortcut. If that is a launcher others use too, the folder of the app, ending in `\`.
     pub target: String,
     /// The folder of a package or a game.
     pub place: String,
@@ -101,6 +101,9 @@ pub fn installed() -> Vec<App> {
             _ if own => Remove::List,
             _ => Remove::No,
         };
+        if a.target.is_empty() {
+            a.target = a.remove.folder().unwrap_or_default();
+        }
     }
     v
 }
