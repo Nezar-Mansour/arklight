@@ -172,6 +172,7 @@ dependencies = [
 name = "arklight"
 version = "1.0.2"
 dependencies = [
+ "async-channel",
  "emojis",
  "fasteval",
  "global-hotkey",

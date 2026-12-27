@@ -53,11 +53,12 @@ features = [
 
 [package]
 name = "arklight"
-version = "1.0.2"
+version.workspace = true
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+async-channel = "2.5"
 emojis = "0.9.1"
 fasteval = "0.2.4"
 global-hotkey = "0.11.0"
@@ -73,6 +74,11 @@ smooth-platform = { workspace = true }
 smooth-shell = { workspace = true }
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 windows = { workspace = true }
+
+# `panic` has to stay "unwind": the shell catches its own panics to give the Windows taskbar back.
+[profile.release]
+lto = "fat"
+codegen-units = 1
 
 [build-dependencies]
 winresource = "0.1.34"

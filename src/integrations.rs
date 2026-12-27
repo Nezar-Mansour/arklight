@@ -15,8 +15,16 @@ use crate::{Entry, Target};
 fn llm_url() -> String {
     std::env::var("ARKLIGHT_LLM_URL").unwrap_or_else(|_| "http://127.0.0.1:11437".into())
 }
+/// The model to ask for: ARKLIGHT_LLM_MODEL, or else the first one the server lists.
 fn llm_model() -> String {
-    std::env::var("ARKLIGHT_LLM_MODEL").unwrap_or_else(|_| "Muse-Glimmer-1.5-30B-Heretic-Q4_K".into())
+    std::env::var("ARKLIGHT_LLM_MODEL").ok().or_else(listed_model).unwrap_or_else(|| "default".into())
+}
+fn listed_model() -> Option<String> {
+    let resp = ureq::get(&format!("{}/v1/models", llm_url())).timeout(std::time::Duration::from_secs(3)).call().ok()?;
+    first_model(&resp.into_json().ok()?)
+}
+fn first_model(list: &Value) -> Option<String> {
+    list["data"][0]["id"].as_str().map(str::to_string)
 }
 const PHONEBOX: &str = "http://127.0.0.1:8765/api";
 /// Optional on/off and game-mode scripts for the LLM; the commands only show when this folder exists.
@@ -99,10 +107,11 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
     if game_mode_on() {
         return fail("Your local LLM is off because game mode is on. Type `llm on` to start it, then ask again.");
     }
+    let model = llm_model();
     for _round in 0..6 {
         let messages = chat.lock().unwrap().history.clone();
         let body = json!({
-            "model": llm_model(),
+            "model": model,
             "stream": true,
             "max_tokens": 2000,
             "messages": messages,
@@ -142,15 +151,14 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
                     }
                 });
             }
-            if let Some(piece) = delta["content"].as_str() {
-                if !piece.is_empty() {
+            if let Some(piece) = delta["content"].as_str()
+                && !piece.is_empty() {
                     text.push_str(piece);
                     set(&|t| {
                         t.answer.push_str(piece);
                         t.status = None;
                     });
                 }
-            }
             for c in delta["tool_calls"].as_array().into_iter().flatten() {
                 set(&|t| {
                     if t.status.as_deref() == Some("Thinking…") {
@@ -218,10 +226,7 @@ pub fn ask(question: String, chat: Arc<Mutex<Chat>>) {
 
 /// Today as YYYY-MM-DD (civil-from-days, Howard Hinnant), to avoid a date crate.
 fn today() -> String {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86400)
-        .unwrap_or(0) as i64;
+    let days = smooth_platform::util::now() / 86400;
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -434,7 +439,19 @@ pub struct GameInfo {
 
 /// Installed Steam games, with the small icon Steam keeps in its library cache.
 pub fn steam_games() -> Vec<Entry> {
-    let steam = PathBuf::from(r"C:\Program Files (x86)\Steam");
+    steam_games_in(&steam_dir())
+}
+
+/// Where Steam says it is, or else its usual place.
+fn steam_dir() -> PathBuf {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    smooth_platform::util::reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+        .map(|p| PathBuf::from(p.replace('/', "\\")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam"))
+}
+
+fn steam_games_in(steam: &Path) -> Vec<Entry> {
     let vdf = std::fs::read_to_string(steam.join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
     let mut libraries = vdf_values(&vdf, "path");
     if libraries.is_empty() {
@@ -458,7 +475,7 @@ pub fn steam_games() -> Vec<Entry> {
                 .pop()
                 .map(|d| Path::new(&lib).join("steamapps").join("common").join(d))
                 .filter(|p| p.exists());
-            let icon = steam_icon(&steam, &id);
+            let icon = steam_icon(steam, &id);
             games.push(entry(
                 title,
                 "Steam",
@@ -482,9 +499,7 @@ fn steam_icon(steam: &Path, id: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|f| f.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "jpg"))
-        .filter(|p| p.file_stem().is_some_and(|s| s.len() == 40))
-        .next()
+        .filter(|p| p.extension().is_some_and(|e| e == "jpg")).find(|p| p.file_stem().is_some_and(|s| s.len() == 40))
 }
 
 /// The quoted values of `key` in a Valve KeyValues (.vdf/.acf) file.
@@ -499,7 +514,8 @@ fn vdf_values(text: &str, key: &str) -> Vec<String> {
 }
 
 pub fn epic_games() -> Vec<Entry> {
-    let Ok(dir) = std::fs::read_dir(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests") else { return Vec::new() };
+    let data = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let Ok(dir) = std::fs::read_dir(data.join(r"Epic\EpicGamesLauncher\Data\Manifests")) else { return Vec::new() };
     dir.flatten()
         .filter(|f| f.path().extension().is_some_and(|e| e == "item"))
         .filter_map(|f| {
@@ -652,17 +668,37 @@ mod tests {
     #[test]
     fn maps_phonebox_shortcuts_and_pages() {
         let config = json!({
-            "shortcuts": [{"id": "pl-radar", "label": "Release Radar"}, {"id": "terminal", "label": "Terminal"},
-                          {"id": "dmute", "label": "Discord mute"}],
+            "shortcuts": [{"id": "pl-morning", "label": "Morning mix"}, {"id": "terminal", "label": "Terminal"},
+                          {"id": "lamp", "label": "Desk lamp"}],
             "pages": [{"id": "music", "title": "Music"}]
         });
         let labels: Vec<String> = parse_phonebox(&config).iter().map(|e| e.label.to_string()).collect();
-        assert_eq!(labels, ["Spotify: Release Radar", "Discord mute", "Phone: Music page"]);
+        assert_eq!(labels, ["Spotify: Morning mix", "Desk lamp", "Phone: Music page"]);
     }
 
     #[test]
-    fn finds_steam_games_here() {
-        assert!(steam_games().iter().any(|g| g.label.as_ref() == "Balatro"));
+    fn finds_steam_games_but_not_tools() {
+        let root = std::env::temp_dir().join(format!("arklight_steam_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("steamapps");
+        std::fs::create_dir_all(apps.join(r"common\Example Game")).unwrap();
+        for (id, name) in [("10", "Example Game"), ("20", "Steamworks Common Redistributables")] {
+            let acf = format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"name\"\t\t\"{name}\"\n\t\"installdir\"\t\t\"{name}\"\n}}\n");
+            std::fs::write(apps.join(format!("appmanifest_{id}.acf")), acf).unwrap();
+        }
+        let games = steam_games_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(games.iter().map(|g| g.label.as_ref()).collect::<Vec<_>>(), ["Example Game"]);
+        let Target::Game(ref game) = games[0].target else { panic!("expected a game") };
+        assert_eq!(game.launch_url, "steam://rungameid/10");
+        assert_eq!(game.install_dir.as_deref(), Some(apps.join(r"common\Example Game").as_path()));
+    }
+
+    #[test]
+    fn takes_the_first_model_the_server_lists() {
+        assert_eq!(first_model(&json!({"data": [{"id": "small"}, {"id": "large"}]})).as_deref(), Some("small"));
+        assert_eq!(first_model(&json!({"data": []})), None);
     }
 
     #[test]
@@ -762,7 +798,7 @@ mod live {
     #[test]
     #[ignore]
     fn searches_and_reads_the_web() {
-        for q in ["rust programming language latest release", "weather cairo today", "poe2 patch notes"] {
+        for q in ["rust programming language latest release", "weather london today", "windows 11 release notes"] {
             let r = super::web_search(q);
             assert!(r.lines().count() >= 6, "{q}: {r}");
         }
@@ -786,11 +822,9 @@ pub fn argus_exe() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-/// Launch the Argus GUI window if installed.
-pub fn open_argus() {
-    if let Some(exe) = argus_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+/// Launch the Argus GUI window.
+pub fn open_argus() -> std::io::Result<()> {
+    std::process::Command::new(argus_exe().ok_or(std::io::ErrorKind::NotFound)?).spawn().map(drop)
 }
 
 /// Send one or more read-only tool calls to Argus over a single MCP process, with a 4-second deadline.
@@ -840,11 +874,10 @@ pub fn argus_batch(calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>
     let (tx, rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if tx.send(v).is_err() {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err() {
                     break;
                 }
-            }
         }
     });
 
@@ -857,11 +890,10 @@ pub fn argus_batch(calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>
         };
         match rx.recv_timeout(remaining) {
             Ok(v) => {
-                if let Some(id) = v["id"].as_u64() {
-                    if id >= 2 && id < 2 + expected as u64 {
+                if let Some(id) = v["id"].as_u64()
+                    && id >= 2 && id < 2 + expected as u64 {
                         replies.insert(id, v);
                     }
-                }
             }
             Err(_) => break,
         }
@@ -1024,21 +1056,7 @@ fn parse_processes(list: &Value, by_name: bool) -> Vec<Entry> {
 
 /// Fast in-process executable path lookup via Win32.
 pub fn process_exe_fast(pid: u32) -> Option<PathBuf> {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
-    };
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(handle);
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
-    }
+    smooth_platform::util::process_path(pid).filter(|_| pid != 0).map(PathBuf::from)
 }
 
 /// Where a process's program lives, for "Show in Arke".
@@ -1316,11 +1334,9 @@ pub fn rust_torrent_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Launch the rustTorrent GUI window if installed.
-pub fn open_rust_torrent() {
-    if let Some(exe) = rust_torrent_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+/// Launch the rustTorrent GUI window.
+pub fn open_rust_torrent() -> std::io::Result<()> {
+    std::process::Command::new(rust_torrent_exe().ok_or(std::io::ErrorKind::NotFound)?).spawn().map(drop)
 }
 
 /// rustTorrent / rtbit HTTP API base URL (default `http://127.0.0.1:3030`).

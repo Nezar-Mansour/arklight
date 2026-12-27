@@ -160,6 +160,7 @@ Uninstall = Odinstaluj
 Uninstall {}? = Odinstalować {}?
 Cancel = Anuluj
 Uninstalling {} = Odinstalowuję {}
+{} did not start = Nie udało się uruchomić: {}
 {} is uninstalled = Odinstalowano {}
 Result = Wynik
 Timer = Minutnik

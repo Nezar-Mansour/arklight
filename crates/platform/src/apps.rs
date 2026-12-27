@@ -300,20 +300,24 @@ fn steam_icon(app: &str, px: i32) -> Option<Pixels> {
     }
 }
 
-pub fn launch(id: &str, admin: bool) -> bool {
+/// Start an app by its id, its path, or the bare name of its program, as media sessions have it. See `util::aside`.
+pub fn launch(id: &str, admin: bool) -> Result<()> {
+    use crate::util::start;
     if id.starts_with("steam:") {
-        return crate::util::open(id);
+        return start(id, "", false);
     }
-    let direct = id.contains(":\\");
-    if admin && !direct {
+    let path = id.contains(":\\");
+    let app = format!("shell:AppsFolder\\{id}");
+    if admin && !path {
         // Only a real program can be started as administrator.
         let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
-        if !target.is_empty() {
-            return crate::util::run(&target, "", true);
-        }
-        return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
+        return start(if target.is_empty() { &app } else { &target }, "", true);
     }
-    crate::util::run(&if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") }, "", admin)
+    // The list of apps knows the arguments and the folder of a shortcut, a path alone does not.
+    let listed = || unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&app), None) }.is_ok();
+    let program = path || !id.contains('\\') && id.to_ascii_lowercase().ends_with(".exe");
+    let itself = admin || program && !listed();
+    start(if itself { id } else { &app }, "", admin)
 }
 
 /// What is pinned to the Windows taskbar, in its order.
@@ -539,6 +543,14 @@ mod tests {
         let cmd = format!("{}\\system32\\cmd.exe", std::env::var("SystemRoot").unwrap());
         let v = own_targets(vec![(a("Build prompt", &cmd), true), (a("Mail", r"C:\B\brave.exe"), true), (a("Brave", r"C:\B\brave.exe"), false), (a("Discord", r"C:\D\Update.exe"), true)]);
         assert_eq!(v.iter().map(|a| a.target.is_empty()).collect::<Vec<_>>(), [true, true, false, false]);
+    }
+    #[test]
+    fn an_app_that_is_gone_is_a_failure() {
+        for id in ["Arklight.Tests.NoSuchApp!App", "arklight-tests-no-such-program.exe", r"C:\no\such\program.exe"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::util::aside(move || launch(id, false), move |why| tx.send(why).unwrap());
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "{id}");
+        }
     }
     #[test]
     fn dir_watcher_hears_added_and_removed_shortcuts() {

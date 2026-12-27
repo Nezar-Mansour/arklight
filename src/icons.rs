@@ -1,8 +1,11 @@
 //! Real icons from the Windows shell: app icons, file-type icons, folder icons.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use gpui::RenderImage;
+use gpui::{App, Global, RenderImage, WeakEntity};
 use image::{Frame, RgbaImage};
 use windows::Win32::{
     Foundation::{HWND, SIZE},
@@ -10,16 +13,15 @@ use windows::Win32::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
         ReleaseDC,
     },
-    System::{
-        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
-        Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
-    },
+    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
     UI::{
         Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT},
         WindowsAndMessaging::GetWindowThreadProcessId,
     },
 };
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
+
+use crate::{Target, arke};
 
 /// The icon Windows shows for `parsing_name`: a path, or `shell:AppsFolder\<app id>`.
 /// Blocking (a few ms, more on a cold disk): call off the UI thread.
@@ -63,8 +65,8 @@ fn shell_image(parsing_name: &str, px: i32, flags: SIIGBF) -> Option<Arc<RenderI
             return None;
         }
         // Old-style icons come without alpha: treat them as opaque instead of invisible.
-        if bgra.chunks_exact(4).all(|p| p[3] == 0) {
-            bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        if bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         }
         // gpui's RenderImage holds BGRA bytes, which is what GetDIBits gave us.
         let img = RgbaImage::from_raw(w as u32, h as u32, bgra)?;
@@ -74,16 +76,75 @@ fn shell_image(parsing_name: &str, px: i32, flags: SIIGBF) -> Option<Arc<RenderI
 
 /// The program file behind a window, for its icon.
 pub fn window_exe(hwnd: isize) -> Option<String> {
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
-        let _ = windows::Win32::Foundation::CloseHandle(process);
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)) };
+    smooth_platform::util::process_path(pid)
+}
+
+/// Icons loaded so far, by shell parsing name, and the names already tried.
+#[derive(Default)]
+pub(crate) struct IconCache {
+    pub(crate) loaded: HashMap<String, Arc<RenderImage>>,
+    pub(crate) tried: HashSet<String>,
+}
+impl Global for IconCache {}
+
+pub(crate) const ICON_PX: i32 = 48;
+
+/// What to ask the shell for a row's icon, if it has a real one.
+pub(crate) fn icon_key(target: &Target) -> Option<String> {
+    match target {
+        Target::App(id) => Some(format!(r"shell:AppsFolder\{id}")),
+        Target::Open(path) | Target::Folder(path) => Some(path.display().to_string()),
+        Target::ArkeLocation(arke::ArkeLocation::Folder(path)) => Some(path.display().to_string()),
+        Target::ArkeLocation(arke::ArkeLocation::Archive { path, .. }) => Some(path.display().to_string()),
+        Target::Window(_, exe) if !exe.is_empty() => Some(exe.clone()),
+        Target::Process(p) => p.exe_path.as_ref().map(|e| e.display().to_string()),
+        Target::Game(g) => g
+            .icon
+            .as_ref()
+            .filter(|icon| icon.extension().is_some_and(|e| e == "exe"))
+            .map(|icon| icon.display().to_string()),
+        Target::StashItem(item) => match &item.kind {
+            smooth_shell::StashKind::Image(path) => Some(format!("thumb:{path}")),
+            smooth_shell::StashKind::Files(files) => files.first().cloned(),
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+/// Load icons in the background and redraw `view` as they arrive.
+pub(crate) fn load_icons<V: 'static>(keys: Vec<String>, view: WeakEntity<V>, cx: &mut App) {
+    if keys.is_empty() {
+        return;
+    }
+    cx.global_mut::<IconCache>().tried.extend(keys.iter().cloned());
+    cx.spawn(async move |cx| {
+        for chunk in keys.chunks(24) {
+            let chunk = chunk.to_vec();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    chunk
+                        .into_iter()
+                        .filter_map(|k| {
+                            let image = match k.strip_prefix("thumb:") {
+                                Some(path) => thumbnail(path, 320),
+                                None => load(&k, ICON_PX),
+                            };
+                            Some((k, image?))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            cx.update(|cx| {
+                cx.global_mut::<IconCache>().loaded.extend(loaded);
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

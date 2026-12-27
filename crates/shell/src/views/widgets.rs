@@ -341,7 +341,7 @@ fn muse_card(ui: &mut Ui, r: Rect) {
     ui.text("Muse Glimmer (:11437)", h, 14.0, 600, c.text);
     q.cut_top(4.0);
     let engine = if !m.backend.is_empty() && !m.mode.is_empty() {
-        format!("{} · {} · {}", m.backend, m.mode, if m.model.is_empty() { "Muse-Glimmer-1.5-30B" } else { &m.model })
+        format!("{} · {} · {}", m.backend, m.mode, if m.model.is_empty() { "unknown model" } else { &m.model })
     } else if !m.model.is_empty() {
         m.model.clone()
     } else if m.game_mode {
@@ -364,7 +364,7 @@ fn muse_card(ui: &mut Ui, r: Rect) {
         parts.push(format!("{} tools", m.tool_calls));
     }
     let stats_line = if parts.is_empty() {
-        if m.online { "Idle · OpenCode ready".into() } else { "Start Inkling router or Pyroclast".into() }
+        if m.online { "Idle · ready".into() } else { "Start your local AI server".into() }
     } else {
         parts.join("  ·  ")
     };

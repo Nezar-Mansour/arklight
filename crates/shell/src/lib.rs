@@ -1,7 +1,6 @@
 //! Arklight Shell — Smooth's native DirectComposition floating glass bar, Dynamic Island pill,
 //! Home panel, Quick Settings, Rich Clipboard, Screenshot fly-in, and Live Alt+Tab switcher,
 //! embedded inside Arklight (GPL-3.0, derived from fursonek/smooth).
-#![allow(dead_code)]
 
 mod acts;
 mod app;
@@ -33,12 +32,14 @@ pub use smooth_core::config::Modules;
 pub use smooth_core::date::Date;
 pub use smooth_core::muse::MuseStatus;
 pub use smooth_core::quickadd;
+pub use smooth_core::release::{read as read_release, Release};
 pub use smooth_core::stash::{StashItem, StashKind};
 pub use smooth_core::store::{OwnEvent, Todo};
 pub use smooth_core::usage::Plan;
 pub use smooth_platform::audio::Sound;
 pub use smooth_platform::net::Net;
 pub use smooth_platform::power::{Mode as PowerMode, Screen as MonitorScreen};
+pub use update::install as install_update;
 
 use smooth_platform::{taskbar, util};
 use std::sync::Arc;
@@ -96,11 +97,13 @@ pub fn dispatch_cli(args: &[String]) -> Option<i32> {
 /// Start the embedded Smooth DirectComposition shell on a dedicated STA OS thread.
 ///
 /// Zero GPU contention with GPUI (Smooth's DirectComposition compositor uses WARP software
-/// rasterization). Safe by default: `modules.replace_taskbar` defaults to `false`, so the
-/// Windows taskbar stays untouched unless explicitly toggled on by the user.
+/// rasterization). `modules.replace_taskbar` is on by default; with `trial` the Windows taskbar
+/// stays untouched whatever the settings say.
 pub fn start_shell(trial: bool, on_launcher: Arc<dyn Fn() + Send + Sync>) -> Result<Arc<ShellBridge>, String> {
     smooth_core::i18n::set_polish(util::system_look().polish);
     if !trial {
+        // Says that this copy is here, so the guard of an earlier one leaves the taskbar to it.
+        guard::alone();
         // Recover cleanly if a previous copy crashed while replace_taskbar was enabled.
         taskbar::give_back(PATIENCE);
     }

@@ -17,6 +17,7 @@ use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
+use smooth_core::tasks::{by_use, first_choice, is_started, on_click, Click, Resting, Seen};
 use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
@@ -28,7 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -66,6 +67,8 @@ pub enum Tick {
     Files,
     Towns,
     Rescan,
+    /// Ask the monitors how bright they are.
+    Light,
     Weather,
     Calendars,
     Github,
@@ -109,6 +112,12 @@ struct Passing {
     before: isize,
     /// The windows that were open then.
     known: Vec<isize>,
+    /// The app that is being started. Not known for a link or a file, whose window may be anybody's.
+    app: Option<String>,
+    since: SystemTime,
+}
+fn seen(w: &wins::Win) -> Seen {
+    Seen { window: w.hwnd, on_top: wins::on_top(w.hwnd), minimized: w.minimized }
 }
 
 pub struct Services {
@@ -191,6 +200,10 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
+    /// Whether the mouse may choose from them yet.
+    pub resting: Resting,
+    /// The windows that were used, the last one first.
+    recent: Vec<isize>,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -245,6 +258,10 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
+        // Not into a folder of somebody's own choice: that is for tests, which leave the user's files alone.
+        if let (None, Some(d)) = (util::chosen_dir(), std::env::var_os("APPDATA")) {
+            crate::clips::adopt(&PathBuf::from(d).join(r"arklight\clipboard.json"), &file("stash.json"));
+        }
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
@@ -303,6 +320,8 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
+            resting: Resting::default(),
+            recent: vec![],
             pasting: None,
             flight: None,
             shots: Default::default(),
@@ -330,7 +349,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Light, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -580,6 +599,8 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                // In case nobody heard that Explorer has shown it.
+                taskbar::cover();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
@@ -615,6 +636,9 @@ impl App {
                 if q.chars().count() >= 2 {
                     jobs::towns(&self.link, &q);
                 }
+            }
+            Tick::Light => {
+                let _ = self.to.light.send(power::Cmd::Refresh);
             }
             Tick::Rescan => {
                 if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
@@ -783,17 +807,30 @@ impl App {
         self.after(Tick::Windows, 40);
     }
     /// Something is about to be started: its window is to have the keyboard.
-    pub fn expect(&mut self) {
+    pub fn expect(&mut self, app: Option<&str>) {
         let known = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         let holder = wins::foreground();
-        self.passing = Some(Passing { holder, before: self.before, known });
+        // A little earlier, see `running_since`.
+        let since = SystemTime::now() - Duration::from_millis(100);
+        self.passing = Some(Passing { holder, before: self.before, known, app: app.map(str::to_string), since });
         // Started from the bar, the keyboard is with another program, where somebody may go on typing.
         let ours = self.screens.iter().any(|s| s.input == holder);
         self.later(Tick::Passing, if ours { 15_000 } else { 5000 });
         wins::let_forward();
     }
+    /// May this be the window that is waited for?
+    fn awaited(&self, h: isize) -> bool {
+        let Some(p) = &self.passing else { return false };
+        p.app.as_ref().is_none_or(|app| {
+            let since = wins::running_since(wins::pid(util::hwnd(h))).is_some_and(|t| t >= p.since);
+            is_started(app, self.st.owner.get(&h).map(String::as_str), since)
+        })
+    }
     /// This is the window that was started, or one that wants to come forward and may not.
     fn pass_to(&mut self, h: isize) -> bool {
+        if !self.awaited(h) {
+            return false;
+        }
         let Some(p) = self.passing.take() else { return false };
         self.cancel(Tick::Passing);
         // Somebody else has the keyboard by now, most likely the right one.
@@ -838,9 +875,18 @@ impl App {
     }
     /// Another window came to the front.
     fn activated(&mut self) {
-        let h = wins::root_owner(wins::foreground());
+        let front = wins::foreground();
+        let h = wins::root_owner(front);
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
+        }
+        // Some windows are listed although they belong to another one, so both count.
+        for w in [h, front] {
+            if self.recent.first() != Some(&w) {
+                self.recent.retain(|r| *r != w);
+                self.recent.insert(0, w);
+                self.recent.truncate(64);
+            }
         }
         if self.st.active != h {
             self.screen_time();
@@ -849,6 +895,26 @@ impl App {
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+    }
+
+    /// The open windows for Alt+Tab, and which of them comes first.
+    pub fn windows_by_use(&self, back: bool) -> (Vec<isize>, usize) {
+        let seen: Vec<Seen> = self.st.wins.iter().map(seen).collect();
+        let order = by_use(&seen, &self.recent);
+        let front = wins::foreground();
+        let in_use = order.first().is_some_and(|h| *h == front || *h == wins::root_owner(front));
+        let first = first_choice(order.len(), in_use, back);
+        (order, first)
+    }
+    /// The window that has the keyboard, itself or through a dialog of it. None while a panel of ours or the launcher has it.
+    pub fn in_use(&self) -> Option<isize> {
+        let front = wins::foreground();
+        [front, wins::root_owner(front)].into_iter().find(|h| self.st.wins.iter().any(|w| w.hwnd == *h))
+    }
+    /// What a click on something that stands for these windows does.
+    pub fn click_on(&self, windows: &[isize], in_use: Option<isize>) -> Click {
+        let seen: Vec<Seen> = self.st.wins.iter().filter(|w| windows.contains(&w.hwnd)).map(seen).collect();
+        on_click(&seen, &self.recent, in_use)
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -955,6 +1021,11 @@ impl App {
             }
             Msg::AppsChanged => {
                 self.apps_changed(1200);
+            }
+            Msg::NotStarted(id, why) => {
+                self.starting.retain(|s| s.0 != id);
+                let name = self.st.app_name(&id);
+                self.say(&tr("{} did not start").replace("{}", &name), &why);
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
@@ -1184,7 +1255,7 @@ impl App {
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
-                keys::stop();
+                self.release_keys();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
             }
@@ -1193,6 +1264,12 @@ impl App {
         self.look_around();
     }
 
+    /// Leave the keys to Windows. If that happens in the middle of Alt+Tab, nobody hears that Alt is released, and what was
+    /// chosen from would still be there the next time.
+    fn release_keys(&mut self) {
+        self.end_switch();
+        keys::stop();
+    }
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
@@ -1205,6 +1282,7 @@ impl App {
         let volume = on && g.media_keys && m.pill;
         let clips = on && g.clips_key && m.rich_clipboard && self.st.cfg.feeds.clipboard;
         let snip = on && m.screenshot_flyin;
+        let replace = m.replace_taskbar;
         keys::WIN_TAP.store(win_tap, Relaxed);
         keys::BAR_APPS.store(bar_apps, Relaxed);
         keys::QUICK.store(quick, Relaxed);
@@ -1215,9 +1293,9 @@ impl App {
         if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip) {
             keys::start(self.link.post(Msg::Key));
         } else {
-            keys::stop();
+            self.release_keys();
         }
-        if on && m.replace_taskbar {
+        if on && replace {
             crate::guard::start();
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1317,7 +1395,8 @@ impl App {
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         if let Some(p) = &self.passing {
-            if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
+            let new = |w: &&wins::Win| !w.minimized && !p.known.contains(&w.hwnd) && self.awaited(w.hwnd);
+            if let Some(h) = self.st.wins.iter().find(new).map(|w| w.hwnd) {
                 self.pass_to(h);
             }
         }
@@ -1348,7 +1427,7 @@ impl App {
             self.game = game;
             if game {
                 self.close(false);
-                keys::stop();
+                self.release_keys();
             } else {
                 self.take_over();
             }
@@ -1578,7 +1657,8 @@ impl App {
             What::Quick(q) => {
                 self.st.mode = power::mode();
                 self.st.plans = power::plans();
-                let _ = self.to.light.send(power::Cmd::Refresh);
+                // Monitors take their time to answer, so the panel opens first.
+                self.later(Tick::Light, 500);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
@@ -1810,7 +1890,6 @@ impl App {
         let own = Version::own();
         let news = self.memory.begin(own);
         if self.memory != was {
-            crate::install::refresh();
             let _ = store::save(&crate::update::memory_file(), &self.memory);
         }
         // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
@@ -2075,10 +2154,14 @@ impl App {
             paused: t.paused.is_some(),
             focus: t.focus,
         });
-        w.stash = st.stash.items.clone();
+        if *w.stash != st.stash.items {
+            w.stash = Arc::new(st.stash.items.clone());
+        }
         w.todos = st.todos.clone();
         w.own_events = st.own.clone();
-        w.ics_events = st.events.clone();
+        if *w.ics_events != st.events {
+            w.ics_events = Arc::new(st.events.clone());
+        }
         w.active_code = st.code.as_ref().filter(|c| c.until > Instant::now()).map(|c| (c.digits.clone(), c.from.clone()));
         w.unread_notes = st.unread();
         w.battery = st.battery;
@@ -2197,32 +2280,6 @@ impl App {
             ShellCmd::StashPin(id) => self.act(Act::StashPin(id), kb),
             ShellCmd::StashDelete(id) => self.act(Act::StashDelete(id), kb),
             ShellCmd::StashClear => self.act(Act::StashClear, kb),
-            ShellCmd::ImportLegacyClips(items) => {
-                // Insert oldest-first so newest ends up at index 0.
-                let now = util::now();
-                let mut changed = false;
-                for (text, pinned) in items.into_iter().rev() {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let kind = StashKind::Text(text);
-                    if self.st.stash.items.iter().any(|x| x.kind == kind) {
-                        continue;
-                    }
-                    self.st.stash.push(kind, now, None);
-                    if pinned {
-                        if let Some(first) = self.st.stash.items.first_mut() {
-                            first.pinned = true;
-                        }
-                    }
-                    changed = true;
-                }
-                if changed {
-                    self.unsaved.stash = true;
-                    self.after(Tick::Save, 300);
-                    self.dirty |= topic::LISTS;
-                }
-            }
             ShellCmd::CopyCode => self.act(Act::CopyCode, kb),
             ShellCmd::Notify { title, body } => self.say(&title, &body),
             ShellCmd::Shutdown => self.quit(),

@@ -1,14 +1,11 @@
-//! Automatic update checks and one-click in-app self-update via GitHub Releases.
+//! Update checks via GitHub Releases. Fetching, checking and swapping the program is the shell's work.
 
-use std::{
-    fs::{self, File},
-    io::{self, Read},
-    path::PathBuf,
-    process::Command as Process,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+use smooth_shell::Release;
+
+use crate::extras::{data_file, write_data};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_URL: &str = "https://api.github.com/repos/Nezar-Mansour/arklight/releases/latest";
@@ -18,8 +15,9 @@ pub struct UpdateInfo {
     pub version: String,
     pub tag: String,
     pub html_url: String,
-    pub download_url: Option<String>,
     pub notes: String,
+    /// The program in it, if GitHub says enough about the file to check it.
+    pub program: Option<Release>,
 }
 
 #[derive(Default)]
@@ -28,22 +26,11 @@ struct UpdateStateFile {
     last_checked: u64,
 }
 
-fn state_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\update_state.json"))
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn load_state() -> UpdateStateFile {
-    let Some(path) = state_path() else {
+    let Some(path) = data_file("update_state.json") else {
         return UpdateStateFile::default();
     };
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return UpdateStateFile::default();
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -56,16 +43,13 @@ fn load_state() -> UpdateStateFile {
 }
 
 fn save_state(state: &UpdateStateFile) {
-    let Some(path) = state_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let Some(path) = data_file("update_state.json") else { return };
     let body = json!({
         "skipped_version": state.skipped_version,
         "last_checked": state.last_checked,
     });
     if let Ok(text) = serde_json::to_string_pretty(&body) {
-        let _ = fs::write(path, format!("{text}\n"));
+        let _ = write_data(&path, &format!("{text}\n"));
     }
 }
 
@@ -101,24 +85,13 @@ pub fn parse_release(v: &Value, current: &str) -> Option<UpdateInfo> {
     }
     let version = tag.strip_prefix(['v', 'V']).unwrap_or(&tag).to_string();
     let html_url = v["html_url"].as_str()?.to_string();
-    let download_url = v["assets"]
-        .as_array()
-        .and_then(|assets| {
-            assets.iter().find(|a| {
-                a["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("arklight.exe"))
-            })
-        })
-        .and_then(|a| a["browser_download_url"].as_str())
-        .map(ToString::to_string);
     let raw_notes = v["body"].as_str().unwrap_or_default().trim();
     let notes = if raw_notes.is_empty() {
         "No release notes.".to_string()
     } else {
         raw_notes.to_string()
     };
-    Some(UpdateInfo { version, tag, html_url, download_url, notes })
+    Some(UpdateInfo { version, tag, html_url, notes, program: smooth_shell::read_release(&v.to_string()) })
 }
 
 /// Check GitHub Releases for a newer version. When `force` is false, respects `skipped_version`.
@@ -132,7 +105,7 @@ pub fn check_latest(force: bool) -> Result<Option<UpdateInfo>, String> {
         .map_err(|e| e.to_string())?;
     let json: Value = resp.into_json().map_err(|e| e.to_string())?;
     let mut state = load_state();
-    state.last_checked = unix_now();
+    state.last_checked = smooth_platform::util::now().max(0) as u64;
     save_state(&state);
     let Some(info) = parse_release(&json, CURRENT_VERSION) else {
         return Ok(None);
@@ -149,97 +122,13 @@ pub fn skip_version(version: &str) {
     save_state(&state);
 }
 
-fn old_binary_path(exe: &std::path::Path) -> PathBuf {
-    let file_name = exe
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "arklight.exe".into());
-    exe.with_file_name(format!("{file_name}.old"))
-}
-
-fn new_binary_path(exe: &std::path::Path) -> PathBuf {
-    let file_name = exe
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "arklight.exe".into());
-    exe.with_file_name(format!("{file_name}.new"))
-}
-
-/// Remove a leftover `arklight.exe.old` from a previous self-update.
-pub fn cleanup_old_binary() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let old = old_binary_path(&exe);
-    if !old.exists() {
-        return;
-    }
-    for _ in 0..4 {
-        if fs::remove_file(&old).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-}
-
-/// Download `arklight.exe` from the release asset, verify it, swap it in place, and relaunch.
+/// Fetch the new version, check it against the published SHA-256, try it, and swap it in. It starts when
+/// this program ends, and if it does not get going the old one comes back.
 /// Blocking: call off the UI thread. On `Ok(())`, caller should immediately quit.
 pub fn install_update(info: &UpdateInfo) -> Result<(), String> {
-    let url = info
-        .download_url
-        .as_deref()
-        .ok_or_else(|| "Release is missing arklight.exe asset".to_string())?;
-    if !(url.starts_with("https://github.com/") || url.starts_with("https://objects.githubusercontent.com/")) {
-        return Err("Refusing unexpected download URL".into());
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let new_path = new_binary_path(&exe);
-    let old_path = old_binary_path(&exe);
-
-    let resp = ureq::get(url)
-        .set("User-Agent", &format!("arklight/{CURRENT_VERSION}"))
-        .timeout(Duration::from_secs(60))
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
-
-    let mut file = File::create(&new_path)
-        .map_err(|_| "Can't write next to arklight.exe — please download from GitHub".to_string())?;
-    let copy_res = io::copy(&mut resp.into_reader(), &mut file);
-    drop(file);
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("Download interrupted: {e}"));
-    }
-
-    // Validate downloaded PE executable (size > 100 KB and MZ header).
-    let meta = fs::metadata(&new_path).map_err(|e| {
-        let _ = fs::remove_file(&new_path);
-        e.to_string()
-    })?;
-    let mut magic = [0u8; 2];
-    let magic_ok = File::open(&new_path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ";
-    if meta.len() <= 100_000 || !magic_ok {
-        let _ = fs::remove_file(&new_path);
-        return Err("Downloaded file isn't a valid executable".into());
-    }
-
-    let _ = fs::remove_file(&old_path);
-    if let Err(e) = fs::rename(&exe, &old_path) {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("Couldn't replace running exe ({e}) — download from GitHub"));
-    }
-    if let Err(e) = fs::rename(&new_path, &exe) {
-        let _ = fs::rename(&old_path, &exe);
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("Couldn't install new exe: {e}"));
-    }
-
-    Process::new(&exe)
-        .args(["--after-update"])
-        .spawn()
-        .map_err(|e| format!("Updated, please reopen Arklight ({e})"))?;
-    Ok(())
+    let program = info.program.as_ref().ok_or("this release can't be checked, please get it from GitHub")?;
+    let trial = std::env::args().any(|a| a == "--try");
+    smooth_shell::install_update(program, trial, "--after-update", |_| ())
 }
 
 #[cfg(test)]
@@ -268,17 +157,24 @@ mod tests {
             "body": "  New features!  ",
             "assets": [
                 {"name": "notes.txt", "browser_download_url": "https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/notes.txt"},
-                {"name": "arklight.exe", "browser_download_url": "https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/arklight.exe"}
+                {"name": "arklight.exe", "size": 38_000_000, "digest": format!("sha256:{}", "ab".repeat(32)),
+                 "url": "https://api.github.com/repos/Nezar-Mansour/arklight/releases/assets/1",
+                 "browser_download_url": "https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/arklight.exe"}
             ]
         });
         let info = parse_release(&release, "0.6.0").expect("should parse newer release");
         assert_eq!(info.version, "0.7.0");
         assert_eq!(info.tag, "v0.7.0");
         assert_eq!(info.notes, "New features!");
-        assert_eq!(
-            info.download_url.as_deref(),
-            Some("https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/arklight.exe")
-        );
+        let program = info.program.expect("a file that can be checked");
+        assert_eq!(program.url, "https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/arklight.exe");
+        assert_eq!(program.sum, "ab".repeat(32));
+
+        // Without a published checksum it is still announced, but never installed.
+        let mut unchecked = release.clone();
+        unchecked["assets"][1]["digest"] = json!(null);
+        let info = parse_release(&unchecked, "0.6.0").expect("should still be announced");
+        assert!(info.program.is_none() && install_update(&info).is_err());
 
         assert!(parse_release(&release, "0.7.0").is_none());
 

@@ -105,3 +105,16 @@ pub fn ended(pid: u32, time: Duration) -> bool {
         gone
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The guard of a copy that has ended asks this before it brings the taskbar back. If the next copy goes unnoticed, both
+    /// bars are there after an update.
+    #[test]
+    fn the_guard_notices_the_next_copy() {
+        alone();
+        assert!(running());
+        assert!(!alone(), "somebody is there already");
+    }
+}

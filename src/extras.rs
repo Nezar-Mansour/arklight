@@ -150,7 +150,7 @@ fn linear(u: &str) -> Option<(&'static str, f64, &'static str)> {
         "oz" | "ounce" | "ounces" => Some(("mass", 28.349_523_125, "oz")),
         "lb" | "lbs" | "pound" | "pounds" => Some(("mass", 453.592_37, "lb")),
         "t" | "ton" | "tons" | "tonne" | "tonnes" => Some(("mass", 1_000_000., "t")),
-        "st" | "stone" => Some(("mass", 6350.293_18, "st")),
+        "st" | "stone" => Some(("mass", 6_350.293_18, "st")),
         // Data (base: byte)
         "b" | "byte" | "bytes" => Some(("data", 1., "B")),
         "kb" => Some(("data", 1_000., "KB")),
@@ -194,9 +194,9 @@ fn linear(u: &str) -> Option<(&'static str, f64, &'static str)> {
         "km2" | "km²" | "sq km" => Some(("area", 1e6, "km²")),
         "ft2" | "ft²" | "sqft" | "sq ft" => Some(("area", 0.092_903_04, "ft²")),
         "mi2" | "mi²" | "sq mi" => Some(("area", 2_589_988.110_336, "mi²")),
-        "acre" | "acres" => Some(("area", 4046.856_422_4, "acres")),
+        "acre" | "acres" => Some(("area", 4_046.856_422_4, "acres")),
         "ha" | "hectare" | "hectares" => Some(("area", 10_000., "ha")),
-        "feddan" | "feddans" => Some(("area", 4200.833_333, "feddan")),
+        "feddan" | "feddans" => Some(("area", 4_200.833_333, "feddan")),
         // Speed (base: meter per second)
         "m/s" => Some(("speed", 1., "m/s")),
         "kmh" | "km/h" | "kph" => Some(("speed", 1. / 3.6, "km/h")),
@@ -217,7 +217,7 @@ fn linear(u: &str) -> Option<(&'static str, f64, &'static str)> {
         "pa" => Some(("press", 1., "Pa")),
         "kpa" => Some(("press", 1000., "kPa")),
         "bar" | "bars" => Some(("press", 100_000., "bar")),
-        "psi" => Some(("press", 6894.757_293, "psi")),
+        "psi" => Some(("press", 6_894.757_293, "psi")),
         "atm" => Some(("press", 101_325., "atm")),
         // Angle (base: degree)
         "deg" | "degree" | "degrees" => Some(("angle", 1., "°")),
@@ -237,13 +237,9 @@ pub struct Rates {
 }
 
 static RATES: std::sync::LazyLock<std::sync::RwLock<Rates>> = std::sync::LazyLock::new(|| {
-    let cached = rates_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_rates(&t));
+    let cached = data_file("rates.json").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_rates(&t));
     std::sync::RwLock::new(cached.unwrap_or_default())
 });
-
-fn rates_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\rates.json"))
-}
 
 fn parse_rates(json: &str) -> Option<Rates> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -268,9 +264,8 @@ pub fn refresh_rates() -> bool {
         return false;
     };
     let Some(rates) = parse_rates(&text) else { return false };
-    if let Some(path) = rates_path() {
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, text);
+    if let Some(path) = data_file("rates.json") {
+        let _ = write_data(&path, &text);
     }
     if let Ok(mut current) = RATES.write() {
         *current = rates;
@@ -336,8 +331,19 @@ fn counterpart(label: &str) -> Option<&'static str> {
     })
 }
 
-/// `5 km` or `100 usd` with no target: the usual other unit, or the main currencies.
-fn guess_conversions(query: &str, rates: &Rates) -> Vec<String> {
+/// The currency of the region set in Windows, such as `eur`.
+fn home_currency() -> &'static str {
+    use windows::{Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL}, core::PCWSTR};
+    static CODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CODE.get_or_init(|| {
+        let mut buf = [0u16; 9];
+        unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SINTLSYMBOL, Some(&mut buf)) };
+        smooth_platform::util::text(&buf).to_lowercase()
+    })
+}
+
+/// `5 km` or `100 usd` with no target: the usual other unit, or `home` and the main currencies.
+fn guess_conversions(query: &str, rates: &Rates, home: &str) -> Vec<String> {
     let q = query.trim().to_lowercase();
     let Some((Some(_), unit)) = parse_amount(&q) else { return Vec::new() };
     let target = match unit {
@@ -348,8 +354,8 @@ fn guess_conversions(query: &str, rates: &Rates) -> Vec<String> {
     if let Some(target) = target {
         return unit_convert(&format!("{q} to {target}")).into_iter().collect();
     }
-    ["egp", "usd", "eur", "gbp"]
-        .into_iter()
+    std::iter::once(home)
+        .chain(["usd", "eur", "gbp"].into_iter().filter(|c| *c != home))
         .filter(|to| *to != currency_code(unit))
         .filter_map(|to| currency_convert(&format!("{q} to {to}"), rates))
         .collect()
@@ -360,7 +366,7 @@ pub fn calc_rows(query: &str) -> Vec<(String, String)> {
     // Before taking the lock below: calc takes it too, and nested reads can deadlock with a writer.
     let exact = calc(query);
     let Ok(rates) = RATES.read() else { return Vec::new() };
-    let results = exact.map_or_else(|| guess_conversions(query, &rates), |r| vec![r]);
+    let results = exact.map_or_else(|| guess_conversions(query, &rates, home_currency()), |r| vec![r]);
     results
         .into_iter()
         .map(|r| {
@@ -428,9 +434,8 @@ impl System {
                 System::PlayPause => media_key(VK_MEDIA_PLAY_PAUSE),
                 System::NextTrack => media_key(VK_MEDIA_NEXT_TRACK),
                 System::PrevTrack => media_key(VK_MEDIA_PREV_TRACK),
-                System::WinKey => {
-                    toggle_win_key();
-                }
+                // The shell owns that key: `actions::execute` asks it.
+                System::WinKey => {}
                 System::EmptyRecycleBin => {
                     let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
                 }
@@ -558,13 +563,12 @@ pub fn close_stray_window_menu() {
     std::thread::spawn(|| unsafe {
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(40));
-            if let Ok(menu) = FindWindowW(windows::core::w!("#32768"), None) {
-                if IsWindowVisible(menu).as_bool() {
+            if let Ok(menu) = FindWindowW(windows::core::w!("#32768"), None)
+                && IsWindowVisible(menu).as_bool() {
                     let _ = PostMessageW(Some(menu), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
                     let _ = PostMessageW(Some(menu), WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
                     return;
                 }
-            }
         }
     });
 }
@@ -589,16 +593,11 @@ pub fn focus_window(hwnd: isize) {
     }
 }
 
-fn snippets_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\snippets.json"))
-}
-
 /// `name → text` pairs from %APPDATA%\arklight\snippets.json, created with an example on first use.
 pub fn snippets() -> Vec<(String, String)> {
-    let Some(path) = snippets_file() else { return Vec::new() };
+    let Some(path) = snippets_path() else { return Vec::new() };
     if !path.exists() {
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(&path, "{\n  \"shrug\": \"¯\\\\_(ツ)_/¯\",\n  \"sig\": \"Best,\\nMe\"\n}\n");
+        let _ = write_data(&path, "{\n  \"shrug\": \"¯\\\\_(ツ)_/¯\",\n  \"sig\": \"Best,\\nMe\"\n}\n");
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) {
@@ -607,45 +606,15 @@ pub fn snippets() -> Vec<(String, String)> {
     }
 }
 
-// ---------- Windows key (legacy flag kept for fallback if shell is unavailable) ----------
-
-static WIN_KEY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn win_key_flag() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\win_key.on"))
-}
-
-pub fn win_key_enabled() -> bool {
-    WIN_KEY_ON.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Flips the setting, saves it, and returns the new state.
-pub fn toggle_win_key() -> bool {
-    let on = !win_key_enabled();
-    if let Some(flag) = win_key_flag() {
-        if on {
-            let _ = std::fs::create_dir_all(flag.parent().unwrap());
-            let _ = std::fs::write(&flag, "");
-        } else {
-            let _ = std::fs::remove_file(&flag);
-        }
-    }
-    WIN_KEY_ON.store(on, std::sync::atomic::Ordering::Relaxed);
-    on
-}
-
 pub fn snippets_path() -> Option<PathBuf> {
-    snippets_file()
+    data_file("snippets.json")
 }
 
 pub fn save_snippet(name: &str, text: &str) -> Result<(), String> {
-    let path = snippets_file().ok_or("No APPDATA folder")?;
+    let path = snippets_path().ok_or("No APPDATA folder")?;
     let clean = name.trim().trim_start_matches(';').to_string();
     if clean.is_empty() {
         return Err("Snippet name is empty".into());
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
     }
     let mut map = match std::fs::read_to_string(&path)
         .ok()
@@ -656,17 +625,17 @@ pub fn save_snippet(name: &str, text: &str) -> Result<(), String> {
     };
     map.insert(clean, serde_json::Value::String(text.to_string()));
     let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+    write_data(&path, &format!("{json}\n")).map_err(|e| e.to_string())
 }
 
 pub fn delete_snippet(name: &str) -> Result<(), String> {
-    let path = snippets_file().ok_or("No APPDATA folder")?;
+    let path = snippets_path().ok_or("No APPDATA folder")?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut map: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&text).map_err(|e| e.to_string())?;
     map.remove(name.trim().trim_start_matches(';'));
     let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+    write_data(&path, &format!("{json}\n")).map_err(|e| e.to_string())
 }
 
 /// Text faces: (face, words to find it by).
@@ -769,209 +738,6 @@ pub fn is_noise(path: &str) -> bool {
     NOISE.iter().any(|n| p.contains(n)) || p.contains(r"\.")
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn screenshots_come_newest_first_with_thumbnails() {
-        let shots = super::screenshots();
-        let time = |p: &std::path::PathBuf| p.metadata().unwrap().modified().unwrap();
-        assert!(shots.windows(2).all(|w| time(&w[0]) >= time(&w[1])));
-        if let Some(first) = shots.first() {
-            assert!(crate::icons::thumbnail(&first.display().to_string(), 320).is_some());
-        }
-    }
-
-    /// Replaces whatever is on the clipboard, so it only runs when asked.
-    #[test]
-    #[ignore]
-    fn copies_a_screenshot_as_bitmap_and_png() {
-        use windows::Win32::System::{DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Ole::CF_DIB};
-        let first = super::screenshots().into_iter().next().expect("a screenshot");
-        assert!(super::copy_image(&first).is_some());
-        unsafe {
-            assert!(IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok());
-            assert!(IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("PNG"))).is_ok());
-        }
-    }
-
-    use super::*;
-
-    #[test]
-    fn calc_handles_math_and_ignores_words() {
-        assert_eq!(calc("12*7.5").as_deref(), Some("90"));
-        assert_eq!(calc("7/2").as_deref(), Some("3.5"));
-        assert_eq!(calc("0.1+0.2").as_deref(), Some("0.3"));
-        assert_eq!(calc("2^10").as_deref(), Some("1024"));
-        assert_eq!(calc("spotify"), None);
-        assert_eq!(calc("42"), None);
-        assert_eq!(calc("-5"), None);
-        assert_eq!(calc("1/0"), None);
-    }
-
-    #[test]
-    fn noise_filter_keeps_real_files() {
-        assert!(is_noise(r"C:\Users\me\AppData\Local\Packages\Spotify\LocalCache"));
-        assert!(is_noise(r"C:\Users\me\arklight\target\debug\arklight.exe"));
-        assert!(!is_noise(r"C:\Users\me\arklight"));
-        assert!(!is_noise(r"C:\Users\me\Documents\report.pdf"));
-        assert!(is_noise(r"C:\Users\me\.cursor\extensions\x.pyi"));
-        assert!(is_noise(r"C:\msys64\usr\share\man"));
-    }
-
-    #[test]
-    fn google_url_encodes() {
-        assert_eq!(google_url("c++ & rust"), "https://www.google.com/search?q=c%2B%2B+%26+rust");
-    }
-
-    #[test]
-    fn unit_conversions_work_and_ignore_non_conversions() {
-        assert_eq!(calc("5 km in mi").as_deref(), Some("3.1069 mi"));
-        assert_eq!(calc("72 f in c").as_deref(), Some("22.2222 °C"));
-        assert_eq!(calc("0 c to k").as_deref(), Some("273.15 K"));
-        assert_eq!(calc("2048 mib in gib").as_deref(), Some("2 GiB"));
-        assert_eq!(calc("2 h in min").as_deref(), Some("120 min"));
-        assert_eq!(calc("5 km in kg"), None);
-        assert_eq!(calc("open in arke"), None);
-        assert_eq!(calc("5 in to cm").as_deref(), Some("12.7 cm"));
-        assert_eq!(calc("5 in in cm").as_deref(), Some("12.7 cm"));
-        assert_eq!(calc("1,000 m to km").as_deref(), Some("1 km"));
-        assert_eq!(calc("1,5 m to cm"), None);
-        assert_eq!(calc("100 km/h in mph").as_deref(), Some("62.1371 mph"));
-        assert_eq!(calc("100 mbps to mb/s").as_deref(), Some("12.5 MB/s"));
-        assert_eq!(calc("7 days to die"), None);
-    }
-
-    #[test]
-    fn converts_currencies() {
-        let json = r#"{"base_code":"USD","time_last_update_utc":"Wed, 23 Dec 2026 00:02:31 +0000","rates":{"USD":1,"EGP":50,"EUR":0.8,"GBP":0.5,"BAD":0}}"#;
-        let rates = parse_rates(json).unwrap();
-        assert_eq!(rates.date, "23 Dec 2026");
-        let conv = |q: &str| currency_convert(q, &rates);
-        assert_eq!(conv("100 usd to egp").as_deref(), Some("5000.00 EGP"));
-        assert_eq!(conv("$1,000.50 in EGP").as_deref(), Some("50025.00 EGP"));
-        assert_eq!(conv("100€ to usd").as_deref(), Some("125.00 USD"));
-        assert_eq!(conv("10 pounds to le").as_deref(), Some("1000.00 EGP"));
-        assert_eq!(conv("usd to egp").as_deref(), Some("50.00 EGP"));
-        assert_eq!(conv("1 egp to usd").as_deref(), Some("0.02 USD"));
-        assert_eq!(conv("5 bad to usd"), None);
-        assert_eq!(guess_conversions("$100", &rates), ["5000.00 EGP", "80.00 EUR", "50.00 GBP"]);
-        assert_eq!(guess_conversions("5 km", &rates), ["3.1069 mi"]);
-        assert_eq!(guess_conversions("72f", &rates), ["22.2222 °C"]);
-        assert!(guess_conversions("7 days", &rates).is_empty());
-        assert!(guess_conversions("spotify", &rates).is_empty());
-    }
-
-    #[test]
-    #[ignore = "downloads live rates"]
-    fn downloads_live_rates() {
-        assert!(refresh_rates());
-        println!("{:?}", calc_rows("100 usd"));
-        assert_eq!(calc_rows("100 usd to egp").len(), 1);
-    }
-
-    #[test]
-    fn parses_git_remote_urls() {
-        let ssh = parse_git_config_origin("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Nezar-Mansour/arklight.git\n");
-        assert_eq!(ssh.as_deref(), Some("https://github.com/Nezar-Mansour/arklight"));
-        let https = parse_git_config_origin("[remote \"origin\"]\n\turl = https://github.com/foo/bar.git\n");
-        assert_eq!(https.as_deref(), Some("https://github.com/foo/bar"));
-    }
-
-    #[test]
-    fn validates_rename_names() {
-        let tmp = std::env::temp_dir().join("arklight_rename_test.txt");
-        let _ = std::fs::write(&tmp, "hi");
-        assert!(rename_path(&tmp, "").is_err());
-        assert!(rename_path(&tmp, "a\\b.txt").is_err());
-        assert!(rename_path(&tmp, "..").is_err());
-        let renamed = rename_path(&tmp, "arklight_rename_test_2.txt").unwrap();
-        assert!(renamed.exists());
-        let _ = std::fs::remove_file(&renamed);
-    }
-
-    #[test]
-    fn discovers_open_with_apps_for_txt() {
-        let apps = open_with_apps(Path::new(r"C:\tmp\example.txt"));
-        assert!(!apps.is_empty());
-    }
-
-    #[test]
-    fn detects_zed_and_renotepad_editors() {
-        let root = std::env::temp_dir().join(format!("arklight_editors_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let local = root.join("local");
-        let pf = root.join("pf");
-        let pf86 = root.join("pf86");
-
-        let zed_winget = local.join(r"Microsoft\WinGet\Packages\ZedIndustries.Zed_123\Zed.exe");
-        let renotepad = local.join(r"Programs\RENotepad\RENotepad.exe");
-        std::fs::create_dir_all(zed_winget.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(renotepad.parent().unwrap()).unwrap();
-        std::fs::write(&zed_winget, b"").unwrap();
-        std::fs::write(&renotepad, b"").unwrap();
-
-        let found = detect_editors_in(&local, &pf, &pf86, None, &[]);
-        assert!(found.iter().any(|h| h.name == "Zed" && h.exe == zed_winget));
-        assert!(found.iter().any(|h| h.name == "RENotepad" && h.exe == renotepad));
-
-        // Direct %LOCALAPPDATA%\Programs\Zed\Zed.exe takes precedence over WinGet package path.
-        let zed_direct = local.join(r"Programs\Zed\Zed.exe");
-        std::fs::create_dir_all(zed_direct.parent().unwrap()).unwrap();
-        std::fs::write(&zed_direct, b"").unwrap();
-        let found2 = detect_editors_in(&local, &pf, &pf86, None, &[]);
-        assert!(found2.iter().any(|h| h.name == "Zed" && h.exe == zed_direct));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn clip_history_json_round_trip_preserves_pins_order_and_cap() {
-        let mut history = ClipHistory::default();
-        assert!(history.insert("pin-a".into()));
-        assert!(history.toggle_pin("pin-a"));
-        assert!(history.insert("pin-b".into()));
-        assert!(history.toggle_pin("pin-b"));
-
-        // Oversized (> 64 KB) item is rejected.
-        let huge = "x".repeat(CLIP_MAX_ITEM_BYTES + 1);
-        assert!(!history.insert(huge));
-
-        // Insert 220 unpinned items; cap keeps 200 newest unpinned plus both pinned items.
-        for i in 0..220 {
-            assert!(history.insert(format!("item-{i}")));
-        }
-        // Re-inserting the current top unpinned item is a no-op (prevents redundant saves).
-        assert!(!history.insert("item-219".into()));
-
-        assert_eq!(history.0.len(), 2 + CLIP_MAX_UNPINNED);
-        assert_eq!(history.0[0], ClipEntry { text: "pin-b".into(), pinned: true });
-        assert_eq!(history.0[1], ClipEntry { text: "pin-a".into(), pinned: true });
-        assert_eq!(history.0[2], ClipEntry { text: "item-219".into(), pinned: false });
-        assert_eq!(history.0.last().unwrap(), &ClipEntry { text: "item-20".into(), pinned: false });
-
-        // Round-trip through JSON & atomic disk persistence.
-        let tmp = std::env::temp_dir().join(format!("arklight_clip_test_{}.json", std::process::id()));
-        history.save_to(&tmp).unwrap();
-        let loaded = ClipHistory::load_from(&tmp);
-        let _ = std::fs::remove_file(&tmp);
-
-        assert_eq!(loaded.0, history.0);
-
-        // Also verify from_json enforces pinned-first ordering and 200-item cap on raw unsorted JSON.
-        let mut raw = Vec::new();
-        for i in 0..210 {
-            raw.push(serde_json::json!({"text": format!("u-{i}"), "pinned": false}));
-        }
-        raw.push(serde_json::json!({"text": "late-pin", "pinned": true}));
-        raw.push(serde_json::json!({"text": "y".repeat(CLIP_MAX_ITEM_BYTES + 10), "pinned": false}));
-        let parsed = ClipHistory::from_json(&serde_json::to_string(&raw).unwrap());
-        assert_eq!(parsed.0.len(), 1 + CLIP_MAX_UNPINNED);
-        assert_eq!(parsed.0[0], ClipEntry { text: "late-pin".into(), pinned: true });
-        assert_eq!(parsed.0[1], ClipEntry { text: "u-0".into(), pinned: false });
-        assert_eq!(parsed.0.last().unwrap(), &ClipEntry { text: "u-199".into(), pinned: false });
-    }
-}
-
 /// Pictures in the user's Screenshots folder, newest first.
 pub fn screenshots() -> Vec<PathBuf> {
     use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Screenshots, KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
@@ -991,7 +757,7 @@ pub fn screenshots() -> Vec<PathBuf> {
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    shots.sort_by(|a, b| b.0.cmp(&a.0));
+    shots.sort_by_key(|s| std::cmp::Reverse(s.0));
     shots.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -1087,10 +853,17 @@ pub fn single_instance(wait_for_exit: bool, background: bool) -> Option<isize> {
     None
 }
 
-/// Whether another launch asked this copy to show itself since the last check.
-pub fn show_requested(event: isize) -> bool {
-    use windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0}, System::Threading::WaitForSingleObject};
-    unsafe { WaitForSingleObject(HANDLE(event as _), 0) == WAIT_OBJECT_0 }
+/// Calls `f` whenever another launch asks this copy to show itself.
+pub fn on_show_requested(event: isize, f: impl Fn() + Send + 'static) {
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::{INFINITE, WaitForSingleObject},
+    };
+    std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(HANDLE(event as _), INFINITE) } == WAIT_OBJECT_0 {
+            f();
+        }
+    });
 }
 
 // ---------- Open With & app discovery ----------
@@ -1459,16 +1232,14 @@ pub fn open_with_apps(path: &Path) -> Vec<AppHandler> {
             if name.eq_ignore_ascii_case("MRUList") {
                 continue;
             }
-            if let Some(exe_name) = reg_read_string(HKEY_CURRENT_USER, &ow_list, Some(&name)) {
-                if let Some(cmd) = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"Applications\{exe_name}\shell\open\command"), None) {
-                    if let Some(exe) = parse_command_exe(&cmd) {
+            if let Some(exe_name) = reg_read_string(HKEY_CURRENT_USER, &ow_list, Some(&name))
+                && let Some(cmd) = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"Applications\{exe_name}\shell\open\command"), None)
+                    && let Some(exe) = parse_command_exe(&cmd) {
                         let friendly = reg_read_string(HKEY_CLASSES_ROOT, &format!(r"Applications\{exe_name}"), Some("FriendlyAppName"))
                             .or_else(|| exe.file_stem().map(|s| s.to_string_lossy().to_string()))
                             .unwrap_or(exe_name);
                         push_unique(AppHandler { name: friendly, exe, extra_args: Vec::new() });
                     }
-                }
-            }
         }
     }
 
@@ -1476,7 +1247,7 @@ pub fn open_with_apps(path: &Path) -> Vec<AppHandler> {
     out
 }
 
-pub fn open_with_app(path: &Path, handler: &AppHandler) {
+pub fn open_with_app(path: &Path, handler: &AppHandler) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(&handler.exe);
     cmd.args(&handler.extra_args).arg(path);
@@ -1487,7 +1258,7 @@ pub fn open_with_app(path: &Path, handler: &AppHandler) {
     {
         cmd.creation_flags(0x0800_0000);
     }
-    let _ = cmd.spawn();
+    cmd.spawn().map(drop)
 }
 
 pub fn open_with_dialog(path: &Path) {
@@ -1705,8 +1476,8 @@ fn parse_git_config_origin(config: &str) -> Option<String> {
             in_origin = t.eq_ignore_ascii_case("[remote \"origin\"]");
             continue;
         }
-        if in_origin {
-            if let Some(rest) = t.strip_prefix("url") {
+        if in_origin
+            && let Some(rest) = t.strip_prefix("url") {
                 let raw = rest.trim().strip_prefix('=')?.trim();
                 let https = if let Some(ssh) = raw.strip_prefix("git@") {
                     if let Some((host, path)) = ssh.split_once(':') {
@@ -1721,7 +1492,6 @@ fn parse_git_config_origin(config: &str) -> Option<String> {
                 };
                 return Some(https.trim_end_matches(".git").to_string());
             }
-        }
     }
     None
 }
@@ -1840,219 +1610,33 @@ pub fn snap_window(hwnd: isize, snap: WindowSnap) {
     }
 }
 
-// ---------- Password-safe clipboard check & persistent history ----------
+// ---------- Files the launcher keeps ----------
 
-/// True when a password manager marked the current clipboard item as excluded from history.
-#[allow(dead_code)]
-pub fn clipboard_is_excluded() -> bool {
-    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
-    unsafe {
-        let exclude = RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
-        if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
-            return true;
-        }
-        let legacy = RegisterClipboardFormatW(windows::core::w!("Clipboard Viewer Ignore"));
-        legacy != 0 && IsClipboardFormatAvailable(legacy).is_ok()
-    }
+/// `name` in `%APPDATA%\arklight`.
+pub fn data_file(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("arklight").join(name))
 }
 
-pub const CLIP_MAX_UNPINNED: usize = 200;
-pub const CLIP_MAX_ITEM_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClipEntry {
-    pub text: String,
-    pub pinned: bool,
+pub fn write_data(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)
 }
 
-fn clipboard_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\clipboard.json"))
-}
-
-static CLIP_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CLIP_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Persistent, password-safe clipboard history: pinned first, then newest unpinned (capped at 200).
-/// Single items larger than 64 KB are never persisted to keep startup instant.
-#[derive(Default, Clone, Debug)]
-pub struct ClipHistory(pub Vec<ClipEntry>);
-
-impl ClipHistory {
-    pub fn load() -> Self {
-        let Some(path) = clipboard_file() else {
-            return Self::default();
-        };
-        Self::load_from(&path)
-    }
-
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        Self::from_json(&text)
-    }
-
-    pub fn from_json(text: &str) -> Self {
-        let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text) else {
-            return Self::default();
-        };
-        let mut pinned = Vec::new();
-        let mut unpinned = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for item in items {
-            let Some(t) = item["text"].as_str() else { continue };
-            if t.trim().is_empty() || t.len() > CLIP_MAX_ITEM_BYTES {
-                continue;
-            }
-            let is_pinned = item["pinned"].as_bool().unwrap_or(false);
-            if !seen.insert(t.to_string()) {
-                continue;
-            }
-            let entry = ClipEntry { text: t.to_string(), pinned: is_pinned };
-            if is_pinned {
-                pinned.push(entry);
-            } else if unpinned.len() < CLIP_MAX_UNPINNED {
-                unpinned.push(entry);
-            }
-        }
-        pinned.extend(unpinned);
-        Self(pinned)
-    }
-
-    pub fn to_json(&self) -> String {
-        let mut unpinned = 0usize;
-        let mut arr: Vec<serde_json::Value> = Vec::with_capacity(self.0.len());
-        // Always emit pinned first, then unpinned (capped at CLIP_MAX_UNPINNED, skipping > 64 KB).
-        for c in self.0.iter().filter(|c| c.pinned) {
-            if !c.text.trim().is_empty() && c.text.len() <= CLIP_MAX_ITEM_BYTES {
-                arr.push(serde_json::json!({"text": c.text, "pinned": true}));
-            }
-        }
-        for c in self.0.iter().filter(|c| !c.pinned) {
-            if c.text.trim().is_empty() || c.text.len() > CLIP_MAX_ITEM_BYTES {
-                continue;
-            }
-            if unpinned >= CLIP_MAX_UNPINNED {
-                break;
-            }
-            unpinned += 1;
-            arr.push(serde_json::json!({"text": c.text, "pinned": false}));
-        }
-        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
-    }
-
-    /// Atomically write clipboard history to `path` via a sibling temp file + rename.
-    pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let json = self.to_json();
-        let seq = CLIP_SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "clipboard.json".into());
-        let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        Ok(())
-    }
-
-    pub fn save_async(&self) {
-        use std::sync::atomic::Ordering;
-        let Some(path) = clipboard_file() else { return };
-        let seq = CLIP_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-        let snapshot = self.clone();
-        std::thread::spawn(move || {
-            let _guard = CLIP_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if CLIP_SAVE_SEQ.load(Ordering::SeqCst) != seq {
-                return;
-            }
-            let _ = snapshot.save_to(&path);
-        });
-    }
-
-    /// Insert or bump `text` to the top of its section. Returns `true` iff the list changed.
-    #[allow(dead_code)]
-    pub fn insert(&mut self, text: String) -> bool {
-        if text.trim().is_empty() || text.len() > CLIP_MAX_ITEM_BYTES {
-            return false;
-        }
-        if let Some(pos) = self.0.iter().position(|c| c.text == text) {
-            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-            let target_pos = if self.0[pos].pinned { 0 } else { pinned_count };
-            if pos == target_pos {
-                return false;
-            }
-            let existing = self.0.remove(pos);
-            let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-            if existing.pinned {
-                self.0.insert(0, existing);
-            } else {
-                self.0.insert(pinned_count, existing);
-            }
-            return true;
-        }
-        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-        self.0.insert(pinned_count, ClipEntry { text, pinned: false });
-        // Keep all pinned items plus at most CLIP_MAX_UNPINNED unpinned items.
-        let mut unpinned = 0usize;
-        self.0.retain(|c| {
-            if c.pinned {
-                true
-            } else {
-                unpinned += 1;
-                unpinned <= CLIP_MAX_UNPINNED
-            }
-        });
-        true
-    }
-
-    pub fn toggle_pin(&mut self, text: &str) -> bool {
-        let Some(pos) = self.0.iter().position(|c| c.text == text) else {
-            return false;
-        };
-        let mut item = self.0.remove(pos);
-        item.pinned = !item.pinned;
-        let now_pinned = item.pinned;
-        let pinned_count = self.0.iter().take_while(|c| c.pinned).count();
-        if now_pinned {
-            self.0.insert(0, item);
-        } else {
-            self.0.insert(pinned_count, item);
-        }
-        now_pinned
-    }
-
-    pub fn remove(&mut self, text: &str) -> bool {
-        let before = self.0.len();
-        self.0.retain(|c| c.text != text);
-        self.0.len() != before
-    }
-
-    pub fn clear_unpinned(&mut self) -> bool {
-        let before = self.0.len();
-        self.0.retain(|c| c.pinned);
-        self.0.len() != before
-    }
+/// The window does not wait for the disk.
+fn save_in_background(name: &str, text: Option<String>) {
+    let (Some(path), Some(text)) = (data_file(name), text) else { return };
+    std::thread::spawn(move || {
+        let _ = write_data(&path, &text);
+    });
 }
 
 // ---------- Frecency store ----------
 
-fn frecency_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\frecency.json"))
-}
-
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    smooth_platform::util::now().max(0) as u64
 }
-
 #[derive(Default, Clone)]
 pub struct Frecency {
     entries: HashMap<String, (u32, u64)>,
@@ -2060,7 +1644,7 @@ pub struct Frecency {
 
 impl Frecency {
     pub fn load() -> Self {
-        let Some(path) = frecency_file() else { return Self::default() };
+        let Some(path) = data_file("frecency.json") else { return Self::default() };
         let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
         let entries = serde_json::from_str::<HashMap<String, (u32, u64)>>(&text).unwrap_or_default();
         Self { entries }
@@ -2089,24 +1673,11 @@ impl Frecency {
     }
 
     pub fn save_async(&self) {
-        let Some(path) = frecency_file() else { return };
-        let snapshot = self.entries.clone();
-        std::thread::spawn(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string(&snapshot) {
-                let _ = std::fs::write(path, json);
-            }
-        });
+        save_in_background("frecency.json", serde_json::to_string(&self.entries).ok());
     }
 }
 
 // ---------- Launcher visual & window preferences ----------
-
-fn prefs_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\prefs.json"))
-}
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LauncherPrefs {
@@ -2120,21 +1691,170 @@ pub struct LauncherPrefs {
 
 impl LauncherPrefs {
     pub fn load() -> Self {
-        let Some(path) = prefs_file() else { return Self::default() };
+        let Some(path) = data_file("prefs.json") else { return Self::default() };
         let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
         serde_json::from_str::<Self>(&text).unwrap_or_default()
     }
 
     pub fn save_async(&self) {
-        let Some(path) = prefs_file() else { return };
-        let snapshot = self.clone();
-        std::thread::spawn(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-                let _ = std::fs::write(path, format!("{json}\n"));
-            }
-        });
+        save_in_background("prefs.json", serde_json::to_string_pretty(self).ok().map(|json| json + "\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn screenshots_come_newest_first_with_thumbnails() {
+        let shots = super::screenshots();
+        let time = |p: &std::path::PathBuf| p.metadata().unwrap().modified().unwrap();
+        assert!(shots.windows(2).all(|w| time(&w[0]) >= time(&w[1])));
+        if let Some(first) = shots.first() {
+            assert!(crate::icons::thumbnail(&first.display().to_string(), 320).is_some());
+        }
+    }
+
+    /// Replaces whatever is on the clipboard, so it only runs when asked.
+    #[test]
+    #[ignore]
+    fn copies_a_screenshot_as_bitmap_and_png() {
+        use windows::Win32::System::{DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Ole::CF_DIB};
+        let first = super::screenshots().into_iter().next().expect("a screenshot");
+        assert!(super::copy_image(&first).is_some());
+        unsafe {
+            assert!(IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok());
+            assert!(IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("PNG"))).is_ok());
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn calc_handles_math_and_ignores_words() {
+        assert_eq!(calc("12*7.5").as_deref(), Some("90"));
+        assert_eq!(calc("7/2").as_deref(), Some("3.5"));
+        assert_eq!(calc("0.1+0.2").as_deref(), Some("0.3"));
+        assert_eq!(calc("2^10").as_deref(), Some("1024"));
+        assert_eq!(calc("spotify"), None);
+        assert_eq!(calc("42"), None);
+        assert_eq!(calc("-5"), None);
+        assert_eq!(calc("1/0"), None);
+    }
+
+    #[test]
+    fn noise_filter_keeps_real_files() {
+        assert!(is_noise(r"C:\Users\me\AppData\Local\Packages\Spotify\LocalCache"));
+        assert!(is_noise(r"C:\Users\me\arklight\target\debug\arklight.exe"));
+        assert!(!is_noise(r"C:\Users\me\arklight"));
+        assert!(!is_noise(r"C:\Users\me\Documents\report.pdf"));
+        assert!(is_noise(r"C:\Users\me\.cursor\extensions\x.pyi"));
+        assert!(is_noise(r"C:\msys64\usr\share\man"));
+    }
+
+    #[test]
+    fn google_url_encodes() {
+        assert_eq!(google_url("c++ & rust"), "https://www.google.com/search?q=c%2B%2B+%26+rust");
+    }
+
+    #[test]
+    fn unit_conversions_work_and_ignore_non_conversions() {
+        assert_eq!(calc("5 km in mi").as_deref(), Some("3.1069 mi"));
+        assert_eq!(calc("72 f in c").as_deref(), Some("22.2222 °C"));
+        assert_eq!(calc("0 c to k").as_deref(), Some("273.15 K"));
+        assert_eq!(calc("2048 mib in gib").as_deref(), Some("2 GiB"));
+        assert_eq!(calc("2 h in min").as_deref(), Some("120 min"));
+        assert_eq!(calc("5 km in kg"), None);
+        assert_eq!(calc("open in arke"), None);
+        assert_eq!(calc("5 in to cm").as_deref(), Some("12.7 cm"));
+        assert_eq!(calc("5 in in cm").as_deref(), Some("12.7 cm"));
+        assert_eq!(calc("1,000 m to km").as_deref(), Some("1 km"));
+        assert_eq!(calc("1,5 m to cm"), None);
+        assert_eq!(calc("100 km/h in mph").as_deref(), Some("62.1371 mph"));
+        assert_eq!(calc("100 mbps to mb/s").as_deref(), Some("12.5 MB/s"));
+        assert_eq!(calc("7 days to die"), None);
+    }
+
+    #[test]
+    fn converts_currencies() {
+        let json = r#"{"base_code":"USD","time_last_update_utc":"Wed, 23 Dec 2026 00:02:31 +0000","rates":{"USD":1,"EGP":50,"EUR":0.8,"GBP":0.5,"BAD":0}}"#;
+        let rates = parse_rates(json).unwrap();
+        assert_eq!(rates.date, "23 Dec 2026");
+        let conv = |q: &str| currency_convert(q, &rates);
+        assert_eq!(conv("100 usd to egp").as_deref(), Some("5000.00 EGP"));
+        assert_eq!(conv("$1,000.50 in EGP").as_deref(), Some("50025.00 EGP"));
+        assert_eq!(conv("100€ to usd").as_deref(), Some("125.00 USD"));
+        assert_eq!(conv("10 pounds to le").as_deref(), Some("1000.00 EGP"));
+        assert_eq!(conv("usd to egp").as_deref(), Some("50.00 EGP"));
+        assert_eq!(conv("1 egp to usd").as_deref(), Some("0.02 USD"));
+        assert_eq!(conv("5 bad to usd"), None);
+        assert_eq!(guess_conversions("$100", &rates, "egp"), ["5000.00 EGP", "80.00 EUR", "50.00 GBP"]);
+        assert_eq!(guess_conversions("$100", &rates, "usd"), ["80.00 EUR", "50.00 GBP"]);
+        assert_eq!(guess_conversions("$100", &rates, ""), ["80.00 EUR", "50.00 GBP"]);
+        assert_eq!(guess_conversions("5 km", &rates, "usd"), ["3.1069 mi"]);
+        assert_eq!(guess_conversions("72f", &rates, "usd"), ["22.2222 °C"]);
+        assert!(guess_conversions("7 days", &rates, "usd").is_empty());
+        assert!(guess_conversions("spotify", &rates, "usd").is_empty());
+    }
+
+    #[test]
+    #[ignore = "downloads live rates"]
+    fn downloads_live_rates() {
+        assert!(refresh_rates());
+        println!("{:?}", calc_rows("100 usd"));
+        assert_eq!(calc_rows("100 usd to egp").len(), 1);
+    }
+
+    #[test]
+    fn parses_git_remote_urls() {
+        let ssh = parse_git_config_origin("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Nezar-Mansour/arklight.git\n");
+        assert_eq!(ssh.as_deref(), Some("https://github.com/Nezar-Mansour/arklight"));
+        let https = parse_git_config_origin("[remote \"origin\"]\n\turl = https://github.com/foo/bar.git\n");
+        assert_eq!(https.as_deref(), Some("https://github.com/foo/bar"));
+    }
+
+    #[test]
+    fn validates_rename_names() {
+        let tmp = std::env::temp_dir().join("arklight_rename_test.txt");
+        let _ = std::fs::write(&tmp, "hi");
+        assert!(rename_path(&tmp, "").is_err());
+        assert!(rename_path(&tmp, "a\\b.txt").is_err());
+        assert!(rename_path(&tmp, "..").is_err());
+        let renamed = rename_path(&tmp, "arklight_rename_test_2.txt").unwrap();
+        assert!(renamed.exists());
+        let _ = std::fs::remove_file(&renamed);
+    }
+
+    #[test]
+    fn discovers_open_with_apps_for_txt() {
+        let apps = open_with_apps(Path::new(r"C:\tmp\example.txt"));
+        assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn detects_zed_and_renotepad_editors() {
+        let root = std::env::temp_dir().join(format!("arklight_editors_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("local");
+        let pf = root.join("pf");
+        let pf86 = root.join("pf86");
+
+        let zed_winget = local.join(r"Microsoft\WinGet\Packages\ZedIndustries.Zed_123\Zed.exe");
+        let renotepad = local.join(r"Programs\RENotepad\RENotepad.exe");
+        std::fs::create_dir_all(zed_winget.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(renotepad.parent().unwrap()).unwrap();
+        std::fs::write(&zed_winget, b"").unwrap();
+        std::fs::write(&renotepad, b"").unwrap();
+
+        let found = detect_editors_in(&local, &pf, &pf86, None, &[]);
+        assert!(found.iter().any(|h| h.name == "Zed" && h.exe == zed_winget));
+        assert!(found.iter().any(|h| h.name == "RENotepad" && h.exe == renotepad));
+
+        // Direct %LOCALAPPDATA%\Programs\Zed\Zed.exe takes precedence over WinGet package path.
+        let zed_direct = local.join(r"Programs\Zed\Zed.exe");
+        std::fs::create_dir_all(zed_direct.parent().unwrap()).unwrap();
+        std::fs::write(&zed_direct, b"").unwrap();
+        let found2 = detect_editors_in(&local, &pf, &pf86, None, &[]);
+        assert!(found2.iter().any(|h| h.name == "Zed" && h.exe == zed_direct));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

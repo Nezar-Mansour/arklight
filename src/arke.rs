@@ -235,11 +235,10 @@ pub fn parse_state(reply: &Value) -> ArkeState {
             let tab_active = tab["active"].as_bool() == Some(true);
             for pane in tab["panes"].as_array().into_iter().flatten() {
                 let pane_active = pane["active"].as_bool() == Some(true);
-                if let Some(loc) = parse_location(&pane["location"]) {
-                    if !tabs.contains(&loc) {
+                if let Some(loc) = parse_location(&pane["location"])
+                    && !tabs.contains(&loc) {
                         tabs.push(loc);
                     }
-                }
                 if win_active && tab_active && pane_active {
                     for s in pane["selection"].as_array().into_iter().flatten() {
                         if selection.len() >= 10 {
