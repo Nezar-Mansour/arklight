@@ -107,7 +107,7 @@ pub(crate) struct Launcher {
     watching_audio: bool,
     /// Last recorded window origin to distinguish real user drags from initial placement.
     last_origin: (f32, f32),
-    /// Suppress persisting position briefly while programmatically recentering.
+    /// Do not save the position while the window is being placed by us: when it opens and when it is recentred.
     suppress_pos_save: bool,
     /// Our keys run before the search box's own bindings (Enter, arrows), which would eat them.
     _keys: gpui::Subscription,
@@ -147,7 +147,10 @@ impl Launcher {
         });
         // Close when the user clicks away, like Raycast (and stop per-app audio watch if active).
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                // It is on screen, where it belongs. From here on only the user moves it.
+                this.suppress_pos_save = false;
+            } else {
                 if this.watching_audio {
                     this.watching_audio = false;
                     if let Some(b) = shell_bridge(cx) {
@@ -186,7 +189,7 @@ impl Launcher {
             tor_loading: false,
             watching_audio: false,
             last_origin,
-            suppress_pos_save: false,
+            suppress_pos_save: true,
             _keys: keys,
             _input_sub,
             _bounds_sub,
@@ -288,7 +291,8 @@ pub(crate) fn toggle(cx: &mut App) {
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: true,
-        show: true,
+        // Hidden until it is drawn: `activate_window` below shows it, and drawing comes first then.
+        show: false,
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
@@ -302,8 +306,8 @@ pub(crate) fn toggle(cx: &mut App) {
     cx.spawn(async move |cx| {
         if let Ok(handle) = handle.await {
             cx.update(|cx| {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 extras::round_corners();
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 cx.global_mut::<OpenWindow>().0 = Some(handle.into());
             });
         }

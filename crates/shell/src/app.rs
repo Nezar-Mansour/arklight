@@ -67,6 +67,8 @@ pub enum Tick {
     Files,
     Towns,
     Rescan,
+    /// Ask the monitors how bright they are.
+    Light,
     Weather,
     Calendars,
     Github,
@@ -341,7 +343,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Light, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -628,6 +630,9 @@ impl App {
                 if q.chars().count() >= 2 {
                     jobs::towns(&self.link, &q);
                 }
+            }
+            Tick::Light => {
+                let _ = self.to.light.send(power::Cmd::Refresh);
             }
             Tick::Rescan => {
                 if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
@@ -1622,7 +1627,8 @@ impl App {
             What::Quick(q) => {
                 self.st.mode = power::mode();
                 self.st.plans = power::plans();
-                let _ = self.to.light.send(power::Cmd::Refresh);
+                // Monitors take their time to answer, so the panel opens first.
+                self.later(Tick::Light, 500);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
