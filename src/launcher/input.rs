@@ -1086,7 +1086,10 @@ impl Launcher {
                 cx.notify();
                 return false;
             }
-            Target::Process(_) if self.armed.as_ref() != Some(&entry.label) => {
+            // Installers of other projects only start when asked twice, like everything else that can't be undone here.
+            Target::Process(_) | Target::SuiteInstallAll | Target::SuiteApp { installed: false, .. }
+                if self.armed.as_ref() != Some(&entry.label) =>
+            {
                 self.armed = Some(entry.label.clone());
                 self.rebuild(cx);
                 cx.notify();

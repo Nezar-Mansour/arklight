@@ -54,6 +54,14 @@ const WINDOW_DRAG: f32 = 14.0;
 const NOTCH: f32 = 92.0;
 
 impl App {
+    /// The pointer or the keyboard is on a button that ends a program.
+    pub fn on_end_button(&self) -> bool {
+        let pointed = self.hover.and_then(|(w, s, p)| Some((w, s, p?)));
+        [pointed, self.focus].into_iter().flatten().any(|(w, s, p)| {
+            let spot = self.index(w).and_then(|n| self.screens[n].spot(s, p));
+            spot.is_some_and(|(s, _)| matches!(s.act, Act::AskEnd(_) | Act::EndProgram(_)))
+        })
+    }
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
     }

@@ -18,15 +18,23 @@ pub fn path() -> Option<PathBuf> {
     extras::data_file("scratchpad.md")
 }
 
-pub fn load_from(path: &std::path::Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+/// The notes, or why they can't be read. Whoever writes them back must stop then, or they would be gone.
+fn read_from(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Could not read scratchpad: {e}")),
     };
-    text.lines()
+    Ok(text
+        .lines()
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
         .map(ToString::to_string)
-        .collect()
+        .collect())
+}
+
+pub fn load_from(path: &std::path::Path) -> Vec<String> {
+    read_from(path).unwrap_or_default()
 }
 
 pub fn load() -> Vec<String> {
@@ -50,9 +58,8 @@ pub fn add_in(path: &std::path::Path, raw: &str) -> Result<String, String> {
     if let Some(rest) = line.strip_prefix("[] ").or_else(|| line.strip_prefix("[ ] ")) {
         line = format!("- [ ] {}", rest.trim());
     }
-    let mut lines = load_from(path);
+    let mut lines = read_from(path)?;
     lines.insert(0, line.clone());
-    lines.truncate(200);
     save_to(path, &lines)?;
     Ok(line)
 }
@@ -65,7 +72,7 @@ pub fn add(raw: &str) -> Result<String, String> {
 /// If the line at `index` is a markdown checkbox (`- [ ] ` / `- [x] `), toggle it and return `Ok(Some(checked))`.
 /// Otherwise return `Ok(None)` so the caller copies the note text instead.
 pub fn toggle_checkbox_in(path: &std::path::Path, index: usize) -> Result<Option<bool>, String> {
-    let mut lines = load_from(path);
+    let mut lines = read_from(path)?;
     let Some(line) = lines.get_mut(index) else {
         return Ok(None);
     };
@@ -90,7 +97,7 @@ pub fn toggle_checkbox(index: usize) -> Result<Option<bool>, String> {
 }
 
 pub fn delete_in(path: &std::path::Path, index: usize) -> Result<(), String> {
-    let mut lines = load_from(path);
+    let mut lines = read_from(path)?;
     if index < lines.len() {
         lines.remove(index);
         save_to(path, &lines)?;
@@ -186,6 +193,25 @@ mod tests {
 
         delete_in(&file, 0).unwrap();
         assert_eq!(load_from(&file), vec!["buy coffee"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_note_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("arklight-notes-kept-{}", std::process::id()));
+        let file = dir.join("scratchpad.md");
+        let _ = std::fs::remove_dir_all(&dir);
+        for n in 0..250 {
+            add_in(&file, &format!("Note {n}")).unwrap();
+        }
+        assert_eq!(load_from(&file).len(), 250);
+
+        // Not UTF-8: it can't be read, so it must not be written over either.
+        let odd = b"caf\xe9\n";
+        std::fs::write(&file, odd).unwrap();
+        assert!(add_in(&file, "one more").is_err());
+        assert!(delete_in(&file, 0).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), odd);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

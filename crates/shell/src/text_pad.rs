@@ -175,8 +175,11 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
-/// Mask emails, Bearer tokens, JWTs, common API keys, and IPv4 addresses while preserving structure.
+const MASK_REDACTED: &str = "[REDACTED]";
+
+/// Mask passwords, emails, Bearer tokens, JWTs, common API keys, and IPv4 addresses while preserving structure.
 fn redact_text(input: &str) -> String {
+    let input = &redact_labelled(&redact_logins(input));
     let mut out = String::with_capacity(input.len());
     let mut bearer_next = false;
     for chunk in split_preserving_delims(input) {
@@ -193,8 +196,7 @@ fn redact_text(input: &str) -> String {
         }
         if bearer_next {
             bearer_next = false;
-            if chunk.len() >= 8 {
-                const MASK_REDACTED: &str = "[REDACTED]";
+            if chunk.len() >= 8 && !MASK_REDACTED.contains(chunk) {
                 out.push_str(MASK_REDACTED);
                 continue;
             }
@@ -210,10 +212,86 @@ fn redact_text(input: &str) -> String {
             out.push_str(mask);
             out.push_str(trail);
         } else {
-            out.push_str(chunk);
+            // Links and the like: `http://192.168.1.5/login`, `10.0.0.0/24`.
+            for part in chunk.split_inclusive([':', '/', '?', '&']) {
+                let (lead, core, trail) = trim_token_punct(part);
+                out.push_str(lead);
+                out.push_str(redact_token(core).unwrap_or(core));
+                out.push_str(trail);
+            }
         }
     }
     out
+}
+
+/// The name and password in `postgres://name:password@host`.
+fn redact_logins(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        out.push_str(before);
+        let host_end = after.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'')).unwrap_or(after.len());
+        rest = after;
+        if let Some(login) = after[..host_end].rfind('@') {
+            out.push_str(MASK_REDACTED);
+            rest = &after[login..];
+        }
+    }
+    out + rest
+}
+
+/// What follows `password=`, `"api_key":` and the like, whatever it looks like: up to its closing quote, or
+/// up to the next space.
+fn redact_labelled(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find([':', '=']) {
+        let (before, after) = rest.split_at(at + 1);
+        out.push_str(before);
+        rest = after;
+        if !names_a_secret(&before[..at]) {
+            continue;
+        }
+        let value = after.trim_start_matches([' ', '\t', ':', '=', '>']);
+        out.push_str(&after[..after.len() - value.len()]);
+        rest = value;
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'));
+        if let Some(q) = quote {
+            out.push(q);
+            rest = &rest[1..];
+        } else if let Some(kind) = ["Bearer ", "Basic "].iter().find(|k| rest.get(..k.len()).is_some_and(|r| r.eq_ignore_ascii_case(k))) {
+            out.push_str(&rest[..kind.len()]);
+            rest = &rest[kind.len()..];
+        }
+        let mut escaped = false;
+        let end = rest
+            .find(|c: char| {
+                let ends = c == '\n' || if quote.is_some() { !escaped && Some(c) == quote } else { c.is_whitespace() };
+                escaped = c == '\\' && !escaped;
+                ends
+            })
+            .unwrap_or(rest.len());
+        let secret = if quote.is_some() { &rest[..end] } else { rest[..end].trim_end_matches([',', ';', ')', '}']) };
+        if !secret.is_empty() {
+            out.push_str(MASK_REDACTED);
+        }
+        rest = &rest[secret.len()..];
+    }
+    out + rest
+}
+
+/// Whether text ends in a word like `DB_PASSWORD`, `"client-secret"` or `API key`.
+fn names_a_secret(before: &str) -> bool {
+    let before = before.trim_end_matches([' ', '\t', '"', '\'', '`']);
+    let label = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ');
+    let start = before.char_indices().rev().take_while(|(_, c)| label(*c)).last().map_or(before.len(), |(i, _)| i);
+    let name: String = before[start..].chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    const NAMES: [&str; 11] = [
+        "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "accesskey", "secretkey", "privatekey",
+        "authorization",
+    ];
+    NAMES.iter().any(|n| name.ends_with(n)) || before[start..].rsplit([' ', '_', '-', '.']).next().is_some_and(|w| w.eq_ignore_ascii_case("pass"))
 }
 
 fn is_token_delim(c: char) -> bool {
@@ -357,6 +435,10 @@ struct PadSession {
     hud: Option<String>,
     stats: (usize, usize, usize),
     undo_stack: Vec<String>,
+    /// The text as it was last copied, saved or found: closing loses nothing then.
+    kept: String,
+    /// The message that something would be lost is up, so closing again means it.
+    leaving: bool,
     edit_hwnd: HWND,
     font_sans: HFONT,
     font_mono: HFONT,
@@ -533,6 +615,18 @@ impl PadSession {
 
     fn set_hud(&mut self, msg: impl Into<String>) {
         self.hud = Some(msg.into());
+        self.leaving = false;
+    }
+
+    /// For Esc, the cross and Alt+F4. Text that is nowhere else is only thrown away when asked twice.
+    fn may_close(&mut self) -> bool {
+        let text = self.read_text();
+        if self.leaving || text.trim().is_empty() || text == self.kept {
+            return true;
+        }
+        self.set_hud("Not saved · close again to discard");
+        self.leaving = true;
+        false
     }
 
     /// Returns `Some(new_text)` to apply via `SetWindowTextW` after dropping the `PAD` borrow.
@@ -603,7 +697,10 @@ impl PadSession {
         );
         let dest = dir.join(&name);
         match smooth_core::store::write_atomic(&dest, text.as_bytes()) {
-            Ok(()) => self.set_hud(format!("Saved {name}")),
+            Ok(()) => {
+                self.kept = text;
+                self.set_hud(format!("Saved {name}"));
+            }
             Err(_) => self.set_hud("Could not save file"),
         }
     }
@@ -620,14 +717,24 @@ impl PadSession {
             return;
         };
         let path = PathBuf::from(appdata).join("arklight").join("scratchpad.md");
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(notes) => notes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            // Writing now would replace notes that are still in there.
+            Err(_) => {
+                self.set_hud("Could not read Scratchpad");
+                return;
+            }
+        };
         let mut lines: Vec<String> = existing.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).map(ToString::to_string).collect();
         let entry = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
         lines.insert(0, entry);
-        lines.truncate(200);
         let body = format!("{}\n", lines.join("\n"));
         match smooth_core::store::write_atomic(&path, body.as_bytes()) {
-            Ok(()) => self.set_hud("Saved to Scratchpad"),
+            Ok(()) => {
+                self.kept = text;
+                self.set_hud("Saved to Scratchpad");
+            }
             Err(_) => self.set_hud("Scratchpad write failed"),
         }
     }
@@ -635,6 +742,7 @@ impl PadSession {
     /// Returns `true` when the caller should destroy the window (outside the `PAD` borrow!).
     fn finish_copy(&mut self, paste: bool) -> bool {
         let text = self.read_text();
+        self.kept.clone_from(&text);
         let paste_to = if paste && self.before_hwnd != 0 { Some(self.before_hwnd) } else { None };
         self.link.send(Msg::TextPadDone {
             stash_id: self.stash_id,
@@ -836,6 +944,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         if let Ok(mut slot) = cell.try_borrow_mut() {
                             if let Some(pad) = slot.as_mut() {
                                 pad.refresh_stats();
+                                pad.leaving = false;
                             }
                         }
                     });
@@ -849,6 +958,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Ok(mut slot) = cell.try_borrow_mut() {
                         if let Some(pad) = slot.as_mut() {
                             pad.hud = None;
+                            pad.leaving = false;
                         }
                     }
                 });
@@ -949,6 +1059,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_LBUTTONDOWN => {
                 let mut close_now = false;
+                let mut ask_close = false;
                 let mut set_text: Option<(HWND, String)> = None;
                 let mut set_pin: Option<bool> = None;
                 let mut set_font: Option<(HWND, HFONT)> = None;
@@ -975,7 +1086,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                                 set_font = Some(pad.toggle_mono());
                                 flash_hud = true;
                             }
-                            PadBtn::Close => close_now = true,
+                            PadBtn::Close => ask_close = true,
                             PadBtn::Transform(t) => {
                                 if let Some(next) = pad.run_transform(t) {
                                     set_text = Some((pad.edit_hwnd, next));
@@ -1039,6 +1150,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 if close_now {
                     let _ = DestroyWindow(hwnd);
+                } else if ask_close {
+                    SendMessageW(hwnd, WM_CLOSE, None, None);
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                let may = PAD.with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(PadSession::may_close)).unwrap_or(true));
+                if may {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    schedule_hud_redraw(hwnd);
                 }
                 return LRESULT(0);
             }
@@ -1171,6 +1293,8 @@ fn run_pad(stash_id: Option<u64>, initial: String, pal: Palette, link: Link, bef
 
         let wide_init: Vec<u16> = to_crlf(&initial).encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(edit_hwnd, PCWSTR(wide_init.as_ptr()));
+        // What comes from the clipboard history is still in there. What was typed in the launcher is only here.
+        let kept = if stash_id.is_some() { read_edit_text(edit_hwnd) } else { String::new() };
         // Allow editing large clipboard texts up to 2 MB.
         SendMessageW(edit_hwnd, 0x00C5 /* EM_SETLIMITTEXT */, Some(WPARAM(2 * 1024 * 1024)), Some(LPARAM(0)));
 
@@ -1214,6 +1338,8 @@ fn run_pad(stash_id: Option<u64>, initial: String, pal: Palette, link: Link, bef
             hud: Some("Ctrl+Enter Paste Back · Ctrl+Shift+C Copy · Esc Close".into()),
             stats,
             undo_stack: Vec::new(),
+            kept,
+            leaving: false,
             edit_hwnd,
             font_sans,
             font_mono,
@@ -1238,7 +1364,7 @@ fn run_pad(stash_id: Option<u64>, initial: String, pal: Palette, link: Link, bef
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 match vk {
                     VK_ESCAPE => {
-                        let _ = DestroyWindow(hwnd);
+                        SendMessageW(hwnd, WM_CLOSE, None, None);
                         continue;
                     }
                     VK_A if ctrl => {
@@ -1317,6 +1443,97 @@ mod tests {
         assert!(out.contains("[SECRET]"), "{out}");
         assert!(out.contains("[JWT]"), "{out}");
         assert!(!out.contains("alice@example.com") && !out.contains("192.168.1.42") && !out.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn redact_masks_labelled_secrets_logins_and_addresses_in_links() {
+        let redact = |s: &str| apply_transform(s, Transform::Redact).unwrap();
+        for (src, want) in [
+            ("password=hunter2", "password=[REDACTED]"),
+            ("Password: hunter2, user: bob", "Password: [REDACTED], user: bob"),
+            ("my API key: abc123", "my API key: [REDACTED]"),
+            ("export DB_PASSWORD='two words' # x", "export DB_PASSWORD='[REDACTED]' # x"),
+            (r#"{"api_key":"a\"b c","n":1}"#, r#"{"api_key":"[REDACTED]","n":1}"#),
+            ("api_key:sk-1234567890abcdef", "api_key:[REDACTED]"),
+            ("client_secret => a:b=c", "client_secret => [REDACTED]"),
+            ("Authorization: Bearer abc/def+ghi==", "Authorization: Bearer [REDACTED]"),
+            ("authorization: Basic dXNlcjpwYXNz", "authorization: Basic [REDACTED]"),
+            ("postgres://bob:p@ss@db.local:5432/app", "postgres://[REDACTED]@db.local:5432/app"),
+            ("https://example.com/?token=abc.def", "https://example.com/?token=[REDACTED]"),
+            ("http://192.168.1.5/login", "http://[IP]/login"),
+            ("10.0.0.0/24 and 10.0.0.7:80", "[IP]/24 and [IP]"),
+            ("mailto:bob@example.com", "[EMAIL]"),
+        ] {
+            assert_eq!(redact(src), want);
+            assert_eq!(redact(want), want, "a second go changes nothing");
+        }
+        for plain in ["max_tokens: 100", "bypass: on", "password:\nnext line", "see https://example.com/a?b=c", "at 10:30, 1.2.3 = ok", "Zażółć: gęślą"] {
+            assert_eq!(redact(plain), plain);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens real windows"]
+    fn closing_asks_before_text_is_lost() {
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let pad = |stash_id: Option<u64>, text: &str| {
+            let (link, _rx) = Link::new(0);
+            let (pal, text) = (Palette::new(true, rgb(0x7aa2f7), 0.62), text.to_string());
+            let thread = std::thread::spawn(move || run_pad(stash_id, text, pal, link, 0).unwrap());
+            // It is shown once it is ready.
+            for _ in 0..500 {
+                match unsafe { FindWindowW(CLASS_NAME, None) } {
+                    Ok(h) if unsafe { IsWindowVisible(h) }.as_bool() => return (h.0 as isize, thread),
+                    _ => wait(10),
+                }
+            }
+            panic!("no pad");
+        };
+        let there = |h: isize| unsafe { IsWindow(Some(HWND(h as _))).as_bool() };
+        let gone = |h: isize| (0..300).any(|_| !there(h) || { wait(10); false });
+        let edit = |h: isize| unsafe { GetDlgItem(Some(HWND(h as _)), EDIT_ID as i32) }.unwrap();
+        let close = |h: isize| unsafe { SendMessageW(HWND(h as _), WM_CLOSE, None, None) };
+        let esc = |h: isize| {
+            unsafe { PostMessageW(Some(edit(h)), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)) }.unwrap();
+            wait(300);
+        };
+        let cross = |h: isize| {
+            let (r, _) = layout_buttons(INIT_W as f32, INIT_H as f32, false).into_iter().find(|(_, b)| *b == PadBtn::Close).unwrap();
+            let at = (r.x as isize + 5) | ((r.y as isize + 5) << 16);
+            unsafe { SendMessageW(HWND(h as _), WM_LBUTTONDOWN, None, Some(LPARAM(at))) };
+        };
+
+        // Typed in the launcher: it is nowhere else. The second go only counts while the message is up.
+        let (h, thread) = pad(None, "only here");
+        esc(h);
+        assert!(there(h), "Esc must ask first");
+        wait(2200);
+        cross(h);
+        assert!(there(h), "the message was gone, so the cross must ask again");
+        cross(h);
+        assert!(gone(h), "asked twice, so it closes");
+        thread.join().unwrap();
+
+        // From the clipboard history: nothing to lose until it is changed.
+        let (h, thread) = pad(Some(1), "from\nhistory");
+        close(h);
+        assert!(gone(h), "nothing would be lost");
+        thread.join().unwrap();
+        let (h, thread) = pad(Some(1), "from\nhistory");
+        write_edit_text(edit(h), "changed");
+        esc(h);
+        assert!(there(h), "the change would be lost");
+        unsafe { SendMessageW(edit(h), WM_CHAR, Some(WPARAM('x' as usize)), None) };
+        esc(h);
+        assert!(there(h), "typing on takes the first go back");
+        esc(h);
+        assert!(gone(h));
+        thread.join().unwrap();
+
+        let (h, thread) = pad(None, "");
+        esc(h);
+        assert!(gone(h), "an empty pad just closes");
+        thread.join().unwrap();
     }
 
     #[test]

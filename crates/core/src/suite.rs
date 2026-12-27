@@ -67,6 +67,8 @@ pub struct CompanionAsset {
     pub filename: String,
     pub download_url: String,
     pub size: u64,
+    /// SHA-256 in small hexadecimal letters, if GitHub gives one.
+    pub sum: Option<String>,
 }
 
 /// Pick the best x64 Windows installer (`.exe` / `.msi`) from a GitHub Releases API JSON payload.
@@ -94,6 +96,7 @@ pub fn pick_installer_asset(id: &str, json: &str) -> Option<CompanionAsset> {
             filename: name.to_string(),
             download_url: url.to_string(),
             size: a["size"].as_u64().unwrap_or(0),
+            sum: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase),
         };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, cand));
@@ -160,11 +163,12 @@ mod tests {
             "assets": [
                 {"name": "arke-arm64-setup.exe", "browser_download_url": "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-arm64-setup.exe", "size": 100},
                 {"name": "arke-setup.exe.sha256", "browser_download_url": "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-setup.exe.sha256", "size": 64},
-                {"name": "arke-setup.exe", "browser_download_url": "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-setup.exe", "size": 12000000}
+                {"name": "arke-setup.exe", "browser_download_url": "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-setup.exe", "size": 12000000, "digest": "sha256:55E8D525"}
             ]
         }"#;
         let a = pick_installer_asset("arke", arke_json).unwrap();
         assert_eq!(a.filename, "arke-setup.exe");
+        assert_eq!(a.sum.as_deref(), Some("55e8d525"));
 
         let argus_json = r#"{
             "tag_name": "v0.9.2",
@@ -175,6 +179,7 @@ mod tests {
         }"#;
         let g = pick_installer_asset("argus", argus_json).unwrap();
         assert_eq!(g.filename, "Argus_0.9.2_x64-setup.exe");
+        assert_eq!(g.sum, None);
 
         let frame_json = r#"{
             "tag_name": "v3.4.0",

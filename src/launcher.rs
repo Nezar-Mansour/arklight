@@ -34,8 +34,16 @@ impl Global for OpenWindow {}
 /// Remembers the last active browsing/utility mode for 60 seconds so reopening Arklight
 /// right after copying or dragging a screenshot, clip, emoji, or snippet returns straight there.
 #[derive(Default)]
-pub(crate) struct LastLauncherMode(pub Option<(String, Instant)>);
+pub(crate) struct LastLauncherMode(Option<ModeMemory>);
 impl Global for LastLauncherMode {}
+
+struct ModeMemory {
+    query: String,
+    at: Instant,
+    /// Asked for by a shortcut (`note ` by `Win+Shift+N`), so what is typed next belongs after it. A mode
+    /// that merely comes back from last time is selected instead, and typing replaces it.
+    asked_for: bool,
+}
 
 const MODE_MEMORY_TTL: Duration = Duration::from_secs(60);
 
@@ -383,11 +391,14 @@ impl Launcher {
         };
         let restored = cx
             .try_global::<LastLauncherMode>()
-            .and_then(|m| m.0.clone())
-            .filter(|(q, at)| at.elapsed() < MODE_MEMORY_TTL && is_sticky_mode(q))
-            .map(|(q, _)| q);
-        if let Some(prev_q) = restored {
-            this.set_query_text(&prev_q, window, cx);
+            .and_then(|m| m.0.as_ref())
+            .filter(|m| m.at.elapsed() < MODE_MEMORY_TTL && is_sticky_mode(&m.query))
+            .map(|m| (m.query.clone(), m.asked_for));
+        if let Some((query, asked_for)) = restored {
+            this.set_query_text(&query, window, cx);
+            if !asked_for {
+                this.input.update(cx, |s, cx| s.select_all(window, cx));
+            }
         } else {
             this.rebuild(cx);
         }
@@ -411,7 +422,7 @@ impl Launcher {
         if cx.has_global::<LastLauncherMode>() {
             let slot = cx.global_mut::<LastLauncherMode>();
             if is_sticky_mode(&self.query) {
-                slot.0 = Some((self.query.clone(), Instant::now()));
+                slot.0 = Some(ModeMemory { query: self.query.clone(), at: Instant::now(), asked_for: false });
             } else {
                 slot.0 = None;
             }
@@ -479,7 +490,8 @@ pub(crate) fn show(cx: &mut App) {
 /// Opens (or focuses) the launcher directly into a specific mode query (e.g. `"note "` from `Win+Shift+N`).
 pub(crate) fn open_with_query(cx: &mut App, query: &str) {
     if cx.has_global::<LastLauncherMode>() {
-        cx.global_mut::<LastLauncherMode>().0 = Some((query.to_string(), Instant::now()));
+        cx.global_mut::<LastLauncherMode>().0 =
+            Some(ModeMemory { query: query.to_string(), at: Instant::now(), asked_for: true });
     }
     if let Some(handle) = cx.global::<OpenWindow>().0
         && handle.update(cx, |_, window, _| window.remove_window()).is_ok()

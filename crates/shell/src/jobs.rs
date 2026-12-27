@@ -33,6 +33,8 @@ pub enum Msg {
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    /// A program that Windows did not let us end.
+    NotEnded(String),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
@@ -71,6 +73,8 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// Arklight's built-in Liquid Glass snipper finished exporting a capture.
     Snipped { path: Option<String>, saved_as: bool },
+    /// The screenshot could not go where it was asked to: whether it is on the clipboard and in Screenshots instead.
+    SnipNotSaved { copied: bool, kept: bool },
     /// Offline WinRT OCR text extraction finished.
     OcrDone(Result<String, String>),
     /// A newly finished file landed in `%USERPROFILE%\Downloads`.
@@ -222,9 +226,9 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     })
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+/// Measures the computer when asked, and lists the programs if something to compare them by is given.
+pub fn stats(link: &Link) -> Sender<Option<os::stats::By>> {
+    let (tx, rx) = channel::<Option<os::stats::By>>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
@@ -233,10 +237,19 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
                 top = t;
             }
             let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|m| s.top(6, m))));
+            link.send(Msg::Stats(now, top.map(|by| s.top(by))));
         }
     });
     tx
+}
+/// End a program and all its processes.
+pub fn end_program(link: &Link, exe: String) {
+    let link = link.clone();
+    thread("end", move || {
+        if !os::wins::end_program(&exe) {
+            link.send(Msg::NotEnded(exe));
+        }
+    });
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);

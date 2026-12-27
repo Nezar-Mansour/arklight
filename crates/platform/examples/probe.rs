@@ -78,12 +78,13 @@ fn main() {
             "stats" => {
                 let mut s = stats::Sampler::default();
                 s.sample();
-                s.top(5, false);
+                s.top(stats::By::Network);
                 wait(500);
                 let t = Instant::now();
                 println!("{:?} in {:?}", s.sample(), t.elapsed());
                 let t = Instant::now();
-                println!("{:#?} in {:?}", s.top(4, false), t.elapsed());
+                let top = s.top(stats::By::Network);
+                println!("{:#?} of {} in {:?}", &top[..top.len().min(4)], top.len(), t.elapsed());
             }
             "clip" => println!(
                 "{}",

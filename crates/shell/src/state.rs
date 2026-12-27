@@ -165,6 +165,11 @@ pub enum Act {
     CloseApp(String),
     EndTask(String),
     EndProcess(u32),
+    /// Ask in its row whether a program should be ended; `None`: no longer.
+    AskEnd(Option<String>),
+    EndProgram(String),
+    /// Show all programs in the processor, memory and network panels, or only the first few.
+    AllTasks,
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
@@ -411,6 +416,9 @@ pub struct State {
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    pub all_tasks: bool,
+    /// The program that is about to be ended, once that is confirmed.
+    pub ending: Option<String>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -540,6 +548,8 @@ impl State {
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
+            all_tasks: false,
+            ending: None,
             drafts: Default::default(),
             field: None,
             results: vec![],
