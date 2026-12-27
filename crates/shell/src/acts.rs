@@ -446,7 +446,8 @@ impl App {
         };
         match resolve_media_target(&source, &self.st.wins, &self.st.owner, &self.st.apps) {
             MediaTarget::Windows(hwnds, owner_id) => {
-                let click = self.click_on(&hwnds, self.in_use());
+                // Bring the most recently used player window forward without cycling away or putting it away.
+                let click = self.click_on(&hwnds, None);
                 self.close(false);
                 if let Some(id) = owner_id {
                     self.poke(&id, Poke::Hop(STEP));

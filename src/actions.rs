@@ -946,7 +946,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             } else {
                 cmd.arg(format!("/select,{}", path.display()));
             }
-            let _ = cmd.spawn();
+            check("Explorer", cmd.spawn().map(drop), cx);
         }
         ActionKind::CopyFileToClipboard(path) => {
             if extras::copy_files_to_clipboard(&[path]).is_some() {
@@ -1131,7 +1131,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 warn("The bar isn't running, so the Windows key can't be changed", cx);
             }
         }
-        ActionKind::RunSystem(cmd) => cmd.run(),
+        ActionKind::RunSystem(cmd) => check(cmd.title(), cmd.run(), cx),
         ActionKind::RunProgram(program, args) => {
             let name = Path::new(&program).file_stem().unwrap_or_default().to_string_lossy().into_owned();
             check(&name, Process::new(&program).args(args).creation_flags(CREATE_NO_WINDOW).spawn(), cx);

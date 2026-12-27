@@ -410,34 +410,55 @@ impl System {
         (System::WinKey, "Windows key opens Arklight (on/off)"),
     ];
 
+    pub fn title(self) -> &'static str {
+        Self::ALL.iter().find_map(|&(s, label)| (s == self).then_some(label)).unwrap_or("System command")
+    }
+
     /// Restart, shut down and sign out close everything, so they take a second Enter.
     /// Emptying the bin gets Windows' own confirmation dialog.
     pub fn needs_confirm(self) -> bool {
         matches!(self, System::Restart | System::ShutDown | System::SignOut)
     }
 
-    pub fn run(self) {
+    pub fn run(self) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
         let shutdown = |args: &[&str]| {
-            let _ = std::process::Command::new("shutdown.exe").args(args).spawn();
+            std::process::Command::new("shutdown.exe")
+                .args(args)
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map(drop)
         };
         unsafe {
             match self {
                 System::Lock => {
                     let _ = LockWorkStation();
+                    Ok(())
                 }
                 System::Sleep => {
                     let _ = SetSuspendState(false, false, false);
+                    Ok(())
                 }
                 System::Restart => shutdown(&["/r", "/t", "0"]),
                 System::ShutDown => shutdown(&["/s", "/t", "0"]),
                 System::SignOut => shutdown(&["/l"]),
-                System::PlayPause => media_key(VK_MEDIA_PLAY_PAUSE),
-                System::NextTrack => media_key(VK_MEDIA_NEXT_TRACK),
-                System::PrevTrack => media_key(VK_MEDIA_PREV_TRACK),
+                System::PlayPause => {
+                    media_key(VK_MEDIA_PLAY_PAUSE);
+                    Ok(())
+                }
+                System::NextTrack => {
+                    media_key(VK_MEDIA_NEXT_TRACK);
+                    Ok(())
+                }
+                System::PrevTrack => {
+                    media_key(VK_MEDIA_PREV_TRACK);
+                    Ok(())
+                }
                 // The shell owns that key: `actions::execute` asks it.
-                System::WinKey => {}
+                System::WinKey => Ok(()),
                 System::EmptyRecycleBin => {
                     let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
+                    Ok(())
                 }
             }
         }
