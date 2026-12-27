@@ -80,5 +80,12 @@ windows = { workspace = true }
 lto = "fat"
 codegen-units = 1
 
+# For trying things on this PC: uses every core instead of optimising the whole program as one piece.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [build-dependencies]
 winresource = "0.1.34"

@@ -1,7 +1,9 @@
 # Installs the release build for this user and starts it at logon.
 # Run it from a normal terminal: a packaged (MSIX) app has its own private copy of %LOCALAPPDATA%.
+# -Build quick installs the one from `cargo build --profile quick`.
+param([ValidateSet('release', 'quick')][string]$Build = 'release')
 $ErrorActionPreference = 'Stop'
-$src = Join-Path $PSScriptRoot '..\target\release\arklight.exe'
+$src = Join-Path $PSScriptRoot "..\target\$Build\arklight.exe"
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\Arklight'
 $exe = Join-Path $dir 'arklight.exe'
 
