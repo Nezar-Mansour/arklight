@@ -10,6 +10,7 @@ use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
+use smooth_core::tasks::Click;
 use smooth_core::{quickadd, Rect};
 use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
@@ -87,7 +88,7 @@ impl App {
                 self.set(|c| c.bar.start_pins = Some(v));
             }
             Act::Uninstall(id) => {
-                self.expect();
+                self.expect(None);
                 self.close(false);
                 if let Some(a) = self.st.app(&id).cloned() {
                     if matches!(a.remove, Remove::Package(_)) {
@@ -209,7 +210,7 @@ impl App {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
                 self.dismiss(id);
                 if let Some(n) = note.filter(|n| !n.aumid.is_empty()) {
-                    self.app(&self.st.sender(&n));
+                    self.bring(&self.st.sender(&n));
                     self.close(false);
                 }
             }
@@ -334,7 +335,7 @@ impl App {
                 self.dirty |= topic::VIEW | topic::SCREEN;
             }
             Act::Url(u) => {
-                self.expect();
+                self.expect(None);
                 self.close(false);
                 let shot = u.starts_with("ms-screenclip:");
                 util::thread("open", move || {
@@ -346,7 +347,7 @@ impl App {
                 });
             }
             Act::Reveal(p) => {
-                self.expect();
+                self.expect(None);
                 self.close(false);
                 util::thread("open", move || util::reveal(&p));
             }
@@ -417,29 +418,24 @@ impl App {
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str) {
-        let w = self.windows_of(id);
-        let front = w.iter().position(|h| *h == self.st.active);
-        let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
-        let Some(first) = w.first().copied() else {
+        let click = self.click_on(&self.windows_of(id), self.in_use());
+        self.clicked(id, click);
+    }
+    /// Bring an app forward. Other than `app`, this never puts it away: a message from the app in use was clicked, not its icon.
+    fn bring(&mut self, id: &str) {
+        let click = self.click_on(&self.windows_of(id), None);
+        self.clicked(id, click);
+    }
+    fn clicked(&mut self, id: &str, click: Click) {
+        if click == Click::Start {
             return self.launch(id.to_string(), false);
-        };
-        match front.filter(|_| !away) {
-            Some(i) if w.len() == 1 => {
-                self.close(false);
-                self.poke(id, Poke::Dip);
-                wins::minimize(w[i]);
-            }
-            Some(_) => {
-                self.close(false);
-                self.poke(id, Poke::Hop(STEP));
-                // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
-            }
-            None => {
-                self.close(false);
-                self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
-            }
+        }
+        self.close(false);
+        self.poke(id, if matches!(click, Click::PutAway(_)) { Poke::Dip } else { Poke::Hop(STEP) });
+        match click {
+            Click::PutAway(h) => wins::minimize(h),
+            Click::Show(h) => wins::activate(h),
+            Click::Start => {}
         }
     }
     /// Focus or restore the app behind the current media session (e.g. Spotify, Chrome).
@@ -450,28 +446,25 @@ impl App {
         };
         match resolve_media_target(&source, &self.st.wins, &self.st.owner, &self.st.apps) {
             MediaTarget::Windows(hwnds, owner_id) => {
+                let click = self.click_on(&hwnds, self.in_use());
                 self.close(false);
                 if let Some(id) = owner_id {
                     self.poke(&id, Poke::Hop(STEP));
                 }
-                let active_pos = hwnds.iter().position(|h| *h == self.st.active);
-                let active_min = active_pos.is_some_and(|i| self.st.wins.iter().any(|w| w.hwnd == hwnds[i] && w.minimized));
-                let target = match active_pos.filter(|_| !active_min) {
-                    Some(_) if hwnds.len() > 1 => *hwnds.last().unwrap(),
-                    _ => hwnds[0],
-                };
-                wins::activate(target);
+                if let Click::Show(h) | Click::PutAway(h) = click {
+                    wins::activate(h);
+                }
             }
             MediaTarget::LaunchApp(id) => self.launch(id, false),
             MediaTarget::LaunchRaw(raw) => {
-                self.expect();
+                self.expect(Some(&raw));
                 self.close(false);
                 self.start(raw, false);
             }
         }
     }
     fn launch(&mut self, id: String, admin: bool) {
-        self.expect();
+        self.expect(Some(&id));
         self.close(false);
         self.starts(&id);
         self.start(id, admin);

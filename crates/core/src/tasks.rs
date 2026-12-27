@@ -37,7 +37,7 @@ pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
 }
 
-/// An open window, for `by_use`.
+/// An open window, for `by_use` and `on_click`.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
     pub window: isize,
@@ -64,6 +64,34 @@ pub fn first_choice(n: usize, in_use: bool, back: bool) -> usize {
         (false, true) => 1 % n.max(1),
         (false, false) => 0,
     }
+}
+
+/// What a click on an app does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Click {
+    /// It has no window yet.
+    Start,
+    PutAway(isize),
+    Show(isize),
+}
+/// A click on an app with these windows, front to back. It brings back the one that was used last. If the app is `in_use`
+/// already it goes to its next window, so clicking again goes through all of them, or puts away the only one. What was
+/// minimized stays so while another one is open.
+pub fn on_click(windows: &[Seen], recent: &[isize], in_use: Option<isize>) -> Click {
+    let open: Vec<Seen> = windows.iter().filter(|w| !w.minimized).copied().collect();
+    let order = by_use(&open, recent);
+    if let Some(h) = in_use.filter(|h| order.contains(h)) {
+        // The one that was not used for longest comes next.
+        return order.iter().rev().find(|w| **w != h).map_or(Click::PutAway(h), |w| Click::Show(*w));
+    }
+    let used = |w: &&Seen| recent.iter().position(|r| *r == w.window).unwrap_or(usize::MAX);
+    order.first().copied().or_else(|| windows.iter().min_by_key(used).map(|w| w.window)).map_or(Click::Start, Click::Show)
+}
+/// Does a window that comes up belong to the app that was just started? `owner` is the app it was matched with. What a
+/// shortcut starts may go by another name, so a program that runs only `since` then counts as well, but not one that was
+/// there all along and happens to open a window now.
+pub fn is_started(app: &str, owner: Option<&str>, since: bool) -> bool {
+    since || owner.is_some_and(|o| o.eq_ignore_ascii_case(app))
 }
 
 /// Where the pointer lies while the list of Alt+Tab is open. The list may well open under it, and Windows then reports a
@@ -259,6 +287,46 @@ mod tests {
         assert_eq!(by_use(&w, &[1, 4, 3]), [1, 2, 3, 4]);
         assert_eq!(by_use(&w, &[]), [1, 2, 3, 4], "nothing known: as they lie");
         assert_eq!(by_use(&[], &[1]), [0isize; 0]);
+    }
+    #[test]
+    fn a_click_brings_back_the_window_used_last() {
+        let away = |window| Seen { minimized: true, ..seen(window) };
+        let w = [seen(1), seen(2), away(3)];
+        assert_eq!(on_click(&w, &[8, 2, 1], None), Click::Show(2), "used last, although another one lies in front");
+        assert_eq!(on_click(&w, &[3, 2, 1], None), Click::Show(2), "what was put away stays away");
+        assert_eq!(on_click(&[away(3), away(4)], &[4, 3], None), Click::Show(4), "unless there is nothing else");
+        assert_eq!(on_click(&[away(3), away(4)], &[], None), Click::Show(3));
+        // A small player that stays on top of the rest of its app.
+        assert_eq!(on_click(&[Seen { on_top: true, ..seen(9) }, seen(1)], &[8, 1], None), Click::Show(1));
+        assert_eq!(on_click(&[], &[1], Some(1)), Click::Start);
+    }
+    #[test]
+    fn a_click_puts_away_only_what_is_in_use() {
+        let away = |window| Seen { minimized: true, ..seen(window) };
+        assert_eq!(on_click(&[seen(1)], &[1], Some(1)), Click::PutAway(1));
+        assert_eq!(on_click(&[seen(1)], &[1], None), Click::Show(1), "a panel of ours has the keyboard");
+        assert_eq!(on_click(&[seen(1), away(2)], &[1, 2], Some(1)), Click::PutAway(1), "not the one that was put away before");
+        assert_eq!(on_click(&[away(1)], &[1], Some(1)), Click::Show(1));
+    }
+    #[test]
+    fn clicking_again_goes_through_all_windows() {
+        let w = [seen(1), seen(2), seen(3)];
+        let mut recent = vec![1, 2, 3];
+        let mut been = vec![];
+        for _ in 0..6 {
+            let Click::Show(next) = on_click(&w, &recent, Some(recent[0])) else { panic!("there is always another one") };
+            recent.retain(|r| *r != next);
+            recent.insert(0, next);
+            been.push(next);
+        }
+        assert_eq!(been, [3, 2, 1, 3, 2, 1]);
+    }
+    #[test]
+    fn only_the_app_that_was_started_is_waited_for() {
+        assert!(is_started("Chat", Some("chat"), false), "handed to the copy that is running");
+        assert!(!is_started("Game", Some("Chat"), false), "a message that comes in meanwhile");
+        assert!(!is_started("Game", None, false));
+        assert!(is_started("steam://rungameid/400", Some(r"C:\Steam\steamapps\common\Portal\hl2.exe"), true));
     }
     #[test]
     fn a_pointer_that_only_lies_there_does_not_choose() {

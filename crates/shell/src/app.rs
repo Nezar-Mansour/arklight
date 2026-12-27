@@ -17,7 +17,7 @@ use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
-use smooth_core::tasks::{by_use, first_choice, Resting, Seen};
+use smooth_core::tasks::{by_use, first_choice, is_started, on_click, Click, Resting, Seen};
 use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -112,6 +112,12 @@ struct Passing {
     before: isize,
     /// The windows that were open then.
     known: Vec<isize>,
+    /// The app that is being started. Not known for a link or a file, whose window may be anybody's.
+    app: Option<String>,
+    since: SystemTime,
+}
+fn seen(w: &wins::Win) -> Seen {
+    Seen { window: w.hwnd, on_top: wins::on_top(w.hwnd), minimized: w.minimized }
 }
 
 pub struct Services {
@@ -801,17 +807,30 @@ impl App {
         self.after(Tick::Windows, 40);
     }
     /// Something is about to be started: its window is to have the keyboard.
-    pub fn expect(&mut self) {
+    pub fn expect(&mut self, app: Option<&str>) {
         let known = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         let holder = wins::foreground();
-        self.passing = Some(Passing { holder, before: self.before, known });
+        // A little earlier, see `running_since`.
+        let since = SystemTime::now() - Duration::from_millis(100);
+        self.passing = Some(Passing { holder, before: self.before, known, app: app.map(str::to_string), since });
         // Started from the bar, the keyboard is with another program, where somebody may go on typing.
         let ours = self.screens.iter().any(|s| s.input == holder);
         self.later(Tick::Passing, if ours { 15_000 } else { 5000 });
         wins::let_forward();
     }
+    /// May this be the window that is waited for?
+    fn awaited(&self, h: isize) -> bool {
+        let Some(p) = &self.passing else { return false };
+        p.app.as_ref().is_none_or(|app| {
+            let since = wins::running_since(wins::pid(util::hwnd(h))).is_some_and(|t| t >= p.since);
+            is_started(app, self.st.owner.get(&h).map(String::as_str), since)
+        })
+    }
     /// This is the window that was started, or one that wants to come forward and may not.
     fn pass_to(&mut self, h: isize) -> bool {
+        if !self.awaited(h) {
+            return false;
+        }
         let Some(p) = self.passing.take() else { return false };
         self.cancel(Tick::Passing);
         // Somebody else has the keyboard by now, most likely the right one.
@@ -880,12 +899,22 @@ impl App {
 
     /// The open windows for Alt+Tab, and which of them comes first.
     pub fn windows_by_use(&self, back: bool) -> (Vec<isize>, usize) {
-        let seen: Vec<Seen> = self.st.wins.iter().map(|w| Seen { window: w.hwnd, on_top: wins::on_top(w.hwnd), minimized: w.minimized }).collect();
+        let seen: Vec<Seen> = self.st.wins.iter().map(seen).collect();
         let order = by_use(&seen, &self.recent);
         let front = wins::foreground();
         let in_use = order.first().is_some_and(|h| *h == front || *h == wins::root_owner(front));
         let first = first_choice(order.len(), in_use, back);
         (order, first)
+    }
+    /// The window that has the keyboard, itself or through a dialog of it. None while a panel of ours or the launcher has it.
+    pub fn in_use(&self) -> Option<isize> {
+        let front = wins::foreground();
+        [front, wins::root_owner(front)].into_iter().find(|h| self.st.wins.iter().any(|w| w.hwnd == *h))
+    }
+    /// What a click on something that stands for these windows does.
+    pub fn click_on(&self, windows: &[isize], in_use: Option<isize>) -> Click {
+        let seen: Vec<Seen> = self.st.wins.iter().filter(|w| windows.contains(&w.hwnd)).map(seen).collect();
+        on_click(&seen, &self.recent, in_use)
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -1366,7 +1395,8 @@ impl App {
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         if let Some(p) = &self.passing {
-            if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
+            let new = |w: &&wins::Win| !w.minimized && !p.known.contains(&w.hwnd) && self.awaited(w.hwnd);
+            if let Some(h) = self.st.wins.iter().find(new).map(|w| w.hwnd) {
                 self.pass_to(h);
             }
         }

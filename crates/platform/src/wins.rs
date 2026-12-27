@@ -6,7 +6,7 @@ use smooth_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -173,6 +173,19 @@ pub fn pid(h: HWND) -> u32 {
     let mut p = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
     p
+}
+/// When a program was started. Windows notes that in steps of its clock, so up to 16 ms too early.
+pub fn running_since(pid: u32) -> Option<SystemTime> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut born, mut x, mut y, mut z) = <(FILETIME, FILETIME, FILETIME, FILETIME)>::default();
+        let r = GetProcessTimes(p, &mut born, &mut x, &mut y, &mut z);
+        let _ = CloseHandle(p);
+        r.ok()?;
+        // Counted from 1601, in units of 100 ns.
+        let t = (born.dwHighDateTime as u64) << 32 | born.dwLowDateTime as u64;
+        Some(UNIX_EPOCH + Duration::from_nanos(t.checked_sub(116_444_736_000_000_000)? * 100))
+    }
 }
 /// Does it stay in front of the others, whether it is in use or not?
 pub fn on_top(h: isize) -> bool {
@@ -568,6 +581,18 @@ pub fn describe(exe: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_program_started_now_is_told_from_one_that_was_running() {
+        let ours = running_since(std::process::id()).expect("we are running");
+        assert!(ours <= SystemTime::now());
+        std::thread::sleep(Duration::from_millis(150));
+        let before = SystemTime::now() - Duration::from_millis(100);
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let theirs = running_since(child.id()).expect("it was started");
+        let _ = child.wait();
+        assert!(theirs >= before && ours < before);
+        assert_eq!(running_since(0), None);
+    }
     #[test]
     fn borderless_maximised_windows_are_not_full_screen() {
         let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };

@@ -397,7 +397,7 @@ impl App {
         aumid.starts_with(SNIPPING) && self.shots.recent(Instant::now())
     }
     pub fn draw_on(&mut self, path: String) {
-        self.expect();
+        self.expect(None);
         self.close(false);
         self.drop_shot();
         util::thread("edit", move || {
