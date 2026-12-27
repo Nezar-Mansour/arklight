@@ -2,7 +2,7 @@
 //!
 //! Freezes the full virtual desktop into memory, renders a hardware/Direct2D topmost overlay
 //! with window-hover snapping, precision region dragging + 8 resize handles, a frosted Liquid
-//! Glass annotation toolbar (Arrow, Box, Pen, Highlight, Blur/Pixelate, Color Swatches, Undo/Redo),
+//! Glass annotation toolbar (Arrow, Box, Pen, Highlight, Blur, Color Swatches, Undo/Redo),
 //! auto-save to `Pictures\Screenshots`, an Arke-powered Liquid Glass Save popover (zero Windows
 //! File Explorer dialogs), and clipboard PNG+DIB export that flies directly into Arklight's
 //! Dynamic Island Pill.
@@ -1324,8 +1324,7 @@ fn capture_desktop() -> Result<Capture> {
             p[3] = 255;
         }
         let desktop = Pixels { w: vw as u32, h: vh as u32, bgra };
-        let mut blurred = desktop.shrink((desktop.w / 4).max(1), (desktop.h / 4).max(1));
-        blurred.blur(7);
+        let blurred = blurred(&desktop);
 
         Ok(Capture {
             vx,
@@ -1337,6 +1336,13 @@ fn capture_desktop() -> Result<Capture> {
             cursor: ((cx - vx) as f32, (cy - vy) as f32),
         })
     }
+}
+
+/// The whole desktop behind frosted glass, at a quarter of its size. The blur tool shows and saves this.
+fn blurred(desktop: &Pixels) -> Pixels {
+    let mut p = desktop.shrink((desktop.w / 4).max(1), (desktop.h / 4).max(1));
+    p.blur(7);
+    p
 }
 
 fn visible_window_rects(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<Rect> {
@@ -2493,7 +2499,7 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
         return Ok(());
     }
 
-    let raw_baked = bake_crop(&cap.desktop, sel, &sess.st.annotations);
+    let raw_baked = bake_crop(&cap.desktop, &cap.blurred, sel, &sess.st.annotations);
     if outcome == Outcome::Ocr {
         let link = link.clone();
         let _ = std::thread::Builder::new().name("arklight-ocr".into()).spawn(move || {
@@ -2513,12 +2519,7 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
     };
     match outcome {
         Outcome::Copy => {
-            let saved = auto_save_png(&baked);
-            let png_bytes = saved.as_ref().and_then(|p| std::fs::read(p).ok()).or_else(|| encode_png_bytes(&baked));
-            if let Some(bytes) = png_bytes {
-                os::keys::mark_snip();
-                os::clipboard::write(0, &Clip::Png(bytes));
-            }
+            let (_, saved) = copy_and_keep(&baked);
             link.send(Msg::Snipped { path: saved.map(|p| p.to_string_lossy().into_owned()), saved_as: false });
         }
         Outcome::Pin => {
@@ -2533,9 +2534,11 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
         Outcome::SaveTo { path: dest, open_in_arke } => {
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
-                save_last_snip_dir(parent);
             }
             if os::image::save_png(&dest, &baked).is_ok() {
+                if let Some(parent) = dest.parent() {
+                    save_last_snip_dir(parent);
+                }
                 if let Ok(bytes) = std::fs::read(&dest) {
                     os::keys::mark_snip();
                     os::clipboard::write(0, &Clip::Png(bytes));
@@ -2545,6 +2548,9 @@ fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
                     os::util::reveal(&path_str);
                 }
                 link.send(Msg::Snipped { path: Some(path_str), saved_as: true });
+            } else {
+                let (copied, kept) = copy_and_keep(&baked);
+                link.send(Msg::SnipNotSaved { copied, kept: kept.is_some() });
             }
         }
         Outcome::Cancel | Outcome::Ocr | Outcome::Record => {}
@@ -2744,6 +2750,17 @@ fn auto_save_png(p: &Pixels) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Puts a screenshot on the clipboard and in the Screenshots folder. Whether it was copied, and its file.
+fn copy_and_keep(p: &Pixels) -> (bool, Option<PathBuf>) {
+    let saved = auto_save_png(p);
+    let png_bytes = saved.as_ref().and_then(|p| std::fs::read(p).ok()).or_else(|| encode_png_bytes(p));
+    let copied = png_bytes.is_some_and(|bytes| {
+        os::keys::mark_snip();
+        os::clipboard::write(0, &Clip::Png(bytes))
+    });
+    (copied, saved)
+}
+
 fn encode_png_bytes(p: &Pixels) -> Option<Vec<u8>> {
     let tmp = std::env::temp_dir().join(format!("arklight-snip-{}.png", std::process::id()));
     os::image::save_png(&tmp, p).ok()?;
@@ -2870,7 +2887,8 @@ pub fn beautify_pixels(src: &Pixels, style: Beautify, accent: Color) -> Pixels {
 // ---------- Software Crop & High-Quality Anti-Aliased Annotation Rasterizer ----------
 
 /// Crop `sel` out of `desktop` and bake every annotation into crisp premultiplied BGRA pixels.
-pub fn bake_crop(desktop: &Pixels, sel: Rect, annotations: &[Annotation]) -> Pixels {
+/// `blurred` is what the blur tool showed on screen.
+fn bake_crop(desktop: &Pixels, blurred: &Pixels, sel: Rect, annotations: &[Annotation]) -> Pixels {
     let x0 = (sel.x.round() as i32).clamp(0, desktop.w.saturating_sub(1) as i32) as u32;
     let y0 = (sel.y.round() as i32).clamp(0, desktop.h.saturating_sub(1) as i32) as u32;
     let x1 = (sel.right().round() as i32).clamp((x0 + 1) as i32, desktop.w as i32) as u32;
@@ -2889,7 +2907,12 @@ pub fn bake_crop(desktop: &Pixels, sel: Rect, annotations: &[Annotation]) -> Pix
 
     for ann in annotations {
         match ann {
-            Annotation::Blur { r } => pixelate_rect(&mut out, r.offset(-ox, -oy), 12),
+            Annotation::Blur { r } => cover(&mut out, r.offset(-ox, -oy), |x, y| {
+                let across = |at: u32, from: u32, small: u32, full: u32| {
+                    (((at + from) as f32 + 0.5) * small as f32 / full as f32 - 0.5).clamp(0.0, (small - 1) as f32)
+                };
+                soft_pixel(blurred, across(x, x0, blurred.w, desktop.w), across(y, y0, blurred.h, desktop.h))
+            }),
             Annotation::Box { r, color, width } => draw_rounded_box(&mut out, r.offset(-ox, -oy), *color, *width, 6.0),
             Annotation::Pen { pts, color, width } => {
                 let shifted: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
@@ -2923,45 +2946,31 @@ fn blend_px(p: &mut Pixels, x: u32, y: u32, col: Color, alpha: f32) {
     p.bgra[i + 3] = 255;
 }
 
-/// Irreversible block pixelation mosaic (safe for redacting secrets / PII).
-fn pixelate_rect(p: &mut Pixels, r: Rect, block: u32) {
-    let block = block.max(2);
+/// Replaces every pixel that `r` touches. Nothing of what was there stays.
+fn cover(p: &mut Pixels, r: Rect, pixel: impl Fn(u32, u32) -> [u8; 4]) {
     let x0 = (r.x.floor() as i32).clamp(0, p.w as i32) as u32;
     let y0 = (r.y.floor() as i32).clamp(0, p.h as i32) as u32;
     let x1 = (r.right().ceil() as i32).clamp(0, p.w as i32) as u32;
     let y1 = (r.bottom().ceil() as i32).clamp(0, p.h as i32) as u32;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let mut by = y0;
-    while by < y1 {
-        let ye = (by + block).min(y1);
-        let mut bx = x0;
-        while bx < x1 {
-            let xe = (bx + block).min(x1);
-            let mut sum = [0u32; 3];
-            let mut count = 0u32;
-            for yy in by..ye {
-                for xx in bx..xe {
-                    let i = ((yy * p.w + xx) * 4) as usize;
-                    sum[0] += p.bgra[i] as u32;
-                    sum[1] += p.bgra[i + 1] as u32;
-                    sum[2] += p.bgra[i + 2] as u32;
-                    count += 1;
-                }
-            }
-            let count = count.max(1);
-            let avg = [(sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8, 255];
-            for yy in by..ye {
-                for xx in bx..xe {
-                    let i = ((yy * p.w + xx) * 4) as usize;
-                    p.bgra[i..i + 4].copy_from_slice(&avg);
-                }
-            }
-            bx = xe;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * p.w + x) * 4) as usize;
+            p.bgra[i..i + 4].copy_from_slice(&pixel(x, y));
         }
-        by = ye;
     }
+}
+
+/// The colour at a point between pixels, the way the preview stretches the blurred picture.
+fn soft_pixel(p: &Pixels, x: f32, y: f32) -> [u8; 4] {
+    let (x0, y0) = (x as u32, y as u32);
+    let (x1, y1) = ((x0 + 1).min(p.w - 1), (y0 + 1).min(p.h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |x: u32, y: u32, c: usize| p.bgra[((y * p.w + x) * 4) as usize + c] as f32;
+    std::array::from_fn(|c| {
+        let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+        let bottom = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+        (top * (1.0 - fy) + bottom * fy).round() as u8
+    })
 }
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -3159,8 +3168,8 @@ mod tests {
     }
 
     #[test]
-    fn bake_crop_pixelates_and_draws_arrow() {
-        // 48x48 checkerboard desktop -> crop 24x24, pixelate left half, draw red arrow on right half.
+    fn bake_crop_blurs_and_draws_arrow() {
+        // 48x48 checkerboard desktop -> crop 24x24, blur left half, draw red arrow on right half.
         let mut bgra = vec![0u8; 48 * 48 * 4];
         for y in 0..48 {
             for x in 0..48 {
@@ -3174,15 +3183,29 @@ mod tests {
             Annotation::Blur { r: rect(10.0, 10.0, 12.0, 12.0) },
             Annotation::Arrow { x0: 22.0, y0: 22.5, x1: 32.0, y1: 22.5, color: rgb(0xFF0000), width: 3.0 },
         ];
-        let out = bake_crop(&desk, rect(10.0, 10.0, 24.0, 24.0), &anns);
+        let out = bake_crop(&desk, &blurred(&desk), rect(10.0, 10.0, 24.0, 24.0), &anns);
         assert_eq!((out.w, out.h), (24, 24));
-        // Inside the 12x12 pixelated block, all pixels must be uniform averaged grey (~130).
+        // Inside the 12x12 blurred block, all pixels must be uniform averaged grey (~130).
         let p0 = out.bgra[0];
         assert!((120..=140).contains(&p0), "expected uniform average ~130, got {p0}");
         assert_eq!(out.bgra[0], out.bgra[(5 * 24 + 5) * 4]);
         // Inside the arrowhead at crop-local (19, 12), pixel must be strongly red (BGRA index +2).
         let head = (12 * 24 + 19) * 4;
         assert!(out.bgra[head + 2] > 200 && out.bgra[head] < 60, "expected red arrow head, got {:?}", &out.bgra[head..head + 4]);
+    }
+
+    #[test]
+    fn blur_hides_big_letters_in_the_file_too() {
+        // Black and white bars 20 pixels wide, like the strokes of a headline.
+        let bgra = (0..400 * 200).flat_map(|i| if i % 400 / 20 % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let desk = Pixels { w: 400, h: 200, bgra };
+        let tool = [Annotation::Blur { r: rect(100.0, 50.0, 200.0, 100.0) }];
+        let out = bake_crop(&desk, &blurred(&desk), rect(50.0, 20.0, 300.0, 160.0), &tool);
+        let row: Vec<u8> = (0..300).map(|x| out.bgra[(80 * 300 + x) * 4]).collect();
+        let spread = |v: &[u8]| v.iter().max().unwrap() - v.iter().min().unwrap();
+        assert_eq!(spread(&row[..50]), 255, "outside the box nothing changes");
+        assert_eq!(spread(&row[250..]), 255, "outside the box nothing changes");
+        assert!(spread(&row[50..250]) <= 12, "the bars still show: {}", spread(&row[50..250]));
     }
 
     #[test]

@@ -110,6 +110,15 @@ impl Launcher {
                     self.shown.push(row.clone());
                     self.groups.push(("Update".into(), vec![row]));
                 }
+            if !sel.is_empty() {
+                self.shown.extend(sel.iter().cloned());
+                self.groups.push(("Selected in Arke".into(), sel));
+            }
+            if !top_apps.is_empty() {
+                self.shown.extend(top_apps.iter().cloned());
+                self.groups.push(("Frequent".into(), top_apps));
+            }
+            // Below the apps: the first row is what Enter opens.
             if !launcher_prefs(cx).dismissed_suite_tip && !self.suite_missing.is_empty() {
                 let n = self.suite_missing.len();
                 let names: Vec<&str> = self
@@ -119,19 +128,11 @@ impl Launcher {
                     .collect();
                 let row = Entry {
                     label: format!("Complete your Rust Suite ({n} missing)").into(),
-                    detail: format!("Missing {} · Enter to install · Ctrl+K dismiss", names.join(", ")).into(),
+                    detail: format!("Missing {} · Enter to see them · Ctrl+K dismiss", names.join(", ")).into(),
                     target: Target::SuitePrompt,
                 };
                 self.shown.push(row.clone());
                 self.groups.push(("Rust Suite".into(), vec![row]));
-            }
-            if !sel.is_empty() {
-                self.shown.extend(sel.iter().cloned());
-                self.groups.push(("Selected in Arke".into(), sel));
-            }
-            if !top_apps.is_empty() {
-                self.shown.extend(top_apps.iter().cloned());
-                self.groups.push(("Frequent".into(), top_apps));
             }
             if !modes.is_empty() {
                 self.shown.extend(modes.iter().cloned());
@@ -141,13 +142,13 @@ impl Launcher {
         }
         if let Some(rest) = lower.strip_prefix("arke").filter(|r| r.is_empty() || r.starts_with(' ')) {
             if arke::arke_exe().is_none() {
-                let row = Entry {
+                self.shown = vec![Entry {
                     label: "Install Arke — Ultra-Fast Rust File Manager".into(),
                     detail: "Unlocks instant PC-wide search, open tabs & zero-Explorer screenshot saves · Enter installs".into(),
                     target: Target::SuiteApp { id: "arke".into(), installed: false, exe: None },
-                };
-                self.shown = vec![row.clone()];
-                self.groups = vec![("Rust Suite".into(), vec![row])];
+                }];
+                self.mark_armed();
+                self.groups = vec![("Rust Suite".into(), self.shown.clone())];
                 return;
             }
             let rest = rest.trim();
@@ -256,17 +257,17 @@ impl Launcher {
             shell_modes::shelf_entries(&shell_snapshot(cx))
         } else if shell_modes::ocr_query(&lower).is_some() {
             shell_modes::ocr_entries()
-        } else if let Some(rest) = shell_modes::chat_query(&lower) {
+        } else if let Some(rest) = shell_modes::typed_after(query, shell_modes::chat_query) {
             shell_modes::chat_entries(rest)
-        } else if let Some(rest) = shell_modes::pad_query(&lower) {
+        } else if let Some(rest) = shell_modes::typed_after(query, shell_modes::pad_query) {
             shell_modes::pad_entries(rest, &shell_snapshot(cx))
         } else if shell_modes::rec_query(&lower).is_some() {
             shell_modes::rec_entries(&shell_snapshot(cx))
         } else if let Some(rest) = shell_modes::widgets_query(&lower) {
             shell_modes::widgets_entries(rest, &shell_snapshot(cx))
-        } else if let Some(rest) = scratchpad::query(&lower) {
+        } else if let Some(rest) = shell_modes::typed_after(query, scratchpad::query) {
             scratchpad::entries(rest)
-        } else if let Some(rest) = layouts::query(&lower) {
+        } else if let Some(rest) = shell_modes::typed_after(query, layouts::query) {
             layouts::entries(rest)
         } else if let Some(rest) = shell_modes::vol_query(&lower) {
             shell_modes::vol_entries(rest, &shell_snapshot(cx))
@@ -278,7 +279,7 @@ impl Launcher {
             shell_modes::usage_entries(&shell_snapshot(cx))
         } else if let Some(rest) = shell_modes::timer_query(&lower) {
             shell_modes::timer_entries(&lower, rest, &shell_snapshot(cx))
-        } else if let Some(rest) = shell_modes::todo_query(&lower) {
+        } else if let Some(rest) = shell_modes::typed_after(query, shell_modes::todo_query) {
             shell_modes::todo_entries(rest, &shell_snapshot(cx))
         } else if shell_modes::otp_query(&lower).is_some() {
             shell_modes::otp_entries(&shell_snapshot(cx))
@@ -378,6 +379,11 @@ impl Launcher {
             });
             shown
         };
+        self.mark_armed();
+        self.groups = sections(self.shown.clone(), mode);
+    }
+
+    fn mark_armed(&mut self) {
         if let Some(armed) = &self.armed {
             for e in &mut self.shown {
                 if &e.label == armed {
@@ -385,7 +391,6 @@ impl Launcher {
                 }
             }
         }
-        self.groups = sections(self.shown.clone(), mode);
     }
 
     pub(super) fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {

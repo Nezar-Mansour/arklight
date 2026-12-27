@@ -64,8 +64,12 @@ pub fn install_companion(id: &str) -> std::result::Result<String, String> {
         .map_err(|e| format!("Could not check {} release: {e}", comp.name))?;
     let asset = pick_installer_asset(comp.id, &json)
         .ok_or_else(|| format!("No Windows installer found in {}'s latest release", comp.name))?;
+    let sum = asset.sum.as_deref().ok_or_else(|| format!("{}'s installer can't be checked, please get it from GitHub", comp.name))?;
     let bytes = crate::web::fetch(&asset.download_url, 160 << 20, |_| {})
         .map_err(|e| format!("Download failed for {}: {e}", comp.name))?;
+    if bytes.len() as u64 != asset.size || crate::util::sha256(&bytes) != sum {
+        return Err(format!("{}'s installer did not arrive intact, so it was not started", comp.name));
+    }
     let dir = std::env::temp_dir().join("arklight-suite");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create temp dir: {e}"))?;
     let dest = dir.join(&asset.filename);

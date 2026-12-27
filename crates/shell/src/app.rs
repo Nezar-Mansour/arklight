@@ -1342,6 +1342,15 @@ impl App {
                     self.say("Screenshot copied", &name);
                 }
             }
+            Msg::SnipNotSaved { copied, kept } => {
+                let now = match (copied, kept) {
+                    (true, true) => "It is on your clipboard and in your Screenshots folder",
+                    (true, false) => "It is on your clipboard",
+                    (false, true) => "It is in your Screenshots folder",
+                    (false, false) => "It could not be kept anywhere, please take it again",
+                };
+                self.say("Could not save the screenshot there", now);
+            }
             Msg::OcrDone(res) => match res {
                 Ok(text) => {
                     let lines = text.lines().filter(|l| !l.trim().is_empty()).count().max(1);

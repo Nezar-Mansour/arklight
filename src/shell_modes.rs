@@ -15,6 +15,13 @@ fn strip_word<'a>(lower: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
+/// What follows the word that opens `mode`, with its capitals. For modes that keep the text instead of
+/// only searching with it.
+pub fn typed_after(query: &str, mode: fn(&str) -> Option<&str>) -> Option<&str> {
+    let (word, rest) = query.split_once(' ').unwrap_or((query, ""));
+    mode(&word.to_lowercase()).map(|_| rest.trim())
+}
+
 pub fn shell_query(lower: &str) -> Option<&str> {
     strip_word(lower, &["shell", "bar", "modules", "module"])
 }
@@ -55,7 +62,8 @@ pub fn chat_query(lower: &str) -> Option<&str> {
     strip_word(lower, &["chat", "aichat"])
 }
 pub fn pad_query(lower: &str) -> Option<&str> {
-    strip_word(lower, &["pad", "textpad", "notepad"])
+    // Not "notepad": that is what people type to start Notepad.
+    strip_word(lower, &["pad", "textpad"])
 }
 pub fn rec_query(lower: &str) -> Option<&str> {
     strip_word(lower, &["rec", "record", "recorder"])
@@ -952,7 +960,7 @@ pub fn chat_entries(q: &str) -> Vec<Entry> {
     out
 }
 
-/// `pad` / `notepad` mode: open recent clipboard text or typed text in the Floating Clipboard Text Pad.
+/// `pad` / `textpad` mode: open recent clipboard text or typed text in the Floating Clipboard Text Pad.
 pub fn pad_entries(q: &str, snap: &ShellSnapshot) -> Vec<Entry> {
     let trimmed = q.trim();
     let mut out = Vec::new();
@@ -1186,6 +1194,19 @@ mod tests {
         assert_eq!(todo_query("todo buy milk"), Some("buy milk"));
         assert_eq!(otp_query("otp"), Some(""));
         assert_eq!(media_query("now"), Some(""));
+        assert_eq!(pad_query("pad"), Some(""));
+        assert!(!is_shell_mode("notepad"), "it starts Notepad");
+    }
+
+    #[test]
+    fn text_a_mode_keeps_has_its_capitals() {
+        assert_eq!(typed_after("Note https://Example.com/AbC", crate::scratchpad::query), Some("https://Example.com/AbC"));
+        assert_eq!(typed_after("layout save Work PC", crate::layouts::query), Some("save Work PC"));
+        assert_eq!(typed_after("todo  Call Mom ", todo_query), Some("Call Mom"));
+        assert_eq!(typed_after("CHAT", chat_query), Some(""));
+        assert_eq!(typed_after("notes", crate::scratchpad::query), Some(""));
+        assert_eq!(typed_after("noted", crate::scratchpad::query), None);
+        assert_eq!(typed_after("Notepad", crate::scratchpad::query), None);
     }
 
     #[test]

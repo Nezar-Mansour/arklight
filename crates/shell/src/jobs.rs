@@ -71,6 +71,8 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// Arklight's built-in Liquid Glass snipper finished exporting a capture.
     Snipped { path: Option<String>, saved_as: bool },
+    /// The screenshot could not go where it was asked to: whether it is on the clipboard and in Screenshots instead.
+    SnipNotSaved { copied: bool, kept: bool },
     /// Offline WinRT OCR text extraction finished.
     OcrDone(Result<String, String>),
     /// A newly finished file landed in `%USERPROFILE%\Downloads`.

@@ -171,7 +171,7 @@ pub fn delete(name: &str) -> Result<(), String> {
 pub fn entries(q: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let trimmed = q.trim();
-    if let Some(rest) = trimmed.strip_prefix("save ").or_else(|| trimmed.strip_prefix("Save ")) {
+    if let Some((_, rest)) = trimmed.split_once(' ').filter(|(word, _)| word.eq_ignore_ascii_case("save")) {
         let name = rest.trim();
         if !name.is_empty() {
             out.push(Entry {
