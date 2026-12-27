@@ -22,6 +22,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
+use smooth_platform::stats::{in_order_of, By};
 use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -129,7 +130,7 @@ pub struct Services {
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
     pub muse: Sender<os::muse::Cmd>,
-    pub stats: Sender<Option<bool>>,
+    pub stats: Sender<Option<os::stats::By>>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -698,8 +699,10 @@ impl App {
             }
             Tick::Stats => {
                 let top = match self.shown.panel.as_ref().map(|p| &p.what) {
-                    Some(What::Widget(Island::Memory)) => Some(true),
-                    Some(What::Widget(Island::Cpu)) => Some(false),
+                    Some(What::Widget(Island::Memory)) => Some(By::Memory),
+                    Some(What::Widget(Island::Cpu)) => Some(By::Cpu),
+                    // Also before its list is open: a rate needs two looks.
+                    Some(What::Widget(Island::Network)) => Some(By::Network),
                     _ => None,
                 };
                 let _ = self.to.stats.send(top);
@@ -1170,9 +1173,17 @@ impl App {
                 }
                 st.stats = s;
                 if let Some(t) = top {
-                    st.top = t;
+                    // Nothing moves under a pointer that is about to end something.
+                    self.st.top = if self.st.ending.is_some() || self.on_end_button() { in_order_of(&self.st.top, t) } else { t };
+                    if self.st.ending.as_ref().is_some_and(|e| self.st.top.iter().all(|p| p.exe != *e)) {
+                        self.st.ending = None;
+                    }
                 }
                 self.dirty |= topic::STATS;
+            }
+            Msg::NotEnded(exe) => {
+                let name = st.app_name(&exe);
+                self.say(tr("Windows did not allow it"), &name);
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
@@ -2022,6 +2033,7 @@ impl App {
             }
             What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
                 self.st.top.clear();
+                (self.st.all_tasks, self.st.ending) = (false, None);
                 self.later(Tick::Stats, 0);
             }
             What::Settings(page) => {

@@ -7,10 +7,16 @@ use smooth_core::date::{span, Date, DAY};
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
-use smooth_platform::wins::Win;
+use smooth_platform::stats::{By, Process};
+use smooth_platform::wins::{self, Win};
 
 const PAD: f32 = 18.0;
+/// Programs that are listed at first, how many are in view once all of them are, and how tall each is.
 const TOP: usize = 6;
+const MANY: usize = 14;
+const PROGRAM: f32 = 38.0;
+/// The button that shows all of them, with the gap above it.
+const MORE: f32 = 44.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 
@@ -24,8 +30,14 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0).min(max))
         }
         What::Widget(i) => match i {
-            Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
-            Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
+            Island::Memory | Island::Cpu => {
+                let n = if st.all_tasks { st.top.len().clamp(TOP, MANY) } else { TOP };
+                (340.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + n as f32 * PROGRAM + MORE).min(max))
+            }
+            Island::Network => {
+                let n = st.top.len().clamp(3, 8) as f32;
+                (340.0, (PAD * 2.0 + 30.0 + 150.0 + 66.0 + MORE + if st.all_tasks { 46.0 + n * PROGRAM } else { 0.0 }).min(max))
+            }
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => {
                 let muse_h = if st.cfg.modules.muse_pill { MUSE_CARD_H } else { 0.0 };
@@ -78,7 +90,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
             big(ui, &mut a, v, tr("in use"));
-            top(ui, a, true);
+            top(ui, a, By::Memory);
         }
         Island::Cpu => {
             title(ui, &mut a, tr("Processor"), "");
@@ -92,7 +104,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 h.insert(0, 0.0);
             }
             ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
-            top(ui, a, false);
+            top(ui, a, By::Cpu);
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
@@ -108,11 +120,22 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 ui.p.chart(r.inset(12.0, 16.0), &h, 2.0, col, k == 0);
             }
             ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
-            for (r, (l, v, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
+            for (r, (l, v, col)) in a.cut_top(66.0).columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
                 ui.card(r);
                 ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
                 ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
                 ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
+            }
+            more(ui, &mut a, tr("Show apps"), tr("Hide apps"));
+            if st.all_tasks {
+                a.cut_top(12.0);
+                ui.text(tr("Download and upload together"), a.cut_top(28.0), 12.5, 600, c.dim);
+                a.cut_top(6.0);
+                if st.top.is_empty() {
+                    ui.center(tr("No app to show"), a, 13.0, 400, c.faint);
+                } else {
+                    ui.out.body = Some((wider(a), st.top.len() as f32 * PROGRAM));
+                }
             }
         }
         Island::Disk => {
@@ -189,16 +212,74 @@ fn share(v: f32) -> String {
         s
     }
 }
-fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
+fn top(ui: &mut Ui, mut a: Rect, by: By) {
     let (st, c) = (ui.st, ui.c);
-    ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
+    ui.text(if by == By::Memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
     a.cut_top(6.0);
+    let all = if st.top.len() > TOP { format!("{} ({})", tr("Show all"), st.top.len()) } else { tr("Show all").into() };
+    more(ui, &mut a, &all, tr("Show less"));
+    let mut a = wider(a);
+    if st.all_tasks {
+        ui.out.body = Some((a, st.top.len() as f32 * PROGRAM));
+        return;
+    }
     for p in st.top.iter().take(TOP) {
-        let mut r = a.cut_top(38.0);
-        ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
-        r.cut_left(10.0);
-        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(74.0), 12.5, 600, c.text);
-        ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+        program(ui, a.cut_top(PROGRAM), p, by);
+    }
+}
+/// Room on both sides for the ground of a program that is about to be ended.
+fn wider(a: Rect) -> Rect {
+    rect(a.x - 8.0, a.y, a.w + 16.0, a.h)
+}
+/// The button at the bottom that shows all programs, and fewer again.
+fn more(ui: &mut Ui, a: &mut Rect, closed: &str, open: &str) {
+    let r = a.cut_bottom(34.0);
+    a.cut_bottom(MORE - 34.0);
+    let (glyph, label) = if ui.st.all_tasks { (g::UP, open) } else { (g::DOWN, closed) };
+    ui.button(r, Some(glyph), label, Kind::Normal, Act::AllTasks);
+}
+/// One program: what it uses, and the button that ends it, which asks first.
+fn program(ui: &mut Ui, r: Rect, p: &Process, by: By) {
+    let (st, c) = (ui.st, ui.c);
+    let asked = st.ending.as_ref() == Some(&p.exe);
+    if asked {
+        ui.p.fill(r.inset(0.0, 2.0), 12.0, c.bad.alpha(0.16));
+    }
+    let mut r = r.inset(8.0, 0.0);
+    let icon = r.cut_left(26.0);
+    r.cut_left(10.0);
+    let x = r.cut_right(24.0).center(24.0, 24.0);
+    r.cut_right(4.0);
+    if p.exe.is_empty() {
+        ui.p.icon(g::WINDOW, icon, 15.0, c.dim);
+        ui.right(&speed(p.net), r.cut_right(74.0), 12.5, 600, c.text);
+        return ui.text(tr("Windows and the rest"), r, 13.0, 400, c.text);
+    }
+    ui.picture(&IconRef::App(p.exe.clone()), icon.center(24.0, 24.0));
+    let name = st.app_name(&p.exe);
+    let ask = tr("End {}?").replace("{}", &name);
+    if asked {
+        let b = r.cut_right(54.0).center(54.0, 26.0);
+        r.cut_right(8.0);
+        ui.p.fill(b, 13.0, c.bad);
+        ui.center(tr("End"), b, 12.5, 600, smooth_core::color::rgb(0xffffff));
+        ui.spot(b, &ask, 13.0, Act::EndProgram(p.exe.clone())).tip = Some(tr("Ends every copy that runs. What is not saved is lost.").into());
+        ui.text(&ask, r, 13.0, 600, c.text);
+        // Where the first press was, so that pressing twice ends nothing.
+        ui.p.icon(g::CLOSE, x, 11.0, c.text);
+        ui.spot(x, tr("Cancel"), 12.0, Act::AskEnd(None));
+        return;
+    }
+    let (value, idle) = match by {
+        By::Cpu => (share(p.cpu), false),
+        By::Memory => (bytes(p.memory), false),
+        By::Network => (speed(p.net), p.net < 512.0),
+    };
+    ui.right(&value, r.cut_right(74.0), 12.5, 600, if idle { c.faint } else { c.text });
+    ui.text(&name, r, 13.0, 400, c.text);
+    if wins::endable(&p.exe) {
+        ui.p.icon(g::CLOSE, x, 11.0, c.faint);
+        ui.spot(x, &ask, 12.0, Act::AskEnd(Some(p.exe.clone()))).tip = Some(tr("End task").into());
     }
 }
 
@@ -632,6 +713,21 @@ pub fn body(ui: &mut Ui, w: &What) {
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
             plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);
+        }
+        return;
+    }
+    let by = match w {
+        What::Widget(Island::Cpu) => Some(By::Cpu),
+        What::Widget(Island::Memory) => Some(By::Memory),
+        What::Widget(Island::Network) => Some(By::Network),
+        _ => None,
+    };
+    if let Some(by) = by {
+        for p in &st.top {
+            let r = a.cut_top(PROGRAM);
+            if ui.p.sees(r) {
+                program(ui, r, p, by);
+            }
         }
         return;
     }

@@ -402,6 +402,32 @@ pub fn is_shell(pid: u32) -> bool {
 pub fn end_task(pid: u32) -> bool {
     !is_shell(pid) && end(pid)
 }
+/// Whether a program may be offered for ending: not the desktop and what carries Windows' services, and not this
+/// one, which has "Quit".
+pub fn endable(exe: &str) -> bool {
+    let own = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().eq_ignore_ascii_case(exe));
+    !exe.is_empty() && !own && !["explorer", "svchost", "sihost"].contains(&file_stem(exe).to_lowercase().as_str())
+}
+/// End every process of a program. Says whether Windows allowed it.
+pub fn end_program(exe: &str) -> bool {
+    let mut pids = vec![];
+    let mut refused = vec![];
+    crate::stats::each_process(|pid, p, path| {
+        if path == exe {
+            // Windows stops altogether without one of these.
+            let mut critical = windows::core::BOOL(0);
+            let _ = unsafe { IsProcessCritical(p, &mut critical) };
+            if critical.as_bool() { refused.push(pid) } else { pids.push(pid) }
+        }
+    });
+    refused.extend(pids.into_iter().filter(|p| !end_task(*p)));
+    // One that ended together with the others was not refused.
+    let mut left = false;
+    if !refused.is_empty() {
+        crate::stats::each_process(|pid, _, path| left |= path == exe && refused.contains(&pid));
+    }
+    !left
+}
 pub fn end(pid: u32) -> bool {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };

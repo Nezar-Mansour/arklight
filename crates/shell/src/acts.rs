@@ -124,6 +124,22 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
+            Act::AskEnd(exe) => {
+                self.st.ending = exe;
+                self.dirty |= topic::STATS;
+            }
+            Act::EndProgram(exe) => {
+                self.st.ending = None;
+                // If Windows refuses, the next look brings it back.
+                self.st.top.retain(|p| p.exe != exe);
+                self.dirty |= topic::STATS;
+                jobs::end_program(&self.link, exe);
+            }
+            Act::AllTasks => {
+                self.st.all_tasks ^= true;
+                self.st.ending = None;
+                self.dirty |= topic::STATS;
+            }
             Act::Window(h) => {
                 self.close(false);
                 wins::activate(h);

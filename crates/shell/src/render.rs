@@ -160,6 +160,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         _ => match name.split_once('-') {
             Some(("settings", p)) => What::Settings(page(p)?),
             Some(("widget", i)) => What::Widget(island(i)?),
+            // With all programs, and one of them about to be ended.
+            Some(("tasks", i)) => {
+                let more = (0..30).map(|n| os::stats::Process { exe: format!(r"C:\Windows\program {n}.exe"), memory: 60 << 20, ..Default::default() });
+                st.top.extend(more);
+                st.all_tasks = true;
+                st.ending = Some(r"C:\Windows\notepad.exe".into());
+                What::Widget(island(i)?)
+            }
             Some(("pill", mode)) => {
                 if mode != "music" {
                     st.track = None;
@@ -562,7 +570,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
+        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20, net: p.1 as f64 * 1e7 })
         .collect();
     let utc = os::util::now();
     let note =

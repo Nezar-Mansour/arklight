@@ -1,4 +1,5 @@
 //! Processor, memory, disks, network traffic. Read only while something shows them.
+use std::ffi::c_void;
 use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -27,19 +28,73 @@ pub struct Stats {
     pub down: f64,
     pub up: f64,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Process {
+    /// Empty for what Windows does not say the program of.
     pub exe: String,
     pub cpu: f32,
     pub memory: u64,
+    /// Bytes per second, down and up together: Windows does not tell them apart.
+    pub net: f64,
+}
+/// What programs are compared by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Cpu,
+    Memory,
+    Network,
+}
+
+/// What a process has used since it started.
+#[derive(Clone, Copy, Default)]
+struct Used {
+    cpu: u64,
+    net: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
     net: Option<(u64, u64, Instant)>,
-    per_process: std::collections::HashMap<u32, u64>,
+    /// All traffic of the computer, bytes per second.
+    speed: f64,
+    per_process: std::collections::HashMap<u32, Used>,
     process_total: u64,
+    looked: Option<Instant>,
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtQueryInformationProcess(process: HANDLE, what: i32, out: *mut c_void, len: u32, used: *mut u32) -> i32;
+}
+/// Bytes a process has sent and received since it started. This is what Windows counts for battery use, and it
+/// needs no administrator, unlike the other ways. `None` where Windows does not have it.
+fn traffic_of(p: HANDLE) -> Option<u64> {
+    // PROCESS_ENERGY_VALUES: `NetworkTxRxBytes` is the twelfth number.
+    const ENERGY: i32 = 76;
+    let mut b = [0u64; 34];
+    let ok = unsafe { NtQueryInformationProcess(p, ENERGY, b.as_mut_ptr() as _, size_of_val(&b) as u32, std::ptr::null_mut()) } == 0;
+    ok.then_some(b[11])
+}
+
+/// Every process that can be looked at: its number, a handle, and the path of its program.
+pub(crate) fn each_process(mut f: impl FnMut(u32, HANDLE, String)) {
+    unsafe {
+        let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(s, &mut e).is_ok();
+        while more {
+            let pid = e.th32ProcessID;
+            if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
+                let (mut buf, mut len) = ([0u16; 1024], 1024u32);
+                let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
+                f(pid, p, exe);
+                let _ = CloseHandle(p);
+            }
+            more = Process32NextW(s, &mut e).is_ok();
+        }
+        let _ = CloseHandle(s);
+    }
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -72,56 +127,67 @@ impl Sampler {
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
         self.net = Some((rx, tx, now));
+        self.speed = down + up;
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: disks(), down, up }
     }
 
-    /// The hungriest programs, processes of one program added together.
-    pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
+    /// All programs, the hungriest first, processes of one program added together. By network only those that have
+    /// used it, and what is left over: Windows itself, and programs that run as administrator.
+    pub fn top(&mut self, by: By) -> Vec<Process> {
         let mut out: Vec<Process> = vec![];
         let mut seen = std::collections::HashMap::new();
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
-        unsafe {
-            let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
-                let pid = e.th32ProcessID;
-                if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
-                    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-                    let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
-                    let (mut buf, mut len) = ([0u16; 1024], 1024u32);
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
-                    let _ = CloseHandle(p);
-                    let used = ft(k) + ft(u);
-                    let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
-                    seen.insert(pid, used);
-                    if !exe.is_empty() {
-                        match out.iter_mut().find(|o| o.exe == exe) {
-                            Some(o) => {
-                                o.cpu += cpu;
-                                o.memory += c.PrivateUsage as u64;
-                            }
-                            None => out.push(Process { exe, cpu, memory: c.PrivateUsage as u64 }),
-                        }
-                    }
-                }
-                more = Process32NextW(s, &mut e).is_ok();
+        let now = Instant::now();
+        let seconds = self.looked.map_or(1.0, |t| (now - t).as_secs_f64().max(0.001));
+        each_process(|pid, p, exe| {
+            let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+            let (mut a, mut b, mut k, mut u) = Default::default();
+            unsafe {
+                let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+                let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
             }
-            let _ = CloseHandle(s);
+            let used = Used { cpu: ft(k) + ft(u), net: if by == By::Network { traffic_of(p) } else { None } };
+            let old = self.per_process.get(&pid).copied();
+            seen.insert(pid, used);
+            if exe.is_empty() || by == By::Network && used.net.unwrap_or(0) == 0 {
+                return;
+            }
+            let cpu = old.map_or(0.0, |o| used.cpu.saturating_sub(o.cpu) as f32 / dt as f32);
+            let net = old.and_then(|o| Some(used.net?.saturating_sub(o.net?) as f64 / seconds)).unwrap_or(0.0);
+            let memory = c.PrivateUsage as u64;
+            match out.iter_mut().find(|o| o.exe == exe) {
+                Some(o) => {
+                    o.cpu += cpu;
+                    o.memory += memory;
+                    o.net += net;
+                }
+                None => out.push(Process { exe, cpu, memory, net }),
+            }
+        });
+        (self.per_process, self.process_total, self.looked) = (seen, total, Some(now));
+        if by == By::Network && !out.is_empty() {
+            out.push(Process { net: left_over(self.speed, out.iter().map(|p| p.net).sum()), ..Default::default() });
         }
-        self.per_process = seen;
-        self.process_total = total;
-        if by_memory {
-            out.sort_by_key(|p| std::cmp::Reverse(p.memory));
-        } else {
-            out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+        match by {
+            By::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
+            By::Memory => out.sort_by_key(|p| std::cmp::Reverse(p.memory)),
+            By::Network => out.sort_by(|a, b| b.net.total_cmp(&a.net).then_with(|| a.exe.cmp(&b.exe))),
         }
-        out.truncate(n);
         out
     }
+}
+
+/// Traffic that is not from the programs listed. Windows counts up to a sixth less for a program than goes over
+/// the wire, so a small difference says nothing.
+fn left_over(all: f64, listed: f64) -> f64 {
+    (all - listed * 1.25).max(0.0)
+}
+
+/// New numbers in the order of the ones before, and what was not there after them. For a list that must not move.
+pub fn in_order_of(old: &[Process], mut new: Vec<Process>) -> Vec<Process> {
+    new.sort_by_key(|p| old.iter().position(|o| o.exe == p.exe).unwrap_or(usize::MAX));
+    new
 }
 
 fn traffic() -> (u64, u64) {
@@ -157,4 +223,84 @@ pub fn disks() -> Vec<Disk> {
             (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(exe: &str) -> Process {
+        Process { exe: exe.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_list_that_is_held_still_only_grows_at_its_end() {
+        let old = ["b", "a", "gone", "c"].map(program);
+        let new = ["new", "c", "a", "b"].map(program).to_vec();
+        let names: Vec<_> = in_order_of(&old, new).into_iter().map(|p| p.exe).collect();
+        assert_eq!(names, ["b", "a", "c", "new"]);
+    }
+
+    #[test]
+    fn what_windows_counts_short_is_nobodys_traffic() {
+        // Measured: one download, nothing else.
+        assert!(left_over(2210.0, 1830.0) == 0.0);
+        assert!(left_over(6000.0, 1000.0) > 4500.0);
+    }
+
+    #[test]
+    fn lists_every_program_once() {
+        let mut s = Sampler::default();
+        let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        for by in [By::Cpu, By::Memory] {
+            let v = s.top(by);
+            assert_eq!(v.iter().filter(|p| p.exe.eq_ignore_ascii_case(&own)).count(), 1);
+            assert!(v.iter().all(|p| !p.exe.is_empty()));
+        }
+        let v = s.top(By::Memory);
+        assert!(v.windows(2).all(|w| w[0].memory >= w[1].memory));
+    }
+
+    #[test]
+    fn ends_all_processes_of_one_program_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("arklight-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ping = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        let start = |name: &str| {
+            let exe = dir.join(name);
+            std::fs::copy(&ping, &exe).unwrap();
+            let run = || std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let children = [run(), run()];
+            (exe, children)
+        };
+        let (one, mut first) = start("one.exe");
+        let (_, mut second) = start("two.exe");
+        // The path as Windows gives it, which is what the list has.
+        let mut path = None;
+        each_process(|pid, _, exe| {
+            if pid == first[0].id() {
+                path = Some(exe);
+            }
+        });
+        let path = path.expect("it runs");
+        assert!(path.ends_with("one.exe"), "{path} instead of {one:?}");
+        assert!(crate::wins::endable(&path));
+        assert!(crate::wins::end_program(&path));
+        assert!(first.iter_mut().all(|c| !c.wait().unwrap().success()));
+        assert!(second.iter_mut().all(|c| c.try_wait().unwrap().is_none()), "another program was ended");
+        for c in &mut second {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_desktop_and_this_program_cannot_be_ended() {
+        let own = std::env::current_exe().unwrap().to_string_lossy().to_uppercase();
+        for exe in ["", r"C:\Windows\explorer.exe", r"C:\WINDOWS\Explorer.EXE", r"C:\Windows\System32\svchost.exe", &own] {
+            assert!(!crate::wins::endable(exe), "{exe}");
+        }
+        assert!(crate::wins::endable(r"C:\Windows\notepad.exe"));
+    }
 }
