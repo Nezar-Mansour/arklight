@@ -366,13 +366,3 @@ pub fn caret(h: isize, x: i32, y: i32, height: i32) {
 pub fn there() -> bool {
     unsafe { FindWindowW(HOST, &home()).is_ok() }
 }
-/// Send a request to the instance that is already running.
-pub fn call(c: Call) -> Option<u32> {
-    unsafe {
-        let h = FindWindowW(HOST, &home()).ok()?;
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
-    }
-}

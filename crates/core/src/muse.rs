@@ -267,12 +267,12 @@ mod tests {
         let mut st = MuseStatus::default();
         assert!(merge_status(
             &mut st,
-            r#"{"busy":true,"queued":1,"phase":"decode","prompt_tokens":1420,"generated":312,"model":"Muse-Glimmer-1.5-30B-Heretic-Q4_K","backend":"pyroclast","game_mode":false}"#
+            r#"{"busy":true,"queued":1,"phase":"decode","prompt_tokens":1420,"generated":312,"model":"example-30b-q4","backend":"pyroclast","game_mode":false}"#
         ));
         assert!(st.online && st.generating && !st.game_mode);
         assert_eq!(st.phase, "decode");
         assert_eq!(st.queued, 1);
-        assert_eq!(st.model, "Muse-Glimmer-1.5-30B-Heretic-Q4_K");
+        assert_eq!(st.model, "example-30b-q4");
         assert_eq!(st.backend, "pyroclast");
 
         assert!(merge_gateway_status(

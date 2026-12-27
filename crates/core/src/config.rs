@@ -142,7 +142,7 @@ pub struct Config {
 pub struct Modules {
     /// Floating glass bar & islands.
     pub bar: bool,
-    /// Hide the Windows taskbar and host the system tray (OFF by default: safe side-by-side mode).
+    /// Hide the Windows taskbar and host the system tray (ON by default; `--try` leaves the taskbar alone).
     pub replace_taskbar: bool,
     /// Center Dynamic Island pill (media, timers, 2FA, screenshots, Muse telemetry).
     pub pill: bool,

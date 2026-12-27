@@ -1,4 +1,4 @@
-# Arklight v1.0.0
+# Arklight
 
 A Raycast-style launcher **and** modular Windows desktop shell built in Rust — fusing Arklight's [GPUI](https://www.gpui.rs/) command palette with [Smooth](https://github.com/fursonek/smooth)'s native DirectComposition floating glass bar, Dynamic Island center pill, Quick Settings, Rich Clipboard & Stash, Screenshot fly-in, and Live `Alt+Tab` window switcher.
 
@@ -12,8 +12,8 @@ Every shell module can be switched **ON or OFF independently** at runtime — vi
 - **Argus Processes (`ps` / `kill`)** ([Argus](https://github.com/Ray-lea/Argus)): live CPU/RAM/GPU usage, `ps mem`, `ps gpu`, `ps group`, inline inspector, restart, priority, and tree/bulk/admin kill
 - **rustTorrent (`tor` / `torrent`)**: live torrent progress, speeds, pause/resume, and folder jumps via rtbit API
 - **Tier 3 Script Extensions**: drop JSON manifests into `%APPDATA%\arklight\extensions\*.json` (`copy`, `toast`, `open-url`, `run`)
-- **Calculator & Currency/Unit Converter**: `12*7+3`, `100 usd to egp`, `$100`, `5 km in mi`, `72 f in c`, `100 mbps to mb/s` (offline-cached ExchangeRate-API)
-- **Local LLM Chat (`? question`)**: streams from local Pyroclast / Muse Glimmer (`http://127.0.0.1:11437`, model `Muse-Glimmer-1.5-30B-Heretic-Q4_K`, override with `ARKLIGHT_LLM_URL` / `ARKLIGHT_LLM_MODEL`) with `Thinking…` status and Bing web-search tool calling
+- **Calculator & Currency/Unit Converter**: `12*7+3`, `100 usd to eur`, `$100`, `5 km in mi`, `72 f in c`, `100 mbps to mb/s` (offline-cached ExchangeRate-API)
+- **Local LLM Chat (`? question`)**: streams from local Pyroclast / Muse Glimmer (`http://127.0.0.1:11437`, the first model it lists, override with `ARKLIGHT_LLM_URL` / `ARKLIGHT_LLM_MODEL`) with `Thinking…` status and Bing web-search tool calling
 - **Snippets (`;`), Emoji & Textmoji (`:`), Screenshots Grid (`screenshots`), Git Projects (`proj`), Windows (`win`), PhoneBox (`notify `)**
 
 ### Embedded Smooth DirectComposition Shell (Individually Toggleable)

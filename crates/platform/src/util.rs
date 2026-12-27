@@ -35,10 +35,14 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Arklight\shell`, or `ARKLIGHT_SHELL_HOME` / `SMOOTH_HOME` for tests and portable use.
+/// `ARKLIGHT_SHELL_HOME` or `SMOOTH_HOME`, for tests and portable use.
+pub fn chosen_dir() -> Option<PathBuf> {
+    std::env::var_os("ARKLIGHT_SHELL_HOME").or_else(|| std::env::var_os("SMOOTH_HOME")).map(PathBuf::from)
+}
+/// `%LOCALAPPDATA%\Arklight\shell`, or the folder somebody chose.
 pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("ARKLIGHT_SHELL_HOME").or_else(|| std::env::var_os("SMOOTH_HOME")) {
-        return p.into();
+    if let Some(p) = chosen_dir() {
+        return p;
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("Arklight").join("shell")

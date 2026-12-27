@@ -53,7 +53,7 @@ pub struct ExtEntry {
 
 /// `%APPDATA%\arklight\extensions`.
 pub fn extensions_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"arklight\extensions"))
+    crate::extras::data_file("extensions")
 }
 
 /// Returns `%APPDATA%\arklight\extensions`, creating it if missing.

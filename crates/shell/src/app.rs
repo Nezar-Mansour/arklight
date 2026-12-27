@@ -245,6 +245,10 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
+        // Not into a folder of somebody's own choice: that is for tests, which leave the user's files alone.
+        if let (None, Some(d)) = (util::chosen_dir(), std::env::var_os("APPDATA")) {
+            crate::clips::adopt(&PathBuf::from(d).join(r"arklight\clipboard.json"), &file("stash.json"));
+        }
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
@@ -1810,7 +1814,6 @@ impl App {
         let own = Version::own();
         let news = self.memory.begin(own);
         if self.memory != was {
-            crate::install::refresh();
             let _ = store::save(&crate::update::memory_file(), &self.memory);
         }
         // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
@@ -2075,10 +2078,14 @@ impl App {
             paused: t.paused.is_some(),
             focus: t.focus,
         });
-        w.stash = st.stash.items.clone();
+        if *w.stash != st.stash.items {
+            w.stash = Arc::new(st.stash.items.clone());
+        }
         w.todos = st.todos.clone();
         w.own_events = st.own.clone();
-        w.ics_events = st.events.clone();
+        if *w.ics_events != st.events {
+            w.ics_events = Arc::new(st.events.clone());
+        }
         w.active_code = st.code.as_ref().filter(|c| c.until > Instant::now()).map(|c| (c.digits.clone(), c.from.clone()));
         w.unread_notes = st.unread();
         w.battery = st.battery;
@@ -2197,32 +2204,6 @@ impl App {
             ShellCmd::StashPin(id) => self.act(Act::StashPin(id), kb),
             ShellCmd::StashDelete(id) => self.act(Act::StashDelete(id), kb),
             ShellCmd::StashClear => self.act(Act::StashClear, kb),
-            ShellCmd::ImportLegacyClips(items) => {
-                // Insert oldest-first so newest ends up at index 0.
-                let now = util::now();
-                let mut changed = false;
-                for (text, pinned) in items.into_iter().rev() {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let kind = StashKind::Text(text);
-                    if self.st.stash.items.iter().any(|x| x.kind == kind) {
-                        continue;
-                    }
-                    self.st.stash.push(kind, now, None);
-                    if pinned {
-                        if let Some(first) = self.st.stash.items.first_mut() {
-                            first.pinned = true;
-                        }
-                    }
-                    changed = true;
-                }
-                if changed {
-                    self.unsaved.stash = true;
-                    self.after(Tick::Save, 300);
-                    self.dirty |= topic::LISTS;
-                }
-            }
             ShellCmd::CopyCode => self.act(Act::CopyCode, kb),
             ShellCmd::Notify { title, body } => self.say(&title, &body),
             ShellCmd::Shutdown => self.quit(),

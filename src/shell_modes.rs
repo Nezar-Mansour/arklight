@@ -3,7 +3,7 @@
 //! `usage`/`ai`/`muse`, `timer`/`focus`, `todo`/`agenda`, `otp`/`code`, `media`/`now`,
 //! and unified rich `clip` backed by Smooth's Stash.
 
-use crate::{Entry, Target, one_line};
+use crate::{Entry, Target, catalog::one_line};
 use smooth_shell::{ModuleKey, PanelTarget, PowerMode, ShellCmd, ShellSnapshot, StashItem, StashKind};
 
 fn strip_word<'a>(lower: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -418,7 +418,7 @@ pub fn usage_entries(snap: &ShellSnapshot) -> Vec<Entry> {
     if m.game_mode {
         parts.push("Game Mode active (GPU reserved)".into());
     } else if !m.online {
-        parts.push("Offline — start Inkling router or Pyroclast".into());
+        parts.push("Offline — start your local AI server".into());
     } else {
         if !m.backend.is_empty() {
             parts.push(if m.mode.is_empty() { m.backend.clone() } else { format!("{} · {}", m.backend, m.mode) });
@@ -436,19 +436,16 @@ pub fn usage_entries(snap: &ShellSnapshot) -> Vec<Entry> {
             parts.push(format!("{} tool calls", m.tool_calls));
         }
         if parts.is_empty() {
-            parts.push("Online & ready for OpenCode".into());
+            parts.push("Online & ready".into());
         }
     }
     let ui_url = format!("{}/ui", snap.modules.muse_url.trim_end_matches('/'));
     out.push(Entry {
-        label: format!("{} ({})", m.short_label(), if m.model.is_empty() { "Muse-Glimmer-1.5-30B" } else { &m.model }).into(),
+        label: format!("{} ({})", m.short_label(), if m.model.is_empty() { "unknown model" } else { &m.model }).into(),
         detail: parts.join(" · ").into(),
         target: Target::OpenUrl(ui_url),
     });
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = smooth_platform::util::now();
     for plan in &snap.accounts {
         let mut details = Vec::new();
         for w in &plan.windows {
@@ -513,8 +510,8 @@ pub fn timer_entries(full_lower: &str, q: &str, snap: &ShellSnapshot) -> Vec<Ent
             },
         });
     }
-    if !q.is_empty() {
-        if let Some(secs) = smooth_shell::quickadd::duration(q) {
+    if !q.is_empty()
+        && let Some(secs) = smooth_shell::quickadd::duration(q) {
             let mins = secs / 60;
             let rem = secs % 60;
             let nice = if mins > 0 && rem > 0 {
@@ -538,7 +535,6 @@ pub fn timer_entries(full_lower: &str, q: &str, snap: &ShellSnapshot) -> Vec<Ent
                 },
             });
         }
-    }
     for (label, secs, focus) in [
         ("Start 5m Timer", 5 * 60, false),
         ("Start 10m Timer", 10 * 60, false),
@@ -627,7 +623,7 @@ pub fn otp_entries(snap: &ShellSnapshot) -> Vec<Entry> {
             target: Target::Paste(digits.clone()),
         });
     }
-    for item in &snap.stash {
+    for item in snap.stash.iter() {
         if let StashKind::Code { code, from } = &item.kind {
             if snap.active_code.as_ref().is_some_and(|(d, _)| d == code) {
                 continue;

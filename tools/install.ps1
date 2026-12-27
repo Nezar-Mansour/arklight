@@ -1,6 +1,5 @@
 # Installs the release build for this user and starts it at logon.
-# Run from a real terminal: files written from inside Claude Desktop land in its private
-# (MSIX-virtualized) copy of %LOCALAPPDATA% and wouldn't be seen at logon.
+# Run it from a normal terminal: a packaged (MSIX) app has its own private copy of %LOCALAPPDATA%.
 $ErrorActionPreference = 'Stop'
 $src = Join-Path $PSScriptRoot '..\target\release\arklight.exe'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\Arklight'

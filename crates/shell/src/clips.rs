@@ -15,12 +15,36 @@ use smooth_core::config::Island;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::rect;
-use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
+use smooth_core::stash::{is_shot, Picture, Sort, Stash, StashKind};
+use smooth_core::store;
 use smooth_platform::image::Pixels;
 use smooth_platform::{apps, clipboard, keys, util, wins};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// The launcher had a list of its own before 1.0. It moves here once, and its file goes as soon as the
+/// list is saved. Where there is a list already, versions up to 1.0.2 had taken it over: anything missing
+/// was deleted by the user.
+pub fn adopt(old: &Path, list: &Path) {
+    let Ok(text) = std::fs::read_to_string(old) else { return };
+    if !list.exists() {
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return };
+        let mut stash = Stash::default();
+        // The newest is first in there, and here whatever comes last ends up on top.
+        for i in items.iter().rev() {
+            if let Some(t) = i["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                stash.push(StashKind::Text(t.into()), util::now(), None);
+                stash.items[0].pinned = i["pinned"] == true;
+            }
+        }
+        if store::save(list, &stash).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(old);
+}
 
 /// On its way to where the user was writing.
 pub struct Pasting {
@@ -490,5 +514,40 @@ impl App {
             }
         }
         self.aside();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_old_list_moves_over_once() {
+        let dir = std::env::temp_dir().join(format!("arklight-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, list) = (dir.join("clipboard.json"), dir.join("stash.json"));
+        let json = r#"[{"text":"kept","pinned":true},{"text":"new"},{"text":"  "},{"text":"old","pinned":false}]"#;
+        let texts = || {
+            let s: Stash = store::load(&list);
+            s.items.iter().map(|i| (i.kind.clone(), i.pinned)).collect::<Vec<_>>()
+        };
+        let clip = |t: &str, pinned| (StashKind::Text(t.into()), pinned);
+
+        std::fs::write(&old, json).unwrap();
+        adopt(&old, &list);
+        assert_eq!(texts(), [clip("kept", true), clip("new", false), clip("old", false)]);
+        assert!(!old.exists());
+
+        // What the user has deleted since then stays deleted.
+        store::save(&list, &Stash::default()).unwrap();
+        std::fs::write(&old, json).unwrap();
+        adopt(&old, &list);
+        assert!(texts().is_empty() && !old.exists());
+
+        // A file that makes no sense is left alone.
+        std::fs::remove_file(&list).unwrap();
+        std::fs::write(&old, "not json").unwrap();
+        adopt(&old, &list);
+        assert!(old.exists() && !list.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -9,7 +9,7 @@ use std::{
 use gpui::{App, ClipboardItem, SharedString};
 use gpui_component::IconName;
 
-use crate::{CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations, toast, updater};
+use crate::{CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations, toast::toast, updater};
 
 #[derive(Clone)]
 pub struct ContextAction {
@@ -88,9 +88,6 @@ pub enum ActionKind {
     // Clipboard, Snippets, Calculator, Emoji
     CopyText(String),
     PasteText(String),
-    TogglePinClipboard(String),
-    DeleteClipboardItem(String),
-    ClearClipboardHistory,
     SaveClipboardAsSnippet(String),
     AskLlm(String),
     EditSnippets,
@@ -148,9 +145,6 @@ pub enum ActionOutcome {
     InspectProcess(u32, String),
     PromptRename(PathBuf),
     EnterMode(&'static str),
-    TogglePinClipboard(String),
-    DeleteClipboardItem(String),
-    ClearClipboardHistory,
     CopyLastChatAnswer,
     CopyFullChat,
     ClearChat,
@@ -193,7 +187,6 @@ pub fn actions_for(entry: &Entry) -> Vec<ContextAction> {
         Target::App(id) => app_actions(&entry.label, id),
         Target::Window(hwnd, exe) => window_actions(*hwnd, exe, &entry.label),
         Target::Game(g) => game_actions(g, &entry.label),
-        Target::ClipboardItem { text, pinned } => clipboard_actions(text, *pinned),
         Target::Snippet { name, text } => snippet_actions(name, text),
         Target::Calc { expr, result } => calc_actions(expr, result),
         Target::Paste(text) => emoji_actions(text),
@@ -503,34 +496,6 @@ fn game_actions(g: &integrations::GameInfo, title: &SharedString) -> Vec<Context
     out
 }
 
-fn clipboard_actions(text: &str, pinned: bool) -> Vec<ContextAction> {
-    let mut out = vec![
-        act("Paste into Active App", None, Some("↵"), IconName::ExternalLink, "Clipboard", false, ActionKind::PasteText(text.to_string())),
-        act("Copy to Clipboard", None, Some("Ctrl ↵"), IconName::Copy, "Clipboard", false, ActionKind::CopyText(text.to_string())),
-        act(
-            if pinned { "Unpin" } else { "Pin to Top" },
-            None,
-            None,
-            if pinned { IconName::StarFill } else { IconName::Star },
-            "Clipboard",
-            false,
-            ActionKind::TogglePinClipboard(text.to_string()),
-        ),
-    ];
-    let trimmed = text.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        out.push(act("Open URL in Browser", None, None, IconName::Globe, "Actions", false, ActionKind::OpenUrl(trimmed.to_string())));
-    }
-    out.push(act("Save as Snippet", None, None, IconName::Plus, "Actions", false, ActionKind::SaveClipboardAsSnippet(text.to_string())));
-    out.push(act("Ask Local LLM", None, None, IconName::Bot, "LLM", false, ActionKind::AskLlm(format!("Help me with this:\n\n{text}"))));
-    out.push(act("Paste Uppercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(text.to_uppercase())));
-    out.push(act("Paste Lowercase", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(text.to_lowercase())));
-    out.push(act("Paste Trimmed", None, None, IconName::ALargeSmall, "Transform", false, ActionKind::PasteText(trimmed.to_string())));
-    out.push(act("Delete from History", None, None, IconName::Delete, "Manage", true, ActionKind::DeleteClipboardItem(text.to_string())));
-    out.push(act("Clear Unpinned History", None, None, IconName::TriangleAlert, "Manage", true, ActionKind::ClearClipboardHistory));
-    out
-}
-
 fn snippet_actions(name: &str, text: &str) -> Vec<ContextAction> {
     vec![
         act("Paste into Active App", None, Some("↵"), IconName::ExternalLink, "Snippet", false, ActionKind::PasteText(text.to_string())),
@@ -712,9 +677,6 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::InspectProcess(pid, name) => return ActionOutcome::InspectProcess(pid, name),
         ActionKind::PromptRename(path) => return ActionOutcome::PromptRename(path),
         ActionKind::EnterMode(prefix) => return ActionOutcome::EnterMode(prefix),
-        ActionKind::TogglePinClipboard(t) => return ActionOutcome::TogglePinClipboard(t),
-        ActionKind::DeleteClipboardItem(t) => return ActionOutcome::DeleteClipboardItem(t),
-        ActionKind::ClearClipboardHistory => return ActionOutcome::ClearClipboardHistory,
         ActionKind::CopyLastChatAnswer => return ActionOutcome::CopyLastChatAnswer,
         ActionKind::CopyFullChat => return ActionOutcome::CopyFullChat,
         ActionKind::ClearChat => return ActionOutcome::ClearChat,
@@ -801,7 +763,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                     .background_executor()
                     .spawn(async move { integrations::set_torrent_paused(&id, pause) })
                     .await;
-                let _ = cx.update(|cx| match res {
+                cx.update(|cx| match res {
                     Ok(()) => toast(format!("{verb} {name}"), cx),
                     Err(e) => toast(format!("rustTorrent error: {e}"), cx),
                 });
@@ -828,7 +790,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                         .background_executor()
                         .spawn(async move { extensions::run_capture(&ext) })
                         .await;
-                    let _ = cx.update(|cx| match res {
+                    cx.update(|cx| match res {
                         Ok(stdout) => {
                             let trimmed = stdout.trim().to_string();
                             if trimmed.is_empty() {
@@ -850,7 +812,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                         .background_executor()
                         .spawn(async move { extensions::run_capture(&ext) })
                         .await;
-                    let _ = cx.update(|cx| match res {
+                    cx.update(|cx| match res {
                         Ok(stdout) => {
                             let msg = extensions::first_non_empty_line(&stdout)
                                 .map(ToString::to_string)
@@ -1091,7 +1053,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             extras::paste();
         }
         ActionKind::SaveClipboardAsSnippet(text) => {
-            let key = format!("clip{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 10000).unwrap_or(0));
+            let key = format!("clip{}", smooth_platform::util::now() % 10000);
             match extras::save_snippet(&key, &text) {
                 Ok(()) => toast(format!("Saved snippet ;{key}"), cx),
                 Err(e) => toast(format!("Couldn't save snippet: {e}"), cx),
@@ -1124,8 +1086,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                     cx,
                 );
             } else {
-                let on = extras::toggle_win_key();
-                toast(if on { "Windows key now opens Arklight" } else { "Windows key opens Start again" }, cx);
+                toast("The bar isn't running, so the Windows key can't be changed", cx);
             }
         }
         ActionKind::RunSystem(cmd) => cmd.run(),
@@ -1200,7 +1161,7 @@ mod tests {
         assert_eq!(folder[0].label.as_ref(), "Open in Arke");
         assert!(folder.iter().any(|a| a.label.as_ref() == "Open in New Arke Tab"));
 
-        let proj = actions_for(&mk(Target::Project(PathBuf::from(r"C:\Users\Nezar\arklight")), "arklight"));
+        let proj = actions_for(&mk(Target::Project(PathBuf::from(r"C:\Users\me\arklight")), "arklight"));
         assert!(proj.iter().any(|a| a.label.as_ref() == "Open in Windows Terminal"));
         assert!(proj.iter().any(|a| a.label.as_ref() == "Git Status"));
 
@@ -1223,7 +1184,14 @@ mod tests {
         assert!(game.iter().any(|a| a.label.as_ref() == "Open Install Folder in Arke"));
         assert!(game.iter().any(|a| a.label.as_ref() == "Open Store Page"));
 
-        let clip = actions_for(&mk(Target::ClipboardItem { text: "https://example.com".into(), pinned: false }, "https://example.com"));
+        let copied = smooth_shell::StashItem {
+            id: 1,
+            at: 0,
+            pinned: false,
+            kind: smooth_shell::StashKind::Text("https://example.com".into()),
+            picture: None,
+        };
+        let clip = actions_for(&mk(Target::StashItem(copied), "https://example.com"));
         assert!(clip.iter().any(|a| a.label.as_ref() == "Open URL in Browser"));
         assert!(clip.iter().any(|a| a.label.as_ref() == "Pin to Top"));
 
@@ -1246,8 +1214,8 @@ mod tests {
                 version: "0.7.0".into(),
                 tag: "v0.7.0".into(),
                 html_url: "https://github.com/Nezar-Mansour/arklight/releases/tag/v0.7.0".into(),
-                download_url: Some("https://github.com/Nezar-Mansour/arklight/releases/download/v0.7.0/arklight.exe".into()),
                 notes: "Bug fixes".into(),
+                program: None,
             }),
             "Update Arklight to v0.7.0",
         ));

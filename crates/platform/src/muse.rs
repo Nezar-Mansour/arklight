@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+/// How often to look for a server that is not there: soon at first, then less and less.
+const SOON: Duration = Duration::from_secs(6);
+const LATE: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Enable(bool),
@@ -70,8 +74,7 @@ fn parse_http_response(raw: &[u8]) -> Option<(u16, String)> {
 
 fn decode_chunked(mut data: &[u8]) -> String {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos]).unwrap_or("").split(';').next().unwrap_or("").trim();
         let Ok(n) = usize::from_str_radix(size_str, 16) else { break };
         if n == 0 {
@@ -133,6 +136,7 @@ pub fn start(initial_enabled: bool, initial_url: String, post: Post<MuseStatus>)
         let mut enabled = initial_enabled;
         let mut url = initial_url;
         let mut last: Option<MuseStatus> = None;
+        let mut quiet = SOON;
         loop {
             let wait = if !enabled {
                 if last.as_ref().is_some_and(|s| s.online || s.generating) {
@@ -156,12 +160,17 @@ pub fn start(initial_enabled: bool, initial_url: String, post: Post<MuseStatus>)
                     last = Some(cur.clone());
                     post(cur.clone());
                 }
-                if cur.generating {
-                    Duration::from_millis(500)
-                } else if cur.online && !cur.game_mode {
-                    Duration::from_millis(2500)
+                if !cur.online && !cur.game_mode {
+                    let now = quiet;
+                    quiet = (quiet * 2).min(LATE);
+                    now
                 } else {
-                    Duration::from_secs(6)
+                    quiet = SOON;
+                    match (cur.game_mode, cur.generating) {
+                        (true, _) => SOON,
+                        (_, true) => Duration::from_millis(500),
+                        _ => Duration::from_millis(2500),
+                    }
                 }
             };
             match rx.recv_timeout(wait) {
