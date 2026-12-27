@@ -212,6 +212,7 @@ fn main() {
             apply_theme_from_palette(&init_pal, cx);
             cx.set_global(Catalog(catalog));
             cx.set_global(OpenWindow::default());
+            cx.set_global(launcher::LastLauncherMode::default());
             cx.set_global(ShellState(shell_bridge_init));
             cx.set_global(FrecencyState(extras::Frecency::load()));
             cx.set_global(PrefsState(extras::LauncherPrefs::load()));

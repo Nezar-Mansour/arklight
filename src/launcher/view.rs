@@ -15,7 +15,7 @@ use gpui_component::{
 };
 use smooth_shell::{ShellPalette, ShellSnapshot};
 
-use super::Launcher;
+use super::{DragPayload, Launcher, batch_payload, entry_is_pickable};
 use crate::{
     Entry, Target, UpdateState, actions,
     catalog::kind,
@@ -91,13 +91,20 @@ impl Render for Launcher {
         let view = cx.weak_entity();
         let groups_to_show = if chatting { 0 } else { self.groups.len() };
         for ((title, _), entries) in self.groups.iter().zip(&rows).take(groups_to_show) {
-            let items = entries.iter().map(|(e, icon)| result_row(e, icon.clone(), view.clone(), pal));
+            let items = entries.iter().map(|(e, icon)| {
+                let pick_num = self.entry_pick_order(e);
+                result_row(e, icon.clone(), pick_num, view.clone(), pal)
+            });
             list = list.group(CommandGroup::new().label(title.clone()).items(items));
         }
 
         let selected = self.selected_entry(cx);
         let preview = (!chatting && self.shots.is_none()).then(|| self.render_preview(selected.as_ref(), &pal, cx));
+        let batch_bar = (!chatting && self.shots.is_none() && !self.picked_entries.is_empty())
+            .then(|| self.render_list_batch_bar(&pal, cx));
         let footer = self.render_footer(&snap, selected.as_ref(), cx);
+        let view_move = cx.weak_entity();
+        let view_up = cx.weak_entity();
 
         div()
             .relative()
@@ -110,8 +117,17 @@ impl Render for Launcher {
             .bg(linear_gradient(180., linear_color_stop(glass_top, 0.), linear_color_stop(glass_bot, 1.)))
             .overflow_hidden()
             .text_color(shell_hsla(pal.text))
+            .on_mouse_move(move |ev, _, cx| {
+                let pressed_left = ev.pressed_button == Some(MouseButton::Left);
+                let pos = ev.position;
+                let _ = view_move.update(cx, |this, cx| this.maybe_start_drag(pos, pressed_left, cx));
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = view_up.update(cx, |this, _| this.cancel_pending_drag());
+            })
             .child(self.render_top_bar(&prefs, &pal, cx))
             .child(self.render_search_box(&pal, cx))
+            .children(batch_bar)
             .child(
                 div()
                     .flex_1()
@@ -132,19 +148,35 @@ impl Render for Launcher {
 }
 
 /// One row of the list. `real` is its icon, if Windows has one and it is loaded.
-fn result_row(e: &Entry, real: Option<Arc<RenderImage>>, view: WeakEntity<Launcher>, pal: ShellPalette) -> CommandItem {
+fn result_row(
+    e: &Entry,
+    real: Option<Arc<RenderImage>>,
+    pick_num: Option<usize>,
+    view: WeakEntity<Launcher>,
+    pal: ShellPalette,
+) -> CommandItem {
     let (entry, art, swatch) = (e.clone(), cover(e), swatch(e).map(|(rgba, _)| rgba));
+    let pickable = entry_is_pickable(e);
     let (tag, icon, tint) = kind(e);
     let (label, mut detail) = (e.label.clone(), e.detail.clone());
     if PLAIN.contains(&detail.as_ref()) {
         detail = SharedString::default();
     }
     let armed = detail.as_ref() == "Press Enter again to confirm";
-    let (fg, muted, warn_col) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.bad));
+    let (fg, muted, warn_col, primary, on_accent) = (
+        shell_hsla(pal.text),
+        shell_hsla(pal.dim),
+        shell_hsla(pal.bad),
+        shell_hsla(pal.accent),
+        shell_hsla(pal.on_accent),
+    );
     let swatch_rim = shell_hsla(pal.rim);
     let glyph_alpha = if pal.dark { 0.14 } else { 0.12 };
     CommandItem::new().label(e.label.clone()).child(move |_, _| {
-        let (entry, view) = (entry.clone(), view.clone());
+        let entry_r = entry.clone();
+        let entry_l = entry.clone();
+        let view_r = view.clone();
+        let view_l = view.clone();
         let has_detail = !detail.is_empty();
         div()
             .flex()
@@ -154,9 +186,42 @@ fn result_row(e: &Entry, real: Option<Arc<RenderImage>>, view: WeakEntity<Launch
             .min_w_0()
             .pr_3()
             .py_0p5()
+            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                if !pickable {
+                    return;
+                }
+                let entry_l = entry_l.clone();
+                if ev.modifiers.control {
+                    cx.stop_propagation();
+                    let _ = view_l.update(cx, |this, cx| this.toggle_entry_pick(entry_l, cx));
+                    return;
+                }
+                let pos = ev.position;
+                let _ = view_l.update(cx, |this, _| {
+                    if let Some((payload, count)) = this.entry_drag_for_row(&entry_l) {
+                        this.arm_drag(pos, payload, count);
+                    }
+                });
+            })
             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                let entry = entry.clone();
-                let _ = view.update(cx, |this, cx| this.open_action_panel_for_entry(entry, cx));
+                let entry_r = entry_r.clone();
+                let _ = view_r.update(cx, |this, cx| this.open_action_panel_for_entry(entry_r, cx));
+            })
+            .when_some(pick_num, |d, num| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(primary)
+                        .text_color(on_accent)
+                        .text_xs()
+                        .font_semibold()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(num.to_string()),
+                )
             })
             .child(match (swatch, real.clone(), art.clone()) {
                 (Some(rgba), _, _) => div()
@@ -252,17 +317,35 @@ impl Launcher {
         self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some()
     }
 
-    /// The handle along the top edge: grab it anywhere to move the window.
+    /// The handle along the top edge: grab it anywhere to move the window, or pin it open (`Ctrl+P`).
     fn render_top_bar(&self, prefs: &LauncherPrefs, pal: &ShellPalette, cx: &mut Context<Self>) -> Div {
-        let (fg, subtle_hover) = (shell_hsla(pal.text), shell_hsla(pal.glow));
+        let (fg, primary, subtle_hover) = (shell_hsla(pal.text), shell_hsla(pal.accent), shell_hsla(pal.glow));
         let view_center = cx.weak_entity();
+        let view_pin = cx.weak_entity();
+        let pinned = self.pinned_open;
+        let dragging = self.dragging_count;
         div()
             .flex_none()
-            .h(px(20.))
+            .h(px(24.))
             .w_full()
             .px_4()
             .flex()
             .items_center()
+            .gap_2()
+            .when_some(dragging, |d, n| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(shell_alpha(pal.accent, 0.22))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(primary)
+                        .child(if n == 1 { "Dragging 1 item…".to_string() } else { format!("Dragging {n} items…") }),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -292,6 +375,152 @@ impl Launcher {
                         .child("Center"),
                 )
             })
+            .child(
+                div()
+                    .id("pin-open-btn")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(1.))
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if pinned { shell_alpha(pal.accent, 0.22) } else { Hsla::transparent_black() })
+                    .text_color(if pinned { primary } else { shell_hsla(pal.faint) })
+                    .hover(move |s| s.bg(if pinned { shell_alpha(pal.accent, 0.30) } else { subtle_hover }).text_color(if pinned { primary } else { fg }))
+                    .on_click(move |_, _, cx| {
+                        let _ = view_pin.update(cx, |this, cx| this.toggle_pin_open(cx));
+                    })
+                    .when(pinned, |d| d.child(div().size(px(5.5)).rounded_full().bg(primary)))
+                    .child(if pinned { "Pinned" } else { "Pin" }),
+            )
+    }
+
+    /// Floating selection toolbar shown above results when 1+ files, clips, emojis, or snippets are multi-selected.
+    fn render_list_batch_bar(&self, pal: &ShellPalette, cx: &mut Context<Self>) -> Div {
+        let (fg, muted, primary, on_accent) = (
+            shell_hsla(pal.text),
+            shell_hsla(pal.dim),
+            shell_hsla(pal.accent),
+            shell_hsla(pal.on_accent),
+        );
+        let subtle_hover = shell_hsla(pal.glow);
+        let count = self.picked_entries.len();
+        let payload = batch_payload(&self.picked_entries);
+        let is_files = matches!(payload, Some(DragPayload::Files(_)));
+        let copy_label = if is_files {
+            if count == 1 { "Copy 1 file".to_string() } else { format!("Copy {count} files") }
+        } else if count == 1 {
+            "Copy 1 item".to_string()
+        } else {
+            format!("Copy {count} joined")
+        };
+        let drag_label = if count == 1 { "Drag 1".to_string() } else { format!("Drag {count}") };
+        let view_copy = cx.weak_entity();
+        let view_drag = cx.weak_entity();
+        let view_clear = cx.weak_entity();
+        let accent_hover = shell_hsla(pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.14));
+
+        div()
+            .flex_none()
+            .px_4()
+            .pb_2()
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(10.))
+                    .bg(shell_alpha(pal.accent, 0.12))
+                    .border_1()
+                    .border_color(shell_alpha(pal.accent, 0.30))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(fg)
+                                    .child(format!("{count} selected")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Ctrl+Click to add · drag any selected item out"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(payload.clone(), |d, p| {
+                                d.child(
+                                    div()
+                                        .id("batch-drag-pill")
+                                        .px_2p5()
+                                        .py(px(3.))
+                                        .rounded_full()
+                                        .bg(shell_hsla(pal.card))
+                                        .border_1()
+                                        .border_color(shell_hsla(pal.line))
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(fg)
+                                        .cursor_grab()
+                                        .hover(move |s| s.bg(subtle_hover))
+                                        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                            let p = p.clone();
+                                            let pos = ev.position;
+                                            let _ = view_drag.update(cx, |this, _| this.arm_drag(pos, p, count));
+                                        })
+                                        .child(drag_label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("batch-copy-btn")
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(primary)
+                                    .text_color(on_accent)
+                                    .text_xs()
+                                    .font_semibold()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(accent_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view_copy.update(cx, |this, cx| this.copy_picked_entries(false, window, cx));
+                                    })
+                                    .child(copy_label),
+                            )
+                            .child(
+                                div()
+                                    .id("batch-clear-btn")
+                                    .px_2()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view_clear.update(cx, |this, cx| this.clear_picked_entries(cx));
+                                    })
+                                    .child("Clear"),
+                            ),
+                    ),
+            )
     }
 
     fn render_search_box(&self, pal: &ShellPalette, cx: &mut Context<Self>) -> Div {
@@ -396,70 +625,302 @@ impl Launcher {
         })
     }
 
-    /// The grid of screenshots, in place of the results.
+    /// The grid of screenshots, in place of the results, with multi-select, batch copy, and native drag-out.
     fn with_shots(&self, list: Command, shots: &[std::path::PathBuf], pal: &ShellPalette, cx: &mut Context<Self>) -> Command {
-        let (fg, muted, primary) = (shell_hsla(pal.text), shell_hsla(pal.dim), shell_hsla(pal.accent));
-        let (card, line) = (shell_hsla(pal.card), shell_hsla(pal.line));
+        let (fg, muted, primary, on_accent) = (
+            shell_hsla(pal.text),
+            shell_hsla(pal.dim),
+            shell_hsla(pal.accent),
+            shell_hsla(pal.on_accent),
+        );
+        let (card, line, rim, subtle_hover) =
+            (shell_hsla(pal.card), shell_hsla(pal.line), shell_hsla(pal.rim), shell_hsla(pal.glow));
+        let accent_hover = shell_hsla(pal.accent.mix(smooth_shell::ShellColor::WHITE, 0.14));
+        let accent_bg = shell_alpha(pal.accent, 0.16);
         let keys: Vec<String> = shots.iter().map(|p| format!("thumb:{}", p.display())).collect();
         let cache = cx.global::<IconCache>();
         let missing: Vec<String> = keys.iter().filter(|k| !cache.tried.contains(*k)).cloned().collect();
         let thumbs: Vec<Option<Arc<RenderImage>>> = keys.iter().map(|k| cache.loaded.get(k).cloned()).collect();
         load_icons(missing, cx.weak_entity(), cx);
         let (sel, scroll, view) = (self.shot_sel, self.shots_scroll.clone(), cx.weak_entity());
+        let picked_count = self.shot_picked.len();
+        let pinned = self.pinned_open;
+        let batch_drag = self.shot_batch_drag();
+        let pick_orders: Vec<Option<usize>> = shots.iter().map(|p| self.shot_pick_order(p)).collect();
         let names: Vec<SharedString> = shots
             .iter()
             .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().to_string().into())
             .collect();
+        let total = names.len();
         list.empty(move |_, _, _| {
+            let view_snip = view.clone();
+            let view_pin = view.clone();
+            let view_copy = view.clone();
+            let view_drag = view.clone();
+            let view_all = view.clone();
+            let view_clr = view.clone();
+
+            let toolbar = div()
+                .flex_none()
+                .pb_2()
+                .px_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(if picked_count > 0 {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(accent_bg)
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(primary)
+                                .child(format!("{picked_count} selected")),
+                        )
+                        .child(
+                            div()
+                                .id("shots-copy-picked")
+                                .px_2p5()
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(primary)
+                                .text_color(on_accent)
+                                .text_xs()
+                                .font_semibold()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(accent_hover))
+                                .on_click(move |_, window, cx| {
+                                    let _ = view_copy.update(cx, |this, cx| this.copy_picked_shots(false, window, cx));
+                                })
+                                .child(if picked_count == 1 {
+                                    "Copy 1 image".to_string()
+                                } else {
+                                    format!("Copy {picked_count} files")
+                                }),
+                        )
+                        .when_some(batch_drag.clone(), |d, (payload, cnt)| {
+                            d.child(
+                                div()
+                                    .id("shots-drag-picked")
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(card)
+                                    .border_1()
+                                    .border_color(line)
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .cursor_grab()
+                                    .hover(move |s| s.bg(subtle_hover))
+                                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                        let payload = payload.clone();
+                                        let pos = ev.position;
+                                        let _ = view_drag.update(cx, |this, _| this.arm_drag(pos, payload, cnt));
+                                    })
+                                    .child(format!("Drag {cnt}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("shots-select-all")
+                                .px_2()
+                                .py(px(3.))
+                                .rounded_full()
+                                .text_xs()
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view_all.update(cx, |this, cx| this.select_all_shots(cx));
+                                })
+                                .child("All"),
+                        )
+                        .child(
+                            div()
+                                .id("shots-clear-picked")
+                                .px_2()
+                                .py(px(3.))
+                                .rounded_full()
+                                .text_xs()
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view_clr.update(cx, |this, cx| this.clear_shot_picks(cx));
+                                })
+                                .child("Clear"),
+                        )
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().font_medium().text_color(fg).child(format!("{total} screenshots")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Drag out to any tab · Ctrl+Click or check boxes to select multiple"),
+                        )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("shots-stay-open")
+                                .px_2()
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(if pinned { accent_bg } else { card })
+                                .border_1()
+                                .border_color(if pinned { primary } else { line })
+                                .text_xs()
+                                .text_color(if pinned { primary } else { muted })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(subtle_hover).text_color(fg))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view_pin.update(cx, |this, cx| this.toggle_pin_open(cx));
+                                })
+                                .child(if pinned { "Stay Open: ON" } else { "Stay Open" }),
+                        )
+                        .child(
+                            div()
+                                .id("shots-new-snip")
+                                .px_2p5()
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(card)
+                                .border_1()
+                                .border_color(line)
+                                .text_xs()
+                                .font_medium()
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(subtle_hover))
+                                .on_click(move |_, window, cx| {
+                                    let _ = view_snip.update(cx, |this, cx| this.trigger_snip(window, cx));
+                                })
+                                .child("New Snip"),
+                        ),
+                );
+
             if names.is_empty() {
-                return div().p_6().text_sm().text_color(muted).child("No screenshots found");
+                return div()
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(div().p_6().text_sm().text_color(muted).child("No screenshots found"));
             }
-            div().child(
+            div().flex().flex_col().child(toolbar).child(
                 div()
                     .id("shots")
-                    .max_h(px(396.))
+                    .max_h(px(356.))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .p_1()
                     .flex()
                     .flex_wrap()
                     .gap_3()
-                    .children(thumbs.iter().zip(&names).enumerate().map(|(i, (thumb, name))| {
-                        let view_l = view.clone();
-                        let view_r = view.clone();
-                        div()
-                            .id(("shot", i))
-                            .w(px(184.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                let _ = view_l.update(cx, |this, cx| this.copy_shot(i, window, cx));
-                            })
-                            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                                let _ = view_r.update(cx, |this, cx| this.open_action_panel_for_shot(i, cx));
-                            })
-                            .child(
-                                div()
-                                    .h(px(110.))
-                                    .rounded(px(10.))
-                                    .overflow_hidden()
-                                    .border_2()
-                                    .border_color(if i == sel { primary } else { line })
-                                    .bg(card)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .children(thumb.clone().map(|t| {
-                                        gpui::StyledImage::object_fit(
-                                            img(ImageSource::Render(t)).size_full(),
-                                            gpui::ObjectFit::Contain,
-                                        )
-                                    })),
-                            )
-                            .child(div().text_xs().truncate().text_color(if i == sel { fg } else { muted }).child(name.clone()))
-                    })),
+                    .children(thumbs.iter().zip(&names).zip(&pick_orders).enumerate().map(
+                        |(i, ((thumb, name), &pick_num))| {
+                            let view_l = view.clone();
+                            let view_d = view.clone();
+                            let view_r = view.clone();
+                            let view_chk = view.clone();
+                            let is_picked = pick_num.is_some();
+                            let border_col = if is_picked || i == sel { primary } else { line };
+                            div()
+                                .id(("shot", i))
+                                .w(px(184.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                    if ev.modifiers.control || ev.modifiers.shift {
+                                        return;
+                                    }
+                                    let pos = ev.position;
+                                    let _ = view_d.update(cx, |this, _| {
+                                        if let Some((payload, cnt)) = this.shot_drag_for_tile(i) {
+                                            this.arm_drag(pos, payload, cnt);
+                                        }
+                                    });
+                                })
+                                .on_click(move |ev, window, cx| {
+                                    let mods = ev.modifiers();
+                                    let _ = view_l.update(cx, |this, cx| this.shot_click(i, mods, window, cx));
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                    let _ = view_r.update(cx, |this, cx| this.open_action_panel_for_shot(i, cx));
+                                })
+                                .child(
+                                    div()
+                                        .relative()
+                                        .h(px(110.))
+                                        .rounded(px(10.))
+                                        .overflow_hidden()
+                                        .border_2()
+                                        .border_color(border_col)
+                                        .bg(card)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .children(thumb.clone().map(|t| {
+                                            gpui::StyledImage::object_fit(
+                                                img(ImageSource::Render(t)).size_full(),
+                                                gpui::ObjectFit::Contain,
+                                            )
+                                        }))
+                                        .child(
+                                            div()
+                                                .id(("shot-chk", i))
+                                                .absolute()
+                                                .top(px(6.))
+                                                .left(px(6.))
+                                                .size(px(20.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if is_picked { primary } else { rim })
+                                                .bg(if is_picked {
+                                                    primary
+                                                } else {
+                                                    Hsla { h: 0., s: 0., l: 0.08, a: 0.55 }
+                                                })
+                                                .text_color(on_accent)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = view_chk.update(cx, |this, cx| this.toggle_shot_pick(i, cx));
+                                                })
+                                                .children(pick_num.map(|n| n.to_string())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(if is_picked || i == sel { fg } else { muted })
+                                        .child(name.clone()),
+                                )
+                        },
+                    )),
             )
         })
     }
@@ -693,12 +1154,27 @@ impl Launcher {
         let selected_hints: Vec<Div> = if self.chat.is_some() {
             vec![hint("Send", "↵", pal)]
         } else if self.shots.is_some() {
-            vec![hint("Copy", "↵", pal), hint("Paste", "Ctrl ↵", pal)]
+            if !self.shot_picked.is_empty() {
+                vec![
+                    hint(format!("Copy {}", self.shot_picked.len()), "↵", pal),
+                    hint("Pin", "Ctrl P", pal),
+                ]
+            } else {
+                vec![hint("Copy", "↵", pal), hint("Keep Open", "Shift ↵", pal), hint("Pin", "Ctrl P", pal)]
+            }
+        } else if !self.picked_entries.is_empty() {
+            vec![
+                hint(format!("Copy {}", self.picked_entries.len()), "↵", pal),
+                hint("Pin", "Ctrl P", pal),
+            ]
         } else if let Some(entry) = selected {
             let acts = actions::actions_for(entry);
             let mut h = Vec::new();
             if let Some(first) = acts.first() {
                 h.push(hint(short_hint_label(first.label.as_ref()), "↵", pal));
+            }
+            if entry_is_pickable(entry) {
+                h.push(hint("Pin", "Ctrl P", pal));
             }
             h
         } else {
@@ -730,7 +1206,16 @@ impl Launcher {
             .child(kbd("Ctrl K", pal))
             .child("Actions");
 
-        let esc_label = if self.has_overlay() || self.chat.is_some() || self.armed.is_some() { "Back" } else { "Close" };
+        let esc_label = if self.has_overlay()
+            || self.chat.is_some()
+            || self.armed.is_some()
+            || !self.shot_picked.is_empty()
+            || !self.picked_entries.is_empty()
+        {
+            "Back"
+        } else {
+            "Close"
+        };
 
         // Quiet live telemetry badges (only shown when genuinely active — never noisy!).
         let muse_chip = (snap.muse.online && !snap.muse.game_mode).then(|| {

@@ -69,6 +69,8 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Arklight's built-in Liquid Glass snipper finished exporting a capture.
+    Snipped { path: Option<String>, saved_as: bool },
     /// Live local Pyroclast / Muse Glimmer telemetry.
     Muse(smooth_core::muse::MuseStatus),
     /// Command sent from Arklight's GPUI frontend.

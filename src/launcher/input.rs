@@ -5,7 +5,10 @@ use std::time::Duration;
 use gpui::{App, ClipboardItem, Context, Window};
 use gpui_component::IndexPath;
 
-use super::{ActionPanelState, InspectorState, Launcher, RenameState};
+use super::{
+    ActionPanelState, DragPayload, InspectorState, Launcher, PendingDrag, RenameState, batch_payload,
+    entry_drag_payload, entry_file_paths, entry_is_pickable, entry_key, entry_text_payload, is_shots_query,
+};
 use crate::{
     Catalog, Entry, FrecencyState, PrefsState, Target, UpdateState, actions, extensions, extras, integrations, shell_bridge,
     toast::{toast, warn},
@@ -58,6 +61,48 @@ impl Launcher {
     }
 
     pub(super) fn run_action(&mut self, kind: &actions::ActionKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.remember_mode(cx);
+        // When pinned open (`Ctrl+P`), copy/paste actions copy to clipboard and stay open
+        // instead of closing Arklight or pasting Ctrl+V into our own search box.
+        if self.pinned_open {
+            match kind {
+                actions::ActionKind::PasteText(t) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                    toast("Copied (pinned)", cx);
+                    self.action_panel = None;
+                    cx.notify();
+                    return false;
+                }
+                actions::ActionKind::StashPaste(id) => {
+                    if let Some(b) = shell_bridge(cx) {
+                        b.send(smooth_shell::ShellCmd::StashCopy(*id));
+                    }
+                    toast("Copied (pinned)", cx);
+                    self.action_panel = None;
+                    cx.notify();
+                    return false;
+                }
+                actions::ActionKind::CopyAndPasteImage(path) => {
+                    let path = path.clone();
+                    std::thread::spawn(move || extras::copy_image(&path));
+                    toast("Image copied (pinned)", cx);
+                    self.action_panel = None;
+                    cx.notify();
+                    return false;
+                }
+                actions::ActionKind::CopyImageToClipboard(_)
+                | actions::ActionKind::CopyFileToClipboard(_)
+                | actions::ActionKind::CopyText(_)
+                | actions::ActionKind::CopyFileContents(_)
+                | actions::ActionKind::StashCopy(_) => {
+                    let _ = actions::execute(kind, cx);
+                    self.action_panel = None;
+                    cx.notify();
+                    return false;
+                }
+                _ => {}
+            }
+        }
         let outcome = actions::execute(kind, cx);
         match outcome {
             actions::ActionOutcome::Close => true,
@@ -315,12 +360,328 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Copy the picked screenshot and close; the copy finishes in the background.
-    pub(super) fn copy_shot(&self, ix: usize, window: &mut Window, cx: &mut App) {
+    pub(super) fn toggle_pin_open(&mut self, cx: &mut Context<Self>) {
+        self.pinned_open = !self.pinned_open;
+        toast(
+            if self.pinned_open {
+                "Pinned open — click away won't close"
+            } else {
+                "Unpinned"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn trigger_snip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_mode(cx);
+        window.remove_window();
+        if let Some(b) = shell_bridge(cx) {
+            b.send(smooth_shell::ShellCmd::StartSnip);
+        }
+    }
+
+    pub(super) fn shot_pick_order(&self, path: &std::path::Path) -> Option<usize> {
+        self.shot_picked.iter().position(|p| p == path).map(|i| i + 1)
+    }
+
+    pub(super) fn toggle_shot_pick(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.shots.as_ref().and_then(|s| s.get(ix)).cloned() else { return };
+        if let Some(pos) = self.shot_picked.iter().position(|p| p == &path) {
+            self.shot_picked.remove(pos);
+        } else {
+            self.shot_picked.push(path);
+        }
+        self.shot_sel = ix;
+        self.shot_anchor = Some(ix);
+        self.remember_mode(cx);
+        cx.notify();
+    }
+
+    pub(super) fn range_pick_shot(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(shots) = self.shots.as_ref() else { return };
+        if ix >= shots.len() {
+            return;
+        }
+        let anchor = self.shot_anchor.unwrap_or(self.shot_sel).min(shots.len() - 1);
+        let (lo, hi) = (anchor.min(ix), anchor.max(ix));
+        for p in &shots[lo..=hi] {
+            if !self.shot_picked.contains(p) {
+                self.shot_picked.push(p.clone());
+            }
+        }
+        self.shot_sel = ix;
+        self.remember_mode(cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_all_shots(&mut self, cx: &mut Context<Self>) {
+        let Some(shots) = self.shots.as_ref() else { return };
+        let all_picked = !shots.is_empty() && shots.iter().all(|p| self.shot_picked.contains(p));
+        if all_picked {
+            self.shot_picked.clear();
+            self.shot_anchor = None;
+        } else {
+            for p in shots {
+                if !self.shot_picked.contains(p) {
+                    self.shot_picked.push(p.clone());
+                }
+            }
+        }
+        self.remember_mode(cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_shot_picks(&mut self, cx: &mut Context<Self>) {
+        self.shot_picked.clear();
+        self.shot_anchor = None;
+        cx.notify();
+    }
+
+    pub(super) fn shot_click(
+        &mut self,
+        ix: usize,
+        mods: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.just_dragged) {
+            return;
+        }
+        if mods.shift {
+            self.range_pick_shot(ix, cx);
+        } else if mods.control || !self.shot_picked.is_empty() {
+            self.toggle_shot_pick(ix, cx);
+        } else {
+            self.copy_shot(ix, false, window, cx);
+        }
+    }
+
+    /// Copy one screenshot; keeps Arklight open when pinned or `keep_open` is set.
+    pub(super) fn copy_shot(&mut self, ix: usize, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.shots.as_ref().and_then(|s| s.get(ix)).cloned() {
+            self.remember_mode(cx);
             std::thread::spawn(move || extras::copy_image(&path));
+            if self.pinned_open || keep_open {
+                toast("Screenshot copied", cx);
+                cx.notify();
+            } else {
+                window.remove_window();
+                toast("Screenshot copied", cx);
+            }
+        }
+    }
+
+    /// Copy all multi-selected screenshots (PNG+DIB for 1, Explorer `CF_HDROP` batch for 2+).
+    pub(super) fn copy_picked_shots(&mut self, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shot_picked.is_empty() {
+            return;
+        }
+        self.remember_mode(cx);
+        let paths = self.shot_picked.clone();
+        let count = paths.len();
+        if count == 1 {
+            let p = paths[0].clone();
+            std::thread::spawn(move || extras::copy_image(&p));
+        } else {
+            std::thread::spawn(move || {
+                extras::copy_files_to_clipboard(&paths);
+            });
+        }
+        let msg = if count == 1 {
+            "Screenshot copied".to_string()
+        } else {
+            format!("Copied {count} screenshot files")
+        };
+        if self.pinned_open || keep_open {
+            toast(msg, cx);
+            cx.notify();
+        } else {
             window.remove_window();
-            toast("Screenshot copied", cx);
+            toast(msg, cx);
+        }
+    }
+
+    pub(super) fn shot_drag_for_tile(&self, ix: usize) -> Option<(DragPayload, usize)> {
+        let path = self.shots.as_ref()?.get(ix)?;
+        if self.shot_picked.contains(path) && self.shot_picked.len() > 1 {
+            let files = self.shot_picked.iter().map(|p| p.display().to_string()).collect();
+            Some((DragPayload::Files(files), self.shot_picked.len()))
+        } else {
+            Some((DragPayload::Files(vec![path.display().to_string()]), 1))
+        }
+    }
+
+    pub(super) fn shot_batch_drag(&self) -> Option<(DragPayload, usize)> {
+        if self.shot_picked.is_empty() {
+            return None;
+        }
+        let files = self.shot_picked.iter().map(|p| p.display().to_string()).collect();
+        Some((DragPayload::Files(files), self.shot_picked.len()))
+    }
+
+    pub(super) fn entry_pick_order(&self, entry: &Entry) -> Option<usize> {
+        let k = entry_key(entry);
+        self.picked_entries.iter().position(|e| entry_key(e) == k).map(|i| i + 1)
+    }
+
+    pub(super) fn toggle_entry_pick(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        if !entry_is_pickable(&entry) {
+            return;
+        }
+        let k = entry_key(&entry);
+        if let Some(pos) = self.picked_entries.iter().position(|e| entry_key(e) == k) {
+            self.picked_entries.remove(pos);
+        } else {
+            self.picked_entries.push(entry);
+        }
+        self.remember_mode(cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_picked_entries(&mut self, cx: &mut Context<Self>) {
+        self.picked_entries.clear();
+        cx.notify();
+    }
+
+    pub(super) fn entry_drag_for_row(&self, entry: &Entry) -> Option<(DragPayload, usize)> {
+        if self.entry_pick_order(entry).is_some() && self.picked_entries.len() > 1 {
+            batch_payload(&self.picked_entries).map(|p| (p, self.picked_entries.len()))
+        } else {
+            entry_drag_payload(entry).map(|p| (p, 1))
+        }
+    }
+
+    pub(super) fn copy_picked_entries(&mut self, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(payload) = batch_payload(&self.picked_entries) else { return };
+        self.remember_mode(cx);
+        let n = self.picked_entries.len();
+        let msg = match payload {
+            DragPayload::Files(paths) => {
+                let bufs: Vec<std::path::PathBuf> = paths.into_iter().map(std::path::PathBuf::from).collect();
+                let c = bufs.len();
+                std::thread::spawn(move || {
+                    extras::copy_files_to_clipboard(&bufs);
+                });
+                if c == 1 { "Copied 1 file".to_string() } else { format!("Copied {c} files") }
+            }
+            DragPayload::Text(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if n == 1 { "Copied 1 item".to_string() } else { format!("Copied {n} items") }
+            }
+        };
+        if self.pinned_open || keep_open {
+            toast(msg, cx);
+            cx.notify();
+        } else {
+            window.remove_window();
+            toast(msg, cx);
+        }
+    }
+
+    pub(super) fn copy_entry_stay_open(&mut self, entry: &Entry, cx: &mut Context<Self>) -> bool {
+        let files = entry_file_paths(entry);
+        if !files.is_empty() {
+            self.remember_mode(cx);
+            if files.len() == 1 && extras::is_image(std::path::Path::new(&files[0])) {
+                let p = std::path::PathBuf::from(&files[0]);
+                std::thread::spawn(move || extras::copy_image(&p));
+                toast("Image copied — staying open", cx);
+            } else {
+                let bufs: Vec<std::path::PathBuf> = files.into_iter().map(std::path::PathBuf::from).collect();
+                let c = bufs.len();
+                std::thread::spawn(move || {
+                    extras::copy_files_to_clipboard(&bufs);
+                });
+                toast(
+                    if c == 1 {
+                        "File copied — staying open".into()
+                    } else {
+                        format!("Copied {c} files — staying open")
+                    },
+                    cx,
+                );
+            }
+            return true;
+        }
+        if let Some(text) = entry_text_payload(entry) {
+            self.remember_mode(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            toast("Copied — staying open", cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn arm_drag(&mut self, origin: gpui::Point<gpui::Pixels>, payload: DragPayload, count: usize) {
+        self.pending_drag = Some(PendingDrag { origin, payload, count });
+    }
+
+    pub(super) fn cancel_pending_drag(&mut self) {
+        self.pending_drag = None;
+    }
+
+    pub(super) fn maybe_start_drag(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        pressed_left: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !pressed_left {
+            self.pending_drag = None;
+            return;
+        }
+        let Some(p) = &self.pending_drag else { return };
+        let dx = f32::from(pos.x) - f32::from(p.origin.x);
+        let dy = f32::from(pos.y) - f32::from(p.origin.y);
+        if dx.hypot(dy) < 6.0 {
+            return;
+        }
+        let pending = self.pending_drag.take().unwrap();
+        self.just_dragged = true;
+        self.remember_mode(cx);
+
+        // Release GPUI mouse capture before launching Windows OLE DoDragDrop so the system
+        // drag loop tracks cleanly across every external browser tab / app window.
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let (done_tx, done_rx) = async_channel::bounded::<bool>(1);
+        let count = pending.count;
+        let started = match pending.payload {
+            DragPayload::Files(paths) => smooth_shell::start_file_drag(paths, ui_thread, move |ok| {
+                let _ = done_tx.try_send(ok);
+            }),
+            DragPayload::Text(text) => smooth_shell::start_text_drag(text, ui_thread, move |ok| {
+                let _ = done_tx.try_send(ok);
+            }),
+        };
+        if started {
+            self.dragging_count = Some(count);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let dropped = done_rx.recv().await.unwrap_or(false);
+                let _ = this.update(cx, |this, cx| {
+                    this.dragging_count = None;
+                    this.just_dragged = false;
+                    this.remember_mode(cx);
+                    if dropped {
+                        toast(
+                            if count == 1 {
+                                "Dropped 1 item".into()
+                            } else {
+                                format!("Dropped {count} items")
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.just_dragged = false;
         }
     }
 
@@ -464,10 +825,15 @@ impl Launcher {
             return;
         }
 
-        // 4. Open Action Panel (`Ctrl+K` or `Alt+Enter`)
+        // 4. Open Action Panel (`Ctrl+K` or `Alt+Enter`) & Pin Open (`Ctrl+P`)
         if (k.key == "k" && k.modifiers.control) || (k.key == "enter" && k.modifiers.alt) {
             cx.stop_propagation();
             self.open_action_panel_for_current(cx);
+            return;
+        }
+        if k.key == "p" && k.modifiers.control && !k.modifiers.alt {
+            cx.stop_propagation();
+            self.toggle_pin_open(cx);
             return;
         }
 
@@ -478,6 +844,14 @@ impl Launcher {
                 self.armed = None;
                 self.rebuild(cx);
                 cx.notify();
+                return;
+            }
+            if !self.shot_picked.is_empty() {
+                self.clear_shot_picks(cx);
+                return;
+            }
+            if !self.picked_entries.is_empty() {
+                self.clear_picked_entries(cx);
                 return;
             }
             if self.chat.is_some() {
@@ -500,6 +874,28 @@ impl Launcher {
         if let Some(count) = self.shots.as_ref().map(|s| s.len()).filter(|n| *n > 0) {
             const COLS: usize = 4;
             let sel = self.shot_sel;
+            if k.key == "space" && k.modifiers.control {
+                cx.stop_propagation();
+                self.toggle_shot_pick(sel, cx);
+                return;
+            }
+            if k.key == "a" && k.modifiers.control {
+                let lower = self.query.trim_start().to_lowercase();
+                if is_shots_query(&lower).is_some_and(str::is_empty) {
+                    cx.stop_propagation();
+                    self.select_all_shots(cx);
+                    return;
+                }
+            }
+            if k.key == "c" && k.modifiers.control && !k.modifiers.alt {
+                cx.stop_propagation();
+                if !self.shot_picked.is_empty() {
+                    self.copy_picked_shots(true, window, cx);
+                } else {
+                    self.copy_shot(sel, true, window, cx);
+                }
+                return;
+            }
             if k.key == "enter" && k.modifiers.control {
                 cx.stop_propagation();
                 if let Some(path) = self.shots.as_ref().and_then(|s| s.get(sel)).cloned() {
@@ -511,6 +907,15 @@ impl Launcher {
                 }
                 return;
             }
+            if k.key == "enter" && k.modifiers.shift {
+                cx.stop_propagation();
+                if !self.shot_picked.is_empty() {
+                    self.copy_picked_shots(true, window, cx);
+                } else {
+                    self.copy_shot(sel, true, window, cx);
+                }
+                return;
+            }
             let next = match k.key.as_str() {
                 "left" => sel.saturating_sub(1),
                 "right" => (sel + 1).min(count - 1),
@@ -518,7 +923,11 @@ impl Launcher {
                 "down" => (sel + COLS).min(count - 1),
                 "enter" => {
                     cx.stop_propagation();
-                    self.copy_shot(sel, window, cx);
+                    if !self.shot_picked.is_empty() {
+                        self.copy_picked_shots(false, window, cx);
+                    } else {
+                        self.copy_shot(sel, false, window, cx);
+                    }
                     return;
                 }
                 _ => return,
@@ -534,6 +943,23 @@ impl Launcher {
                 self.send(question, window, cx);
             }
             cx.stop_propagation();
+        } else if k.key == "space" && k.modifiers.control {
+            if let Some(entry) = self.selected_entry(cx)
+                && entry_is_pickable(&entry) {
+                    cx.stop_propagation();
+                    self.toggle_entry_pick(entry, cx);
+                }
+        } else if k.key == "enter" && k.modifiers.shift && !k.modifiers.control && !k.modifiers.alt {
+            cx.stop_propagation();
+            if !self.picked_entries.is_empty() {
+                self.copy_picked_entries(true, window, cx);
+            } else if let Some(entry) = self.selected_entry(cx)
+                && !self.copy_entry_stay_open(&entry, cx)
+                && let Some(ix) = self.state.read(cx).selected_index()
+                && self.confirm(ix, window, cx)
+            {
+                window.remove_window();
+            }
         } else if k.key == "enter" && k.modifiers.control {
             // 8. List mode quick secondary action (`Ctrl+Enter` = 2nd contextual action)
             if let Some(entry) = self.selected_entry(cx) {
@@ -554,7 +980,9 @@ impl Launcher {
             self.move_selection(1, window, cx);
             cx.stop_propagation();
         } else if k.key == "enter" && !k.modifiers.control && !k.modifiers.alt {
-            if let Some(ix) = self.state.read(cx).selected_index()
+            if !self.picked_entries.is_empty() {
+                self.copy_picked_entries(false, window, cx);
+            } else if let Some(ix) = self.state.read(cx).selected_index()
                 && self.confirm(ix, window, cx) {
                     window.remove_window();
                 }
@@ -607,10 +1035,17 @@ impl Launcher {
 
     /// Enter on a row. Returns whether the window should close.
     pub(super) fn confirm(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.just_dragged) {
+            return false;
+        }
         if self.action_panel.is_some() || self.inspector.is_some() || self.rename_prompt.is_some() {
             return false;
         }
         let Some(entry) = self.entry_at(ix) else { return false };
+        if !self.picked_entries.is_empty() && entry_is_pickable(&entry) {
+            self.toggle_entry_pick(entry, cx);
+            return false;
+        }
         match &entry.target {
             Target::Ask(question) if !question.is_empty() => {
                 self.send(question.clone(), window, cx);

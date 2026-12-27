@@ -431,7 +431,17 @@ impl App {
                 }
                 let at = At { monitor, slot, from, x, y };
                 match button {
-                    Button::Left => self.act(spot.act, at),
+                    Button::Left => {
+                        if self.panel() == Some(&What::Clips) && matches!(spot.act, Act::Paste(_)) {
+                            if let Act::Paste(id) = spot.act {
+                                if win::held(VK_CONTROL) || !self.st.clip_picked.is_empty() {
+                                    self.toggle_clip_pick(id);
+                                    return;
+                                }
+                            }
+                        }
+                        self.act(spot.act, at);
+                    }
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
                         if let Act::Result(i) = spot.act {
@@ -730,6 +740,11 @@ impl App {
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if !self.st.clip_picked.is_empty() => {
+                self.st.clip_picked.clear();
+                self.dirty |= topic::VIEW;
+                return;
+            }
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
@@ -1020,6 +1035,7 @@ impl App {
                     wins::activate(h);
                 }
             }
+            Key::Snip => self.start_snip(0),
         }
     }
     fn choose(&mut self, by: isize) {

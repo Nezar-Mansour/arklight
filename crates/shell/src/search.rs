@@ -130,7 +130,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Sign out", g::SIGN_OUT, Act::Session(Session::SignOut)),
         ("Focus", g::FOCUS, Act::Focus),
         ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
-        ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
+        ("Screenshot", g::PICTURE, Act::Snip),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
         ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),

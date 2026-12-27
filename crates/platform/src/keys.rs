@@ -29,6 +29,8 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Mute,
+    /// PrintScreen: open Arklight's Liquid Glass snipper.
+    Snip,
 }
 
 /// Lone Windows key tap + `Win+S` / `Win+Q` (routes to Arklight launcher or Smooth Start).
@@ -45,6 +47,8 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 /// Track `PrintScreen` / `Win+Shift+S` timestamps for screenshot fly-in (never swallows).
 pub static SNIP_WATCH: AtomicBool = AtomicBool::new(true);
+/// Intercept `PrintScreen` to launch Arklight's built-in Liquid Glass snipper.
+pub static SNIP_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +59,11 @@ static SNIP: AtomicU64 = AtomicU64::new(0);
 pub fn since_snip() -> Option<u64> {
     let t = SNIP.load(Relaxed);
     (t != 0).then(|| unsafe { GetTickCount64() }.saturating_sub(t) / 1000)
+}
+
+/// Record that a screenshot is being captured right now (e.g. from Arklight's built-in snipper).
+pub fn mark_snip() {
+    SNIP.store(unsafe { GetTickCount64() }, Relaxed);
 }
 
 /// What to do with one key event. No system calls, so it can be tested.
@@ -91,6 +100,7 @@ struct On {
     alt_tab: bool,
     volume: bool,
     clips: bool,
+    snip_capture: bool,
     switching: bool,
 }
 
@@ -192,6 +202,15 @@ impl Machine {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
         }
+        if v == VK_SNAPSHOT
+            && on.snip_capture
+            && !self.win
+            && !self.alt
+            && !self.down[VK_LCONTROL.0 as usize]
+            && !self.down[VK_RCONTROL.0 as usize]
+        {
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Snip) };
+        }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
@@ -264,6 +283,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     alt_tab: ALT_TAB.load(Relaxed),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
+                    snip_capture: SNIP_CAPTURE.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
@@ -343,7 +363,7 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_tap: true, bar_apps: true, quick: true, alt_tab: true, volume: true, clips: true, switching: false };
+    const ALL: On = On { win_tap: true, bar_apps: true, quick: true, alt_tab: true, volume: true, clips: true, snip_capture: true, switching: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -360,7 +380,7 @@ mod tests {
     #[test]
     fn independent_flags_isolate_shortcuts() {
         // Only Win tap enabled: Win+1 and Win+A stay with Windows, lone Win triggers Key::Win.
-        let win_only = On { win_tap: true, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, switching: false };
+        let win_only = On { win_tap: true, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: false, switching: false };
         let v = run(&mut Machine::default(), &win_only, &[(LWIN, true), (0x31, true), (0x31, false), (LWIN, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()), "Win+1 must pass through when bar_apps is off");
         let v = run(&mut Machine::default(), &win_only, &[(LWIN, true), (0x41, true), (0x41, false), (LWIN, false)]);
@@ -438,8 +458,19 @@ mod tests {
     }
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win_tap: false, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, switching: false };
-        let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
+        let off = On { win_tap: false, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: false, switching: false };
+        let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true), (VK_SNAPSHOT.0, true)]);
+        assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn printscreen_opens_snipper_when_enabled() {
+        let on = On { snip_capture: true, ..On { win_tap: false, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: true, switching: false } };
+        let v = run(&mut Machine::default(), &on, &[(VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, false)]);
+        assert_eq!(v[0], Verdict { swallow: true, mask: false, key: Some(Key::Snip) });
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: None }, "repeats do not re-trigger");
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: None }, "release is swallowed with press");
+        // Alt+PrintScreen stays untouched.
+        let v = run(&mut Machine::default(), &on, &[(ALT, true), (VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, false), (ALT, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }
 }

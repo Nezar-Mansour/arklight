@@ -241,6 +241,12 @@ fn rows(l: &mut List, p: Page) {
                 c.modules.screenshot_flyin ^= true;
                 c.alerts.shots = c.modules.screenshot_flyin;
             });
+            l.toggle(
+                "Replace PrintScreen",
+                "Intercept PrintScreen with Arklight's frosted Liquid Glass snipper & annotator",
+                cfg.modules.replace_printscreen,
+                |c| c.modules.replace_printscreen ^= true,
+            );
             l.toggle("Live Muse Glimmer Telemetry (:11437)", "Shows local Pyroclast / Muse tok/s & status in AI island and pill", cfg.modules.muse_pill, |c| c.modules.muse_pill ^= true);
             l.section("Safety & Recovery");
             l.button("Windows Taskbar", "Restore the standard Windows taskbar immediately at any time", "Restore Taskbar", Act::RestoreTaskbar);
@@ -370,6 +376,12 @@ fn rows(l: &mut List, p: Page) {
                 cfg.general.clips_key,
                 |c| c.general.clips_key ^= true,
             );
+            l.toggle(
+                "PrintScreen",
+                "Arklight Liquid Glass snipper with window snap, arrows, blur & auto-save",
+                cfg.modules.replace_printscreen,
+                |c| c.modules.replace_printscreen ^= true,
+            );
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),
@@ -378,6 +390,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + A", tr("Quick settings")),
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
+                ("PrintScreen", "Liquid Glass screenshot snipper"),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),

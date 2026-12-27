@@ -86,6 +86,13 @@ pub fn catalog_entries() -> Vec<Entry> {
         mode("2FA / OTP login codes", "Type otp or code to paste recent verification codes", "otp "),
         mode("Now playing & media controls", "Type media or now for GSMTC playback controls", "media "),
         cmd(
+            "Take Screenshot (Snip)",
+            "Capture a window, region, or full screen with Arklight's Liquid Glass snipper (PrintScreen)",
+            ShellCmd::StartSnip,
+            None,
+            false,
+        ),
+        cmd(
             "Screen Color Picker",
             "Magnified live eyedropper — click any pixel to copy #hex",
             ShellCmd::StartColorPicker,

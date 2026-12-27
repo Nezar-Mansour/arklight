@@ -219,8 +219,58 @@ pub fn monitor_at(x: i32, y: i32) -> isize {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
 }
 
+/// Installed Arke file explorer executable (`%LOCALAPPDATA%\Programs\Arke\arke.exe`), if present.
+pub fn arke_exe() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Programs\Arke\arke.exe");
+    p.is_file().then_some(p)
+}
+
+/// Send one JSON request to Arke's headless integration API (`arke.exe --api -`) with no console window.
+pub fn arke_api_raw(request_json: &str) -> Option<String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = arke_exe()?;
+    let mut child = Command::new(exe)
+        .args(["--api", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(request_json.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Open a folder or reveal a file directly inside Arke (returns false if Arke is not installed).
+pub fn arke_open(path: &str, new_tab: bool) -> bool {
+    let req = format!(r#"{{"v":1,"cmd":"open","path":"{}","new_tab":{}}}"#, json_escape(path), new_tab);
+    arke_api_raw(&req).is_some_and(|s| s.contains(r#""ok":true"#) || s.contains(r#""ok": true"#))
+}
+
 /// Open anything the shell can open: a path, a link, `ms-settings:` pages.
+/// Local folders open in Arke when installed instead of Windows File Explorer.
 pub fn open(target: &str) -> bool {
+    if std::path::Path::new(target).is_dir() && arke_open(target, false) {
+        return true;
+    }
     run(target, "", false)
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
@@ -263,8 +313,11 @@ pub fn aside(job: impl FnOnce() -> Result<()> + Send + 'static, failed: impl FnO
 pub fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
-/// Show a file selected in its folder.
+/// Show a file selected in its folder (opens in Arke when installed, falling back to Explorer).
 pub fn reveal(path: &str) {
+    if arke_open(path, false) {
+        return;
+    }
     run("explorer.exe", &format!("/select,\"{path}\""), false);
 }
 

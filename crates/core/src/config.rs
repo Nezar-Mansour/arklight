@@ -154,6 +154,8 @@ pub struct Modules {
     pub alt_tab: bool,
     /// Screenshot fly-in animation to the pill with drag-out & markup.
     pub screenshot_flyin: bool,
+    /// Intercept PrintScreen with Arklight's built-in Liquid Glass snipper & annotator.
+    pub replace_printscreen: bool,
     /// Route the Windows key & Start button to Arklight's Raycast-style GPUI launcher.
     pub start_uses_arklight: bool,
     /// Show live Pyroclast / Muse Glimmer (`:11437`) telemetry in the AI island & pill.
@@ -172,6 +174,7 @@ impl Default for Modules {
             rich_clipboard: true,
             alt_tab: true,
             screenshot_flyin: true,
+            replace_printscreen: true,
             start_uses_arklight: true,
             muse_pill: true,
             muse_url: "http://127.0.0.1:11437".into(),

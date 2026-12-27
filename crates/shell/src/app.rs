@@ -368,6 +368,11 @@ impl App {
         }
     }
 
+    pub fn start_snip(&mut self, delay_ms: u64) {
+        self.close(false);
+        crate::snip::open(self.st.pal, self.link.clone(), delay_ms);
+    }
+
     // Time.
 
     /// Do this at `when`; an earlier appointment is kept.
@@ -1142,6 +1147,22 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::Snipped { path, saved_as } => {
+                let name = path
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if saved_as {
+                    self.say("Screenshot saved", &name);
+                } else if !self.st.cfg.modules.screenshot_flyin
+                    || !self.st.cfg.alerts.shots
+                    || !self.st.cfg.modules.rich_clipboard
+                    || !self.st.cfg.feeds.clipboard
+                {
+                    self.say("Screenshot copied", &name);
+                }
+            }
             Msg::Muse(m) => {
                 if st.muse != m {
                     st.muse = m;
@@ -1282,6 +1303,7 @@ impl App {
         let volume = on && g.media_keys && m.pill;
         let clips = on && g.clips_key && m.rich_clipboard && self.st.cfg.feeds.clipboard;
         let snip = on && m.screenshot_flyin;
+        let snip_capture = on && m.replace_printscreen;
         let replace = m.replace_taskbar;
         keys::WIN_TAP.store(win_tap, Relaxed);
         keys::BAR_APPS.store(bar_apps, Relaxed);
@@ -1290,7 +1312,8 @@ impl App {
         keys::VOLUME.store(volume, Relaxed);
         keys::CLIPS.store(clips, Relaxed);
         keys::SNIP_WATCH.store(snip, Relaxed);
-        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip) {
+        keys::SNIP_CAPTURE.store(snip_capture, Relaxed);
+        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip || snip_capture) {
             keys::start(self.link.post(Msg::Key));
         } else {
             self.release_keys();
@@ -1702,6 +1725,9 @@ impl App {
         self.forget_password();
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
+        }
+        if p.what == What::Clips {
+            self.st.clip_picked.clear();
         }
         let _ = self.to.audio.send(audio::Cmd::Watch(false));
         self.focus = None;
@@ -2206,6 +2232,7 @@ impl App {
             }
             ShellCmd::ClosePanels => self.close(false),
             ShellCmd::StartColorPicker => self.act(Act::ColorPicker, kb),
+            ShellCmd::StartSnip => self.start_snip(120),
             ShellCmd::SetVolume(v) => {
                 self.slide_to(&Slide::Volume, v.clamp(0.0, 1.0));
             }

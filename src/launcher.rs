@@ -5,10 +5,14 @@ mod input;
 mod search;
 mod view;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Global, SharedString, Task, Window,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Global, Point, SharedString, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use gpui_component::{
@@ -26,6 +30,154 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct OpenWindow(Option<AnyWindowHandle>);
 impl Global for OpenWindow {}
+
+/// Remembers the last active browsing/utility mode for 60 seconds so reopening Arklight
+/// right after copying or dragging a screenshot, clip, emoji, or snippet returns straight there.
+#[derive(Default)]
+pub(crate) struct LastLauncherMode(pub Option<(String, Instant)>);
+impl Global for LastLauncherMode {}
+
+const MODE_MEMORY_TTL: Duration = Duration::from_secs(60);
+
+/// Returns true when `query` is a sticky browsing or utility mode worth restoring on reopen.
+pub(crate) fn is_sticky_mode(query: &str) -> bool {
+    let q = query.trim_start();
+    if q.is_empty() {
+        return false;
+    }
+    let lower = q.to_lowercase();
+    if lower.starts_with(':') || lower.starts_with(';') {
+        return true;
+    }
+    if is_shots_query(&lower).is_some() {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "clip", "arke", "shell", "bar", "modules", "module", "vol", "volume", "audio", "sound", "mixer", "quick",
+        "bright", "brightness", "qs", "pick", "color", "colour", "usage", "ai", "muse", "limits", "timer", "focus",
+        "pomodoro", "todo", "todos", "agenda", "task", "otp", "2fa", "code", "codes", "media", "now", "music",
+        "playing", "glass", "fade", "opacity", "transparent", "ps", "kill", "tor", "torrent", "proj", "win",
+    ];
+    PREFIXES.iter().any(|p| lower == *p || lower.starts_with(&format!("{p} ")))
+}
+
+/// Returns the optional search filter after `screenshot`, `screenshots`, or `ss`.
+pub(crate) fn is_shots_query(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix("screenshot") {
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        if rest.is_empty() || rest.starts_with(' ') {
+            return Some(rest.trim());
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("ss")
+        && (rest.is_empty() || rest.starts_with(' ')) {
+            return Some(rest.trim());
+        }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DragPayload {
+    Files(Vec<String>),
+    Text(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingDrag {
+    pub origin: Point<gpui::Pixels>,
+    pub payload: DragPayload,
+    pub count: usize,
+}
+
+pub(super) fn entry_key(entry: &Entry) -> String {
+    match &entry.target {
+        crate::Target::Open(p) => format!("open:{}", p.display()),
+        crate::Target::Folder(p) => format!("dir:{}", p.display()),
+        crate::Target::Project(p) => format!("proj:{}", p.display()),
+        crate::Target::ArkeLocation(loc) => format!("arke:{:?}", loc),
+        crate::Target::StashItem(i) => format!("stash:{}", i.id),
+        crate::Target::Paste(t) => format!("paste:{t}"),
+        crate::Target::Snippet { name, .. } => format!("snip:{name}"),
+        crate::Target::Calc { expr, result } => format!("calc:{expr}={result}"),
+        crate::Target::OpenUrl(u) | crate::Target::WebSearch { url: u, .. } => format!("url:{u}"),
+        _ => format!("lbl:{}:{}", entry.label, entry.detail),
+    }
+}
+
+pub(super) fn entry_file_paths(entry: &Entry) -> Vec<String> {
+    match &entry.target {
+        crate::Target::Open(p) | crate::Target::Folder(p) | crate::Target::Project(p) => {
+            vec![p.display().to_string()]
+        }
+        crate::Target::ArkeLocation(arke::ArkeLocation::Folder(p)) => vec![p.display().to_string()],
+        crate::Target::ArkeLocation(arke::ArkeLocation::Archive { path, .. }) => vec![path.display().to_string()],
+        crate::Target::StashItem(item) => match &item.kind {
+            smooth_shell::StashKind::Image(p) => vec![p.clone()],
+            smooth_shell::StashKind::Files(v) => v.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn entry_text_payload(entry: &Entry) -> Option<String> {
+    match &entry.target {
+        crate::Target::Paste(t) => Some(t.clone()),
+        crate::Target::Snippet { text, .. } => Some(text.clone()),
+        crate::Target::Calc { result, .. } => Some(result.clone()),
+        crate::Target::OpenUrl(u) | crate::Target::WebSearch { url: u, .. } => Some(u.clone()),
+        crate::Target::StashItem(item) => match &item.kind {
+            smooth_shell::StashKind::Text(t) | smooth_shell::StashKind::Code { code: t, .. } => Some(t.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn entry_is_pickable(entry: &Entry) -> bool {
+    !entry_file_paths(entry).is_empty() || entry_text_payload(entry).is_some()
+}
+
+pub(super) fn entry_drag_payload(entry: &Entry) -> Option<DragPayload> {
+    let files = entry_file_paths(entry);
+    if !files.is_empty() {
+        return Some(DragPayload::Files(files));
+    }
+    entry_text_payload(entry).map(DragPayload::Text)
+}
+
+pub(super) fn batch_payload(entries: &[Entry]) -> Option<DragPayload> {
+    if entries.is_empty() {
+        return None;
+    }
+    let all_files = entries.iter().all(|e| !entry_file_paths(e).is_empty());
+    if all_files {
+        let mut paths = Vec::new();
+        for e in entries {
+            for p in entry_file_paths(e) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        return (!paths.is_empty()).then_some(DragPayload::Files(paths));
+    }
+    let all_emoji = entries.iter().all(|e| matches!(e.target, crate::Target::Paste(_)));
+    let texts: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            entry_text_payload(e).or_else(|| {
+                let f = entry_file_paths(e);
+                (!f.is_empty()).then(|| f.join("\n"))
+            })
+        })
+        .collect();
+    if texts.is_empty() {
+        return None;
+    }
+    let sep = if all_emoji && texts.iter().all(|t| t.chars().count() <= 4) { "" } else { "\n" };
+    Some(DragPayload::Text(texts.join(sep)))
+}
 
 struct ActionPanelState {
     title: SharedString,
@@ -85,10 +237,24 @@ pub(crate) struct Launcher {
     chat: Option<Arc<std::sync::Mutex<integrations::Chat>>>,
     chat_task: Option<Task<()>>,
     chat_scroll: gpui::ScrollHandle,
-    /// The screenshots grid, while the query starts with "screenshot".
+    /// The screenshots grid, while the query starts with "screenshot" or "ss".
     shots: Option<Vec<PathBuf>>,
     shot_sel: usize,
+    /// Multi-selected screenshots (in pick order) for batch copy (`CF_HDROP`) or multi-file drag-out.
+    shot_picked: Vec<PathBuf>,
+    /// Anchor index for `Shift+Click` range selection in Screenshots.
+    shot_anchor: Option<usize>,
     shots_scroll: gpui::ScrollHandle,
+    /// Multi-selected pickable rows (Files, Arke, Clipboard/Stash, Emoji, Snippets, Calc).
+    picked_entries: Vec<Entry>,
+    /// Keep the launcher floating open across focus changes and copy actions (`Ctrl+P`).
+    pinned_open: bool,
+    /// Pending mouse drag waiting for > 6 px pointer travel before starting OLE `DoDragDrop`.
+    pending_drag: Option<PendingDrag>,
+    /// Suppresses the trailing `on_click` when a pointer press turned into an OLE drag-out.
+    just_dragged: bool,
+    /// Live drag count shown while an OLE drag-out is currently in flight.
+    dragging_count: Option<usize>,
     /// Arke v0.14.0 active selection and open tabs snapshot.
     arke_state: arke::ArkeState,
     /// Contextual Action Panel overlay (`Ctrl+K` / `Alt+Enter` / right-click).
@@ -145,12 +311,16 @@ impl Launcher {
                 cx.notify();
             }
         });
-        // Close when the user clicks away, like Raycast (and stop per-app audio watch if active).
+        // Close when the user clicks away, unless pinned open (`Ctrl+P`) or mid OLE drag-out!
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 // It is on screen, where it belongs. From here on only the user moves it.
                 this.suppress_pos_save = false;
             } else {
+                if this.pinned_open || smooth_shell::drag_active() {
+                    return;
+                }
+                this.remember_mode(cx);
                 if this.watching_audio {
                     this.watching_audio = false;
                     if let Some(b) = shell_bridge(cx) {
@@ -179,7 +349,14 @@ impl Launcher {
             chat_scroll: gpui::ScrollHandle::new(),
             shots: None,
             shot_sel: 0,
+            shot_picked: Vec::new(),
+            shot_anchor: None,
             shots_scroll: gpui::ScrollHandle::new(),
+            picked_entries: Vec::new(),
+            pinned_open: false,
+            pending_drag: None,
+            just_dragged: false,
+            dragging_count: None,
             arke_state: arke::ArkeState::default(),
             action_panel: None,
             inspector: None,
@@ -194,7 +371,16 @@ impl Launcher {
             _input_sub,
             _bounds_sub,
         };
-        this.rebuild(cx);
+        let restored = cx
+            .try_global::<LastLauncherMode>()
+            .and_then(|m| m.0.clone())
+            .filter(|(q, at)| at.elapsed() < MODE_MEMORY_TTL && is_sticky_mode(q))
+            .map(|(q, _)| q);
+        if let Some(prev_q) = restored {
+            this.set_query_text(&prev_q, window, cx);
+        } else {
+            this.rebuild(cx);
+        }
         // Fetch Arke v0.14.0 state in background so active selection & open tabs appear quickly.
         cx.spawn(async move |this, cx| {
             let st = cx.background_executor().spawn(async { arke::state(true) }).await;
@@ -209,6 +395,17 @@ impl Launcher {
         })
         .detach();
         this
+    }
+
+    pub(super) fn remember_mode(&self, cx: &mut App) {
+        if cx.has_global::<LastLauncherMode>() {
+            let slot = cx.global_mut::<LastLauncherMode>();
+            if is_sticky_mode(&self.query) {
+                slot.0 = Some((self.query.clone(), Instant::now()));
+            } else {
+                slot.0 = None;
+            }
+        }
     }
 
     fn set_query_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -313,4 +510,54 @@ pub(crate) fn toggle(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Target;
+
+    #[test]
+    fn sticky_mode_matches_browsing_modes_only() {
+        assert!(is_sticky_mode("screenshots "));
+        assert!(is_sticky_mode("ss"));
+        assert!(is_sticky_mode("ss 2026"));
+        assert!(is_sticky_mode("clip "));
+        assert!(is_sticky_mode(":fire"));
+        assert!(is_sticky_mode(";sig"));
+        assert!(is_sticky_mode("arke "));
+        assert!(is_sticky_mode("vol 50"));
+        assert!(is_sticky_mode("ps chrome"));
+        assert!(!is_sticky_mode(""));
+        assert!(!is_sticky_mode("spotify"));
+        assert!(!is_sticky_mode("2+2"));
+        assert!(!is_sticky_mode("?what is rust"));
+    }
+
+    #[test]
+    fn shots_query_handles_ss_and_screenshots() {
+        assert_eq!(is_shots_query("ss"), Some(""));
+        assert_eq!(is_shots_query("ss discord"), Some("discord"));
+        assert_eq!(is_shots_query("screenshot"), Some(""));
+        assert_eq!(is_shots_query("screenshots 2026"), Some("2026"));
+        assert_eq!(is_shots_query("ssh"), None);
+    }
+
+    #[test]
+    fn batch_payload_groups_files_and_joins_emojis() {
+        let files = vec![
+            Entry { label: "a.png".into(), detail: "".into(), target: Target::Open(PathBuf::from(r"C:\a.png")) },
+            Entry { label: "b.png".into(), detail: "".into(), target: Target::Open(PathBuf::from(r"C:\b.png")) },
+        ];
+        assert_eq!(
+            batch_payload(&files),
+            Some(DragPayload::Files(vec![r"C:\a.png".into(), r"C:\b.png".into()]))
+        );
+
+        let emojis = vec![
+            Entry { label: "🔥".into(), detail: "".into(), target: Target::Paste("🔥".into()) },
+            Entry { label: "🚀".into(), detail: "".into(), target: Target::Paste("🚀".into()) },
+        ];
+        assert_eq!(batch_payload(&emojis), Some(DragPayload::Text("🔥🚀".into())));
+    }
 }

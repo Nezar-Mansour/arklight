@@ -115,7 +115,7 @@ pub(crate) fn system_entries() -> Vec<Entry> {
     entries.push(mode("Clipboard history", "Type clip", "clip "));
     entries.push(mode("Snippets", "Type ; and a name", ";"));
     entries.push(mode("Emoji & textmoji", "Type : and a word", ":"));
-    entries.push(mode("Screenshots", "Type screenshots", "screenshots "));
+    entries.push(mode("Screenshots", "Type ss or screenshots · multi-select & drag-out", "screenshots "));
     entries.push(mode("Convert currency & units", "Type 100 usd to eur, or 5 km in mi", "100 usd to eur"));
     entries.push(mode("Launcher transparency & glass", "Type glass, fade, or glass 30 to adjust opacity", "glass "));
     entries.push(Entry {

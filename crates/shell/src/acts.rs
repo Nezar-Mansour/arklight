@@ -169,6 +169,12 @@ impl App {
             }
             Act::Paste(id) => self.paste(id),
             Act::StashCopy(id) => self.copy_item(id),
+            Act::StashPick(id) => self.toggle_clip_pick(id),
+            Act::StashCopyPicked => self.copy_picked_clips(),
+            Act::StashClearPicked => {
+                self.st.clip_picked.clear();
+                self.dirty |= topic::VIEW;
+            }
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
@@ -388,6 +394,13 @@ impl App {
             Act::ColorPicker => {
                 self.close(false);
                 crate::pick::colour(&self.link);
+            }
+            Act::Snip => {
+                if self.st.cfg.modules.replace_printscreen {
+                    self.start_snip(120);
+                } else {
+                    self.act(Act::Url("ms-screenclip:".into()), at);
+                }
             }
             Act::RestoreTaskbar => {
                 self.set(|c| {

@@ -38,18 +38,36 @@ pub fn draw(ui: &mut Ui) {
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
 
-    let mut foot = a.cut_bottom(20.0);
-    a.cut_bottom(12.0);
-    let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"]);
-    let w = ui.p.measure(&n, 11.5, 400) + 4.0;
-    ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
-    for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
-        let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
-        ui.p.fill(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
+    let mut foot = a.cut_bottom(28.0);
+    a.cut_bottom(10.0);
+    if !st.clip_picked.is_empty() {
+        let k = st.clip_picked.len();
+        let copy_lbl = if k == 1 { "Copy 1".to_string() } else { format!("Copy {k}") };
+        let cw = ui.p.measure(&copy_lbl, 12.0, 600) + 22.0;
+        ui.button(foot.cut_right(cw), None, &copy_lbl, Kind::Primary, Act::StashCopyPicked);
+        foot.cut_right(8.0);
+        let clw = ui.p.measure("Clear", 12.0, 600) + 18.0;
+        ui.button(foot.cut_right(clw), None, "Clear", Kind::Normal, Act::StashClearPicked);
+        foot.cut_right(10.0);
+        ui.text(&format!("{k} selected · drag any selected item to drop all {k}"), foot, 12.0, 600, c.accent);
+    } else {
+        let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"]);
+        let w = ui.p.measure(&n, 11.5, 400) + 4.0;
+        ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
+        for (key, what) in [
+            ("Enter", tr("Paste")),
+            ("Ctrl + Click", "Select multiple"),
+            ("Ctrl + P", tr("Keep")),
+            ("Del", tr("Delete")),
+            ("Esc", tr("Close")),
+        ] {
+            let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
+            ui.p.fill(k, 6.0, c.track);
+            ui.center(key, k, 11.0, 600, c.dim);
+            foot.cut_left(7.0);
+            let w = ui.p.measure(what, 11.5, 400) + 16.0;
+            ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
+        }
     }
 
     if st.clips.is_empty() {
@@ -133,7 +151,18 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     if !ui.p.sees(q) {
         return;
     }
+    let pick_order = st.clip_picked.iter().position(|id| *id == i.id).map(|p| p + 1);
+    if pick_order.is_some() {
+        ui.p.fill(q, 14.0, c.accent.alpha(0.14));
+        ui.p.stroke(q, 14.0, 1.6, c.accent);
+    }
     let mut r = q.inset(5.0, 0.0);
+    if let Some(num) = pick_order {
+        let b = r.cut_left(22.0).center(20.0, 20.0);
+        ui.p.fill(b, 10.0, c.accent);
+        ui.center(&num.to_string(), b, 11.0, 700, c.on_accent);
+        r.cut_left(6.0);
+    }
     tile(ui, i, r.cut_left(44.0).center(43.0, 43.0), 10.0);
     r.cut_left(12.0);
     r.cut_right(5.0);
@@ -151,9 +180,19 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     if !ui.p.sees(q) {
         return;
     }
+    let pick_order = st.clip_picked.iter().position(|id| *id == i.id).map(|p| p + 1);
+    if pick_order.is_some() {
+        ui.p.fill(q, 15.0, c.accent.alpha(0.14));
+        ui.p.stroke(q, 15.0, 2.0, c.accent);
+    }
     let mut a = q.inset(5.0, 5.0);
     let line = a.cut_bottom(20.0);
     tile(ui, i, a, 11.0);
+    if let Some(num) = pick_order {
+        let b = rect(a.x + 5.0, a.y + 5.0, 22.0, 22.0);
+        ui.p.fill(b, 11.0, c.accent);
+        ui.center(&num.to_string(), b, 11.5, 700, c.on_accent);
+    }
     if i.pinned {
         let b = rect(a.right() - 25.0, a.y + 5.0, 20.0, 20.0);
         ui.p.fill(b, 10.0, c.accent);

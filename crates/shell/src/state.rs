@@ -172,6 +172,9 @@ pub enum Act {
     /// Copy it and put it where the user was writing.
     Paste(u64),
     StashCopy(u64),
+    StashPick(u64),
+    StashCopyPicked,
+    StashClearPicked,
     StashPin(u64),
     StashDelete(u64),
     StashClear,
@@ -216,6 +219,7 @@ pub enum Act {
     ClaudeSetup,
     Update,
     ColorPicker,
+    Snip,
     RestoreTaskbar,
     Quit,
     RestartExplorer,
@@ -410,6 +414,8 @@ pub struct State {
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
+    /// Multi-selected clip IDs in `What::Clips` (in pick order) for batch copy or multi-file drag-out.
+    pub clip_picked: Vec<u64>,
     pub sort: Sort,
     /// Which of them, in search, in that list and in the switcher.
     pub selected: usize,
@@ -489,6 +495,7 @@ impl State {
             field: None,
             results: vec![],
             clips: vec![],
+            clip_picked: vec![],
             sort: Sort::All,
             selected: 0,
             screen_day: 0,

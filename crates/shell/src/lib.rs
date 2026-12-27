@@ -17,6 +17,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod snip;
 mod state;
 mod surface;
 mod take;
@@ -40,6 +41,27 @@ pub use smooth_platform::audio::Sound;
 pub use smooth_platform::net::Net;
 pub use smooth_platform::power::{Mode as PowerMode, Screen as MonitorScreen};
 pub use update::install as install_update;
+
+/// True while an Arklight OLE drag-and-drop operation is currently in flight.
+pub fn drag_active() -> bool {
+    smooth_platform::drag::OURS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Begin an Explorer-compatible multi-file OLE drag from a GPUI or shell thread.
+pub fn start_file_drag(paths: Vec<String>, ui_thread: u32, on_done: impl FnOnce(bool) + Send + 'static) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    smooth_platform::drag::start_detached(smooth_platform::drag::Load::Files(paths), ui_thread, on_done)
+}
+
+/// Begin an OLE text drag from a GPUI or shell thread.
+pub fn start_text_drag(text: String, ui_thread: u32, on_done: impl FnOnce(bool) + Send + 'static) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    smooth_platform::drag::start_detached(smooth_platform::drag::Load::Text(text), ui_thread, on_done)
+}
 
 use smooth_platform::{taskbar, util};
 use std::sync::Arc;

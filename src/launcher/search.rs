@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{App, Context};
 use gpui_component::IndexPath;
 
-use super::Launcher;
+use super::{Launcher, is_shots_query};
 use crate::{
     Catalog, Entry, FrecencyState, Target, UpdateState, arke,
     catalog::{emoji_rows, one_line, ps_query, rank, sections, tier, tor_query},
@@ -44,9 +44,9 @@ impl Launcher {
         let query = self.query.trim_start();
         let lower = query.to_lowercase();
         let frecency = cx.try_global::<FrecencyState>().map(|f| &f.0);
+        let was_shots = self.shots.is_some();
         self.shots = None;
-        if let Some(rest) = lower.strip_prefix("screenshot") {
-            let rest = rest.trim_start_matches('s').trim();
+        if let Some(rest) = is_shots_query(&lower) {
             self.shots = Some(
                 extras::screenshots()
                     .into_iter()
@@ -54,10 +54,18 @@ impl Launcher {
                     .take(120)
                     .collect(),
             );
-            self.shot_sel = 0;
+            if !was_shots {
+                self.shot_sel = 0;
+            } else if let Some(len) = self.shots.as_ref().map(Vec::len) {
+                self.shot_sel = self.shot_sel.min(len.saturating_sub(1));
+            }
             self.shown.clear();
             self.groups.clear();
             return;
+        }
+        if was_shots {
+            self.shot_picked.clear();
+            self.shot_anchor = None;
         }
         if query.is_empty() {
             let sel = self.arke_selection_entries();
@@ -311,6 +319,12 @@ impl Launcher {
 
     pub(super) fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         self.query = query.to_string();
+        if self.query.trim().is_empty() {
+            self.picked_entries.clear();
+            self.shot_picked.clear();
+            self.shot_anchor = None;
+        }
+        self.remember_mode(cx);
         // In a chat the input is just the next message: no searching.
         if self.chat.is_some() {
             return;
@@ -442,7 +456,7 @@ impl Launcher {
         }
         let is_mode = lower.starts_with(';')
             || lower.starts_with(':')
-            || lower.starts_with("screenshot")
+            || is_shots_query(&lower).is_some()
             || lower.starts_with("win ")
             || lower == "win"
             || lower.starts_with("clip")

@@ -140,6 +140,7 @@ impl App {
         if self.st.shot.is_some_and(|s| self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
         }
+        self.st.clip_picked.retain(|id| self.st.stash.get(*id).is_some());
         if self.panel() == Some(&What::Clips) {
             self.list_clips();
         }
@@ -171,9 +172,49 @@ impl App {
     }
     pub fn open_clips(&mut self) {
         self.st.drafts.insert(Field::Clips, TextBox::default());
+        self.st.clip_picked.clear();
         self.st.now = util::local_now();
         self.sort_clips(Sort::All);
         self.set_field(Some(Field::Clips));
+    }
+
+    pub fn toggle_clip_pick(&mut self, id: u64) {
+        if let Some(pos) = self.st.clip_picked.iter().position(|x| *x == id) {
+            self.st.clip_picked.remove(pos);
+        } else if self.st.stash.get(id).is_some() {
+            self.st.clip_picked.push(id);
+        }
+        self.dirty |= topic::VIEW;
+    }
+
+    pub fn copy_picked_clips(&mut self) {
+        let Some(load) = picked_load(&self.st.stash, &self.st.clip_picked) else { return };
+        let n = self.st.clip_picked.len();
+        let ok = if self.run.hands_off {
+            true
+        } else {
+            match load {
+                Load::Files(paths) => {
+                    let existing: Vec<String> = paths.into_iter().filter(|p| std::path::Path::new(p).exists()).collect();
+                    if existing.is_empty() {
+                        self.say(tr("It is no longer there"), tr("The file was moved or deleted"));
+                        false
+                    } else if existing.len() == 1 && smooth_core::stash::is_picture(&existing[0]) {
+                        std::fs::read(&existing[0])
+                            .ok()
+                            .is_some_and(|b| clipboard::write(self.link_host(), &clipboard::Clip::Png(b)))
+                    } else {
+                        clipboard::write(self.link_host(), &clipboard::Clip::Files(existing))
+                    }
+                }
+                Load::Text(t) => clipboard::write(self.link_host(), &clipboard::Clip::Text(t)),
+            }
+        };
+        if ok {
+            self.st.clip_picked.clear();
+            self.close(true);
+            self.say(tr("Copied"), &if n == 1 { "1 item".into() } else { format!("{n} items") });
+        }
     }
     pub fn sort_clips(&mut self, s: Sort) {
         self.st.sort = s;
@@ -229,10 +270,13 @@ impl App {
                 let Some(id) = on else { return false };
                 let text = self.st.drafts.get(&Field::Clips);
                 let act = match k {
+                    VK_SPACE if ctrl => Act::StashPick(id),
+                    VK_RETURN if !self.st.clip_picked.is_empty() => Act::StashCopyPicked,
                     VK_RETURN if ctrl => Act::StashCopy(id),
                     VK_RETURN => Act::Paste(id),
                     VK_P if ctrl => Act::StashPin(id),
                     // These belong to the text of the search as long as they can do something there.
+                    VK_C if ctrl && !self.st.clip_picked.is_empty() && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopyPicked,
                     VK_C if ctrl && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopy(id),
                     VK_DELETE if text.is_none_or(|t| t.selected().is_empty() && t.caret == t.len()) => Act::StashDelete(id),
                     _ => return false,
@@ -409,10 +453,25 @@ impl App {
 
     pub fn take_out(&mut self, id: u64, scale: f32) {
         let Some(item) = self.st.stash.get(id).cloned() else { return };
-        let load = match &item.kind {
-            StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
-            StashKind::Files(f) => Load::Files(f.clone()),
-            StashKind::Image(p) => Load::Files(vec![p.clone()]),
+        let batch_n = if self.st.clip_picked.contains(&id) && self.st.clip_picked.len() > 1 {
+            self.st.clip_picked.len()
+        } else {
+            1
+        };
+        let load = if batch_n > 1 {
+            match picked_load(&self.st.stash, &self.st.clip_picked) {
+                Some(l) => {
+                    self.st.clip_picked.clear();
+                    l
+                }
+                None => return,
+            }
+        } else {
+            match &item.kind {
+                StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
+                StashKind::Files(f) => Load::Files(f.clone()),
+                StashKind::Image(p) => Load::Files(vec![p.clone()]),
+            }
         };
         // What hangs on the pointer: the picture, or a scrap with the text or the name on it.
         let face = item.face().and_then(|p| [BIG, "preview:"].iter().find_map(|k| self.st.icons.borrow().get(&format!("{k}{p}")).cloned().flatten()));
@@ -421,7 +480,10 @@ impl App {
                 let k = (200.0 / b.w as f32).min(150.0 / b.h as f32).min(1.0);
                 ((b.w as f32 * k).max(24.0), (b.h as f32 * k).max(24.0))
             }
-            None => ((self.gfx.shared.measure(&clips::title(&item), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
+            None => {
+                let label = if batch_n > 1 { format!("{batch_n} items") } else { clips::title(&item) };
+                ((self.gfx.shared.measure(&label, 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0)
+            }
         };
         let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
         let (st, monitor) = (&self.st, self.st.monitor);
@@ -431,6 +493,15 @@ impl App {
                 Some(b) => {
                     p.image(b, a, 12.0, 1.0);
                     p.stroke(a, 12.0, 1.0, st.pal.line);
+                    if batch_n > 1 {
+                        let badge = rect(a.right() - 30.0, a.y + 6.0, 24.0, 24.0);
+                        p.fill(badge, 12.0, st.pal.accent);
+                        p.text(
+                            &batch_n.to_string(),
+                            badge,
+                            smooth_compose::TextStyle { size: 12.0, weight: 700, align: smooth_compose::Align::Center, color: st.pal.on_accent, wrap: false },
+                        );
+                    }
                 }
                 None => {
                     let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
@@ -439,7 +510,8 @@ impl App {
                     let mut r = a.inset(7.0, 7.0);
                     clips::tile(&ui, &item, r.cut_left(30.0), 9.0);
                     r.cut_left(9.0);
-                    ui.text(&clips::title(&item), rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
+                    let label = if batch_n > 1 { format!("{batch_n} items") } else { clips::title(&item) };
+                    ui.text(&label, rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
                     ui.out = Default::default();
                 }
             }
@@ -517,9 +589,69 @@ impl App {
     }
 }
 
+/// Build a combined multi-file or joined-text drag/copy payload from picked Stash IDs.
+fn picked_load(stash: &Stash, ids: &[u64]) -> Option<Load> {
+    let items: Vec<&smooth_core::stash::StashItem> = ids.iter().filter_map(|id| stash.get(*id)).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let all_files = items.iter().all(|i| matches!(i.kind, StashKind::Image(_) | StashKind::Files(_)));
+    if all_files {
+        let mut paths = Vec::new();
+        for i in items {
+            match &i.kind {
+                StashKind::Image(p) => {
+                    if !paths.contains(p) {
+                        paths.push(p.clone());
+                    }
+                }
+                StashKind::Files(v) => {
+                    for p in v {
+                        if !paths.contains(p) {
+                            paths.push(p.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (!paths.is_empty()).then_some(Load::Files(paths));
+    }
+    let texts: Vec<String> = items
+        .into_iter()
+        .map(|i| match &i.kind {
+            StashKind::Text(t) | StashKind::Code { code: t, .. } => t.clone(),
+            StashKind::Image(p) => p.clone(),
+            StashKind::Files(f) => f.join("\n"),
+        })
+        .collect();
+    Some(Load::Text(texts.join("\n")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picked_load_batches_multiple_images_as_files_and_texts_as_lines() {
+        let mut s = Stash::default();
+        s.push(StashKind::Image(r"C:\shots\1.png".into()), 1, None);
+        s.push(StashKind::Image(r"C:\shots\2.png".into()), 2, None);
+        s.push(StashKind::Text("hello".into()), 3, None);
+        s.push(StashKind::Text("world".into()), 4, None);
+        let id1 = s.items[3].id;
+        let id2 = s.items[2].id;
+        let id3 = s.items[1].id;
+        let id4 = s.items[0].id;
+        match picked_load(&s, &[id1, id2]) {
+            Some(Load::Files(f)) => assert_eq!(f, vec![r"C:\shots\1.png", r"C:\shots\2.png"]),
+            other => panic!("expected multi-file Load, got {other:?}"),
+        }
+        match picked_load(&s, &[id3, id4]) {
+            Some(Load::Text(t)) => assert_eq!(t, "hello\nworld"),
+            other => panic!("expected joined text Load, got {other:?}"),
+        }
+    }
     #[test]
     fn the_old_list_moves_over_once() {
         let dir = std::env::temp_dir().join(format!("arklight-adopt-{}", std::process::id()));
