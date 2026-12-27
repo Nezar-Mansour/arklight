@@ -12,6 +12,7 @@ use smooth_core::config::Island;
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
+use smooth_core::tasks::Resting;
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
@@ -217,7 +218,11 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
-        if hit == self.hover {
+        let woken = at.is_some() && self.resting.rests() && {
+            let now = self.pointer();
+            self.resting.woken(now)
+        };
+        if hit == self.hover && !woken {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
@@ -247,8 +252,8 @@ impl App {
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
-        // Pointing chooses in the switcher.
-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
+        // Pointing chooses in the switcher, lying there does not.
+        if let (false, Some(What::Switcher), Some(Act::Window(w))) = (self.resting.rests(), self.panel(), spot.as_ref().map(|s| &s.act)) {
             if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
                 self.st.selected = i;
                 self.dirty |= topic::VIEW;
@@ -991,19 +996,23 @@ impl App {
                 self.st.sound.muted ^= true;
                 self.volume_shown();
             }
+            Key::Switch(back) if self.st.switch.is_empty() => {
+                self.windows();
+                (self.switch_all, self.st.selected) = self.windows_by_use(back);
+                self.st.switch = self.switch_all.clone();
+                self.st.drafts.remove(&Field::Filter);
+                self.dirty |= topic::VIEW;
+                // A quick press switches at once, without showing anything.
+                self.after(Tick::Switcher, 90);
+            }
             Key::Switch(back) => {
-                if self.st.switch.is_empty() {
-                    self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
-                    self.st.switch = self.switch_all.clone();
-                    self.st.selected = 0;
-                    self.st.drafts.remove(&Field::Filter);
-                    // A quick press switches at once, without showing anything.
-                    self.after(Tick::Switcher, 90);
-                }
+                self.resting = Resting::at(self.pointer());
                 self.choose(if back { -1 } else { 1 });
             }
-            Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
+            Key::SwitchKey(k) => {
+                self.resting = Resting::at(self.pointer());
+                self.switch_key(VIRTUAL_KEY(k));
+            }
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
                 self.end_switch();
@@ -1022,6 +1031,7 @@ impl App {
     }
     pub fn open_switcher(&mut self) {
         if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
+            self.resting = Resting::at(self.pointer());
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
@@ -1030,6 +1040,7 @@ impl App {
         keys::SWITCHING.store(false, Relaxed);
         self.st.switch.clear();
         self.switch_all.clear();
+        self.resting = Resting::default();
         if self.panel() == Some(&What::Switcher) {
             self.close(false);
         }

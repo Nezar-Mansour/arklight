@@ -17,6 +17,7 @@ use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
+use smooth_core::tasks::{by_use, first_choice, Resting, Seen};
 use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
@@ -191,6 +192,10 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
+    /// Whether the mouse may choose from them yet.
+    pub resting: Resting,
+    /// The windows that were used, the last one first.
+    recent: Vec<isize>,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -307,6 +312,8 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
+            resting: Resting::default(),
+            recent: vec![],
             pasting: None,
             flight: None,
             shots: Default::default(),
@@ -584,6 +591,8 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                // In case nobody heard that Explorer has shown it.
+                taskbar::cover();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
@@ -842,9 +851,18 @@ impl App {
     }
     /// Another window came to the front.
     fn activated(&mut self) {
-        let h = wins::root_owner(wins::foreground());
+        let front = wins::foreground();
+        let h = wins::root_owner(front);
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
+        }
+        // Some windows are listed although they belong to another one, so both count.
+        for w in [h, front] {
+            if self.recent.first() != Some(&w) {
+                self.recent.retain(|r| *r != w);
+                self.recent.insert(0, w);
+                self.recent.truncate(64);
+            }
         }
         if self.st.active != h {
             self.screen_time();
@@ -853,6 +871,16 @@ impl App {
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+    }
+
+    /// The open windows for Alt+Tab, and which of them comes first.
+    pub fn windows_by_use(&self, back: bool) -> (Vec<isize>, usize) {
+        let seen: Vec<Seen> = self.st.wins.iter().map(|w| Seen { window: w.hwnd, on_top: wins::on_top(w.hwnd), minimized: w.minimized }).collect();
+        let order = by_use(&seen, &self.recent);
+        let front = wins::foreground();
+        let in_use = order.first().is_some_and(|h| *h == front || *h == wins::root_owner(front));
+        let first = first_choice(order.len(), in_use, back);
+        (order, first)
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -959,6 +987,11 @@ impl App {
             }
             Msg::AppsChanged => {
                 self.apps_changed(1200);
+            }
+            Msg::NotStarted(id, why) => {
+                self.starting.retain(|s| s.0 != id);
+                let name = self.st.app_name(&id);
+                self.say(&tr("{} did not start").replace("{}", &name), &why);
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
@@ -1188,7 +1221,7 @@ impl App {
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
-                keys::stop();
+                self.release_keys();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
             }
@@ -1197,6 +1230,12 @@ impl App {
         self.look_around();
     }
 
+    /// Leave the keys to Windows. If that happens in the middle of Alt+Tab, nobody hears that Alt is released, and what was
+    /// chosen from would still be there the next time.
+    fn release_keys(&mut self) {
+        self.end_switch();
+        keys::stop();
+    }
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
@@ -1209,6 +1248,7 @@ impl App {
         let volume = on && g.media_keys && m.pill;
         let clips = on && g.clips_key && m.rich_clipboard && self.st.cfg.feeds.clipboard;
         let snip = on && m.screenshot_flyin;
+        let replace = m.replace_taskbar;
         keys::WIN_TAP.store(win_tap, Relaxed);
         keys::BAR_APPS.store(bar_apps, Relaxed);
         keys::QUICK.store(quick, Relaxed);
@@ -1219,9 +1259,9 @@ impl App {
         if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip) {
             keys::start(self.link.post(Msg::Key));
         } else {
-            keys::stop();
+            self.release_keys();
         }
-        if on && m.replace_taskbar {
+        if on && replace {
             crate::guard::start();
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1352,7 +1392,7 @@ impl App {
             self.game = game;
             if game {
                 self.close(false);
-                keys::stop();
+                self.release_keys();
             } else {
                 self.take_over();
             }

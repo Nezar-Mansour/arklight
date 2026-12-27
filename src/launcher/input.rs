@@ -8,7 +8,8 @@ use gpui_component::IndexPath;
 use super::{ActionPanelState, InspectorState, Launcher, RenameState};
 use crate::{
     Catalog, Entry, FrecencyState, PrefsState, Target, UpdateState, actions, extensions, extras, integrations, shell_bridge,
-    toast::toast, updater,
+    toast::{toast, warn},
+    updater,
 };
 
 impl Launcher {
@@ -204,7 +205,7 @@ impl Launcher {
                         }
                         Err(e) => {
                             cx.global_mut::<UpdateState>().installing = false;
-                            toast(format!("Update failed: {e}"), cx);
+                            warn(format!("Update failed: {e}"), cx);
                             let _ = this.update(cx, |this, cx| {
                                 this.rebuild(cx);
                                 cx.notify();
@@ -254,7 +255,7 @@ impl Launcher {
                             });
                         }
                         Ok(None) => toast(format!("Arklight v{} is up to date", updater::CURRENT_VERSION), cx),
-                        Err(e) => toast(format!("Update check failed: {e}"), cx),
+                        Err(e) => warn(format!("Update check failed: {e}"), cx),
                     });
                 })
                 .detach();

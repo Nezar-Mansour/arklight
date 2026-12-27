@@ -1247,7 +1247,7 @@ pub fn open_with_apps(path: &Path) -> Vec<AppHandler> {
     out
 }
 
-pub fn open_with_app(path: &Path, handler: &AppHandler) {
+pub fn open_with_app(path: &Path, handler: &AppHandler) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(&handler.exe);
     cmd.args(&handler.extra_args).arg(path);
@@ -1258,7 +1258,7 @@ pub fn open_with_app(path: &Path, handler: &AppHandler) {
     {
         cmd.creation_flags(0x0800_0000);
     }
-    let _ = cmd.spawn();
+    cmd.spawn().map(drop)
 }
 
 pub fn open_with_dialog(path: &Path) {

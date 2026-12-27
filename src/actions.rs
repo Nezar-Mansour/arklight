@@ -9,7 +9,11 @@ use std::{
 use gpui::{App, ClipboardItem, SharedString};
 use gpui_component::IconName;
 
-use crate::{CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations, toast::toast, updater};
+use crate::{
+    CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations,
+    toast::{toast, warn},
+    updater,
+};
 
 #[derive(Clone)]
 pub struct ContextAction {
@@ -70,8 +74,8 @@ pub enum ActionKind {
     OpenArkeLocation(arke::ArkeLocation, bool),
 
     // Apps
-    LaunchApp(String),
-    LaunchAppAdmin(String),
+    LaunchApp { id: String, name: String },
+    LaunchAppAdmin { id: String, name: String },
 
     // Windows
     FocusWindow(isize),
@@ -447,11 +451,12 @@ fn arke_location_actions(loc: &arke::ArkeLocation) -> Vec<ContextAction> {
 }
 
 fn app_actions(label: &SharedString, id: &str) -> Vec<ContextAction> {
+    let (id, name) = (id.to_string(), label.to_string());
     vec![
-        act("Open", None, Some("↵"), IconName::Play, "Application", false, ActionKind::LaunchApp(id.to_string())),
-        act("Run as Administrator", Some("UAC prompt".into()), Some("Ctrl ↵"), IconName::TriangleAlert, "Application", false, ActionKind::LaunchAppAdmin(id.to_string())),
-        act("Copy App Name", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(label.to_string())),
-        act("Copy AppID", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(id.to_string())),
+        act("Open", None, Some("↵"), IconName::Play, "Application", false, ActionKind::LaunchApp { id: id.clone(), name: name.clone() }),
+        act("Run as Administrator", Some("UAC prompt".into()), Some("Ctrl ↵"), IconName::TriangleAlert, "Application", false, ActionKind::LaunchAppAdmin { id: id.clone(), name: name.clone() }),
+        act("Copy App Name", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(name)),
+        act("Copy AppID", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(id)),
     ]
 }
 
@@ -669,6 +674,44 @@ fn extension_actions(ext: &extensions::ExtEntry) -> Vec<ContextAction> {
     out
 }
 
+/// Start or open something away from the UI thread, and say so if nothing comes of it.
+fn start(name: String, job: impl FnOnce() -> windows::core::Result<()> + Send + 'static, cx: &mut App) {
+    // The keyboard is still ours to give, and what is started should get it.
+    smooth_platform::wins::let_forward();
+    let (failed, reason) = async_channel::bounded(1);
+    smooth_platform::util::aside(job, move |why| drop(failed.try_send(why)));
+    cx.spawn(async move |cx| {
+        if let Ok(why) = reason.recv().await {
+            cx.update(|cx| warn(format!("Couldn't start {name}: {why}"), cx));
+        }
+    })
+    .detach();
+}
+
+/// Open a file with its program, or run it if it is one.
+fn open_file(path: PathBuf, cx: &mut App) {
+    use windows::Win32::Foundation::ERROR_NO_ASSOCIATION;
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let open = move || match smooth_platform::util::start(&path.to_string_lossy(), "", false) {
+        Err(e) if e.code() == ERROR_NO_ASSOCIATION.to_hresult() => {
+            extras::open_with_dialog(&path);
+            Ok(())
+        }
+        r => r,
+    };
+    start(name, open, cx);
+}
+
+/// Say so if a program could not be started.
+fn check<T>(name: &str, started: std::io::Result<T>, cx: &mut App) {
+    if let Err(e) = started {
+        warn(format!("Couldn't start {name}: {}", why_not(&e)), cx);
+    }
+}
+fn why_not(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound { "it isn't installed".into() } else { e.to_string() }
+}
+
 /// Execute an action. State-level actions affecting `Launcher` return a matching `ActionOutcome`.
 pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
     match action.clone() {
@@ -755,7 +798,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         }
 
         // rustTorrent (rtbit)
-        ActionKind::OpenRustTorrent => integrations::open_rust_torrent(),
+        ActionKind::OpenRustTorrent => check("rustTorrent", integrations::open_rust_torrent(), cx),
         ActionKind::ToggleTorrent { id, name, pause } => {
             let verb = if pause { "Paused" } else { "Resumed" };
             cx.spawn(async move |cx| {
@@ -765,7 +808,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                     .await;
                 cx.update(|cx| match res {
                     Ok(()) => toast(format!("{verb} {name}"), cx),
-                    Err(e) => toast(format!("rustTorrent error: {e}"), cx),
+                    Err(e) => warn(format!("rustTorrent error: {e}"), cx),
                 });
             })
             .detach();
@@ -775,12 +818,12 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::RunExtension(ext) => match ext.mode {
             extensions::ExtMode::OpenUrl => {
                 if let Some(url) = ext.url {
-                    cx.open_url(&url);
+                    start(ext.name, move || smooth_platform::util::start(&url, "", false), cx);
                 }
             }
             extensions::ExtMode::Run => {
                 if let Err(e) = extensions::spawn_run(&ext) {
-                    toast(format!("{} failed: {e}", ext.name), cx);
+                    warn(format!("{} failed: {e}", ext.name), cx);
                 }
             }
             extensions::ExtMode::Copy => {
@@ -800,7 +843,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                                 toast(format!("Copied: {name}"), cx);
                             }
                         }
-                        Err(e) => toast(format!("{name} failed: {e}"), cx),
+                        Err(e) => warn(format!("{name} failed: {e}"), cx),
                     });
                 })
                 .detach();
@@ -819,7 +862,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                                 .unwrap_or_else(|| format!("{name} finished"));
                             toast(msg, cx);
                         }
-                        Err(e) => toast(format!("{name} failed: {e}"), cx),
+                        Err(e) => warn(format!("{name} failed: {e}"), cx),
                     });
                 })
                 .detach();
@@ -829,19 +872,19 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         // Process actions
         ActionKind::EndProcess(pid, name) => match integrations::kill(pid, &name) {
             Ok(()) => toast(format!("Ended {name}"), cx),
-            Err(e) => toast(format!("Couldn't end {name}: {e}"), cx),
+            Err(e) => warn(format!("Couldn't end {name}: {e}"), cx),
         },
         ActionKind::EndProcessTree(pid, name) => match integrations::kill_tree(pid, &name) {
             Ok(n) => toast(format!("Ended {name} ({n} procs)"), cx),
-            Err(e) => toast(format!("Couldn't end tree: {e}"), cx),
+            Err(e) => warn(format!("Couldn't end tree: {e}"), cx),
         },
         ActionKind::EndAllProcesses(name) => match integrations::kill_all_by_name(&name) {
             Ok(n) => toast(format!("Ended {n} × {name}"), cx),
-            Err(e) => toast(format!("Couldn't end {name}: {e}"), cx),
+            Err(e) => warn(format!("Couldn't end {name}: {e}"), cx),
         },
         ActionKind::EndProcessAdmin(pid, name) => match integrations::kill_as_admin(pid) {
             Ok(()) => toast(format!("Requested admin end for {name}"), cx),
-            Err(e) => toast(format!("Couldn't elevate: {e}"), cx),
+            Err(e) => warn(format!("Couldn't elevate: {e}"), cx),
         },
         ActionKind::RestartProcess(pid, name) => {
             let label = name.clone();
@@ -855,15 +898,15 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         ActionKind::SetProcessPriority(pid, name, class, label) => {
             match integrations::set_process_priority(pid, class) {
                 Ok(()) => toast(format!("{name}: {label} priority"), cx),
-                Err(e) => toast(format!("Couldn't set priority: {e}"), cx),
+                Err(e) => warn(format!("Couldn't set priority: {e}"), cx),
             }
         }
-        ActionKind::OpenInArgus => integrations::open_argus(),
+        ActionKind::OpenInArgus => check("Argus", integrations::open_argus(), cx),
         ActionKind::FocusProcessWindow(pid, name) => {
             if let Some(hwnd) = integrations::process_window(pid) {
                 extras::focus_window(hwnd);
             } else {
-                toast(format!("{name} has no open window"), cx);
+                warn(format!("{name} has no open window"), cx);
             }
         }
         ActionKind::RevealProcessInArke(pid) => {
@@ -874,12 +917,12 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                     })
                     .detach();
             } else {
-                toast("Couldn't find executable path", cx);
+                warn("Couldn't find executable path", cx);
             }
         }
 
         // Files & Archives
-        ActionKind::OpenDefault(path) => cx.open_with_system(&path),
+        ActionKind::OpenDefault(path) => open_file(path, cx),
         ActionKind::RevealInArke(path, new_tab) => {
             cx.background_executor()
                 .spawn(async move {
@@ -894,7 +937,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 })
                 .detach();
         }
-        ActionKind::OpenWithApp(path, handler) => extras::open_with_app(&path, &handler),
+        ActionKind::OpenWithApp(path, handler) => check(&handler.name, extras::open_with_app(&path, &handler), cx),
         ActionKind::OpenWithDialog(path) => extras::open_with_dialog(&path),
         ActionKind::RevealInExplorer(path) => {
             let mut cmd = Process::new("explorer.exe");
@@ -909,7 +952,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             if extras::copy_files_to_clipboard(&[path]).is_some() {
                 toast("File copied", cx);
             } else {
-                toast("Couldn't copy file", cx);
+                warn("Couldn't copy file", cx);
             }
         }
         ActionKind::CopyImageToClipboard(path) => {
@@ -929,7 +972,7 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 toast("File contents copied", cx);
             }
-            Err(e) => toast(format!("Couldn't read file: {e}"), cx),
+            Err(e) => warn(format!("Couldn't read file: {e}"), cx),
         },
         ActionKind::AskLlmAboutFile(path) => {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -944,11 +987,11 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         }
         ActionKind::RunAsAdmin(path) => match extras::run_as_admin(&path, None) {
             Ok(()) => {}
-            Err(e) => toast(format!("Couldn't elevate: {e}"), cx),
+            Err(e) => warn(format!("Couldn't elevate: {e}"), cx),
         },
         ActionKind::RunInTerminal(path) => {
             let dir = path.parent().unwrap_or(Path::new("."));
-            let _ = Process::new("wt.exe").arg("-d").arg(dir).arg("cmd").arg("/k").arg(&path).spawn();
+            check("Windows Terminal", Process::new("wt.exe").arg("-d").arg(dir).arg("cmd").arg("/k").arg(&path).spawn(), cx);
         }
         ActionKind::ExtractArchive(path, subfolder) => {
             match extras::extract_archive(&path, subfolder) {
@@ -960,21 +1003,21 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                         })
                         .detach();
                 }
-                Err(e) => toast(format!("Extract failed: {e}"), cx),
+                Err(e) => warn(format!("Extract failed: {e}"), cx),
             }
         }
         ActionKind::CompressToZip(path) => match extras::compress_to_zip(&path) {
             Ok(dest) => toast(format!("Created {}", dest.file_name().unwrap_or_default().to_string_lossy()), cx),
-            Err(e) => toast(format!("Zip failed: {e}"), cx),
+            Err(e) => warn(format!("Zip failed: {e}"), cx),
         },
         ActionKind::ShowProperties(path) => extras::show_properties(&path),
         ActionKind::TrashPath(path) => match extras::trash_path(&path) {
             Ok(()) => toast("Moved to Recycle Bin", cx),
-            Err(e) => toast(e, cx),
+            Err(e) => warn(e, cx),
         },
         ActionKind::DeletePathPermanently(path) => match extras::delete_permanently(&path) {
             Ok(()) => toast("Deleted permanently", cx),
-            Err(e) => toast(format!("Delete failed: {e}"), cx),
+            Err(e) => warn(format!("Delete failed: {e}"), cx),
         },
 
         // Folders & Projects
@@ -986,19 +1029,18 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                 .detach();
         }
         ActionKind::OpenInTerminal(path) => {
-            let _ = Process::new("wt.exe").arg("-d").arg(path).spawn();
+            check("Windows Terminal", Process::new("wt.exe").arg("-d").arg(path).spawn(), cx);
         }
         ActionKind::OpenInClaudeTerminal(path) => {
-            let _ = Process::new("wt.exe").arg("-d").arg(path).arg("claude").spawn();
+            check("Windows Terminal", Process::new("wt.exe").arg("-d").arg(path).arg("claude").spawn(), cx);
         }
-        ActionKind::OpenGitRemote(url) => cx.open_url(&url),
         ActionKind::GitStatus(path) => {
             let summary = extras::git_status_summary(&path);
             toast(summary, cx);
             return ActionOutcome::KeepOpen;
         }
         ActionKind::GitPullInTerminal(path) => {
-            let _ = Process::new("wt.exe").arg("-d").arg(path).arg("cmd").arg("/k").arg("git pull").spawn();
+            check("Windows Terminal", Process::new("wt.exe").arg("-d").arg(path).arg("cmd").arg("/k").arg("git pull").spawn(), cx);
         }
         ActionKind::SearchInArke(q) => arke::open_search_window(&q),
 
@@ -1012,12 +1054,12 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         }
 
         // Apps
-        ActionKind::LaunchApp(id) => {
-            let _ = Process::new("explorer.exe").arg(format!("shell:AppsFolder\\{id}")).spawn();
-        }
-        ActionKind::LaunchAppAdmin(id) => {
-            let cmd = format!("Start-Process 'shell:AppsFolder\\{id}' -Verb RunAs");
-            let _ = extras::run_as_admin(Path::new("powershell.exe"), Some(&format!("-NoProfile -WindowStyle Hidden -Command \"{cmd}\"")));
+        ActionKind::LaunchApp { id, name } => start(name, move || smooth_platform::apps::launch(&id, false), cx),
+        ActionKind::LaunchAppAdmin { id, name } => {
+            let cmd = format!("Start-Process 'shell:AppsFolder\\{}' -Verb RunAs", id.replace('\'', "''"));
+            if let Err(e) = extras::run_as_admin(Path::new("powershell.exe"), Some(&format!("-NoProfile -WindowStyle Hidden -Command \"{cmd}\""))) {
+                warn(format!("Couldn't start {name} as administrator: {e}"), cx);
+            }
         }
 
         // Windows
@@ -1037,13 +1079,13 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             if let Some(pid) = extras::window_pid(hwnd) {
                 match integrations::kill(pid, &name) {
                     Ok(()) => toast(format!("Ended {name}"), cx),
-                    Err(e) => toast(format!("Couldn't end {name}: {e}"), cx),
+                    Err(e) => warn(format!("Couldn't end {name}: {e}"), cx),
                 }
             }
         }
 
         // General
-        ActionKind::OpenUrl(url) => cx.open_url(&url),
+        ActionKind::OpenUrl(url) | ActionKind::OpenGitRemote(url) => start(url.clone(), move || smooth_platform::util::start(&url, "", false), cx),
         ActionKind::CopyText(text) => {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             toast("Copied", cx);
@@ -1056,17 +1098,17 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
             let key = format!("clip{}", smooth_platform::util::now() % 10000);
             match extras::save_snippet(&key, &text) {
                 Ok(()) => toast(format!("Saved snippet ;{key}"), cx),
-                Err(e) => toast(format!("Couldn't save snippet: {e}"), cx),
+                Err(e) => warn(format!("Couldn't save snippet: {e}"), cx),
             }
         }
         ActionKind::EditSnippets => {
             if let Some(path) = extras::snippets_path() {
-                cx.open_with_system(&path);
+                open_file(path, cx);
             }
         }
         ActionKind::DeleteSnippet(name) => match extras::delete_snippet(&name) {
             Ok(()) => toast(format!("Deleted ;{name}"), cx),
-            Err(e) => toast(format!("Couldn't delete snippet: {e}"), cx),
+            Err(e) => warn(format!("Couldn't delete snippet: {e}"), cx),
         },
         ActionKind::RunArkeCommand(id) => {
             cx.background_executor()
@@ -1086,12 +1128,13 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
                     cx,
                 );
             } else {
-                toast("The bar isn't running, so the Windows key can't be changed", cx);
+                warn("The bar isn't running, so the Windows key can't be changed", cx);
             }
         }
         ActionKind::RunSystem(cmd) => cmd.run(),
         ActionKind::RunProgram(program, args) => {
-            let _ = Process::new(program).args(args).creation_flags(CREATE_NO_WINDOW).spawn();
+            let name = Path::new(&program).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            check(&name, Process::new(&program).args(args).creation_flags(CREATE_NO_WINDOW).spawn(), cx);
         }
         ActionKind::PostUrl(url, body) => {
             cx.background_executor().spawn(async move { integrations::post(&url, &body) }).detach();
@@ -1115,6 +1158,21 @@ mod tests {
 
     fn mk(target: Target, label: &str) -> Entry {
         Entry { label: label.to_string().into(), detail: "".into(), target }
+    }
+
+    #[test]
+    fn a_missing_program_is_called_that() {
+        let e = Process::new("arklight-tests-no-such-program.exe").spawn().unwrap_err();
+        assert_eq!(why_not(&e), "it isn't installed");
+        assert_eq!(why_not(&std::io::Error::other("no memory")), "no memory");
+    }
+
+    #[test]
+    fn apps_are_started_by_id_and_talked_about_by_name() {
+        let acts = actions_for(&mk(Target::App("Vendor.App_1!Main".into()), "Notes"));
+        let (id, name) = ("Vendor.App_1!Main".to_string(), "Notes".to_string());
+        assert_eq!(acts[0].kind, ActionKind::LaunchApp { id: id.clone(), name: name.clone() });
+        assert_eq!(acts[1].kind, ActionKind::LaunchAppAdmin { id, name });
     }
 
     #[test]

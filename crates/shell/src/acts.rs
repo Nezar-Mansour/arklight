@@ -466,11 +466,7 @@ impl App {
             MediaTarget::LaunchRaw(raw) => {
                 self.expect();
                 self.close(false);
-                util::thread("open media app", move || {
-                    if !apps::launch(&raw, false) && raw.to_ascii_lowercase().ends_with(".exe") {
-                        util::run(&raw, "", false);
-                    }
-                });
+                self.start(raw, false);
             }
         }
     }
@@ -478,9 +474,11 @@ impl App {
         self.expect();
         self.close(false);
         self.starts(&id);
-        util::thread("launch", move || {
-            apps::launch(&id, admin);
-        });
+        self.start(id, admin);
+    }
+    fn start(&self, id: String, admin: bool) {
+        let (link, app) = (self.link.clone(), id.clone());
+        util::aside(move || apps::launch(&app, admin), move |why| link.send(jobs::Msg::NotStarted(id, why)));
     }
     fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });

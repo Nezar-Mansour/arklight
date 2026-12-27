@@ -224,11 +224,40 @@ pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
-    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     unsafe {
-        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
+        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(folder(target)), SW_SHOWNORMAL);
         r.0 as isize > 32
     }
+}
+/// The folder something is in, if it is in one. Programs are started there: many do not find their own files elsewhere.
+fn folder(target: &str) -> String {
+    std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+/// Like `run`, but Windows shows no message of its own when it does not work: whoever asks gets the reason and has to say it.
+/// It may take seconds, see `aside`.
+pub fn start(target: &str, args: &str, admin: bool) -> Result<()> {
+    let [file, args, dir] = [target, args, &folder(target)].map(HSTRING::from);
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The thread may end right after this, and Windows must not be still at it then.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: if admin { w!("runas") } else { w!("open") },
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut i) }
+}
+/// Start something on a thread of its own, made the way Windows asks for it: add-ons of Explorer take part in this, and some
+/// work only in an apartment. `failed` hears why nothing came of it. That somebody did not want it to run as administrator
+/// is not a failure.
+pub fn aside(job: impl FnOnce() -> Result<()> + Send + 'static, failed: impl FnOnce(String) + Send + 'static) {
+    spawn("start", 2 * 1024 * 1024, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE, move || match job() {
+        Err(e) if e.code() != ERROR_CANCELLED.to_hresult() => failed(e.message()),
+        _ => {}
+    });
 }
 /// Open a file with the program that changes such files.
 pub fn edit(path: &str) -> bool {
@@ -247,8 +276,11 @@ pub fn earn_foreground() {
 }
 
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    spawn(name, 512 * 1024, COINIT_MULTITHREADED, f);
+}
+fn spawn(name: &str, stack: usize, com: COINIT, f: impl FnOnce() + Send + 'static) {
+    let r = std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, com);
         f();
     });
     if let Err(e) = r {
@@ -358,6 +390,32 @@ pub fn give_back() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn programs_start_in_their_own_folder() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        assert_eq!(folder(&format!(r"{windows}\explorer.exe")), windows);
+        assert_eq!([folder("steam://rungameid/1"), folder(r"shell:AppsFolder\A.B!C"), folder(r"C:\no\such\one.exe")], [""; 3]);
+    }
+    #[test]
+    fn whoever_asks_hears_why_nothing_started() {
+        let (tx, rx) = channel();
+        aside(|| start(r"C:\no\such\program.exe", "", false), move |why| tx.send(why).unwrap());
+        assert!(!rx.recv_timeout(Duration::from_secs(20)).expect("a reason").is_empty());
+    }
+    #[test]
+    fn success_and_a_no_are_not_failures() {
+        // Without anything to do this one ends at once and shows nothing.
+        let quiet = format!(r"{}\System32\rundll32.exe", std::env::var("SystemRoot").unwrap());
+        let (tx, rx) = channel::<String>();
+        let other = tx.clone();
+        aside(move || start(&quiet, "", false), move |why| tx.send(why).unwrap());
+        aside(|| Err(ERROR_CANCELLED.to_hresult().into()), move |why| other.send(why).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
     #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

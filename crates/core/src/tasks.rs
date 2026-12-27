@@ -37,6 +37,58 @@ pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
 }
 
+/// An open window, for `by_use`.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    pub window: isize,
+    pub on_top: bool,
+    pub minimized: bool,
+}
+/// The order for Alt+Tab: what was used last comes first. `windows` are front to back, which is nearly that order, but one
+/// that always stays on top is in front of the one in use. `recent` are the windows that were used, the last one first.
+pub fn by_use(windows: &[Seen], recent: &[isize]) -> Vec<isize> {
+    let mut v = windows.to_vec();
+    v.sort_by_key(|w| match recent.iter().position(|r| *r == w.window) {
+        _ if w.minimized => (3, 0),
+        Some(n) => (0, n),
+        None if w.on_top => (2, 0),
+        None => (1, 0),
+    });
+    v.into_iter().map(|w| w.window).collect()
+}
+/// Which of `n` windows the first press of Alt+Tab chooses: the one used before the one `in_use`. From the desktop or from a
+/// panel of ours no window is in use, and it is the last one that was.
+pub fn first_choice(n: usize, in_use: bool, back: bool) -> usize {
+    match (back, in_use) {
+        (true, _) => n.saturating_sub(1),
+        (false, true) => 1 % n.max(1),
+        (false, false) => 0,
+    }
+}
+
+/// Where the pointer lies while the list of Alt+Tab is open. The list may well open under it, and Windows then reports a
+/// move although there was none, which must not choose a window. So the pointer counts once it has been moved, and after a
+/// key not before it is moved again: whoever did something last chooses.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Resting(Option<(i32, i32)>);
+impl Resting {
+    pub fn at(place: (i32, i32)) -> Resting {
+        Resting(Some(place))
+    }
+    pub fn rests(&self) -> bool {
+        self.0.is_some()
+    }
+    /// The pointer is here now. `true` if that is what ended its rest; a knock against the table is not enough.
+    pub fn woken(&mut self, now: (i32, i32)) -> bool {
+        const KNOCK: i32 = 4;
+        let away = self.0.is_some_and(|(x, y)| (now.0 - x).abs().max((now.1 - y).abs()) >= KNOCK);
+        if away {
+            self.0 = None;
+        }
+        away
+    }
+}
+
 /// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
 pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -180,6 +232,60 @@ mod tests {
         let pins = s(&["a", "b", "c"]);
         pins_first(&mut o, &pins);
         assert_eq!(ids(&arrange(&mut o, &pins, &w, &[])), "abcx");
+    }
+    fn seen(window: isize) -> Seen {
+        Seen { window, on_top: false, minimized: false }
+    }
+    #[test]
+    fn a_window_that_stays_on_top_is_not_in_the_way() {
+        // 9 is a small player on top of everything, never clicked; 1 is in use, 2 was before.
+        let w = [Seen { on_top: true, ..seen(9) }, seen(1), seen(2), seen(3)];
+        let order = by_use(&w, &[1, 2]);
+        assert_eq!(order, [1, 2, 3, 9]);
+        assert_eq!(order[first_choice(order.len(), true, false)], 2, "not the one in use again");
+        // Before anything else was used.
+        assert_eq!(by_use(&w, &[1]), [1, 2, 3, 9]);
+    }
+    #[test]
+    fn back_and_forth_with_a_game_that_stays_on_top() {
+        // The game stays in front of everything, also while the browser is in use.
+        let w = [Seen { on_top: true, ..seen(7) }, seen(1), seen(2)];
+        assert_eq!(by_use(&w, &[1, 7]), [1, 7, 2], "from the browser back to the game");
+        assert_eq!(by_use(&w, &[7, 1]), [7, 1, 2], "and from the game to the browser");
+    }
+    #[test]
+    fn minimized_windows_come_last() {
+        let w = [seen(1), seen(2), Seen { minimized: true, ..seen(3) }, Seen { minimized: true, ..seen(4) }];
+        assert_eq!(by_use(&w, &[1, 4, 3]), [1, 2, 3, 4]);
+        assert_eq!(by_use(&w, &[]), [1, 2, 3, 4], "nothing known: as they lie");
+        assert_eq!(by_use(&[], &[1]), [0isize; 0]);
+    }
+    #[test]
+    fn a_pointer_that_only_lies_there_does_not_choose() {
+        let mut p = Resting::at((1320, 956));
+        // The list opens under it, and is drawn again.
+        assert!(!p.woken((1320, 956)) && !p.woken((1320, 956)));
+        assert!(!p.woken((1322, 954)), "a knock against the table");
+        assert!(p.rests());
+        // Outside of Alt+Tab there is nothing to wait for.
+        let mut never = Resting::default();
+        assert!(!never.rests() && !never.woken((5, 5)));
+    }
+    #[test]
+    fn a_pointer_that_is_moved_chooses_until_the_next_key() {
+        let mut p = Resting::at((100, 100));
+        assert!(p.woken((100, 104)), "moved, even if it stays over the same window");
+        assert!(!p.rests() && !p.woken((100, 100)), "and it goes on counting, also back where it was");
+        // Tab again: what the keys chose stays, although the pointer still is over another window.
+        p = Resting::at((400, 300));
+        assert!(!p.woken((400, 300)) && p.rests());
+        assert!(p.woken((380, 300)));
+    }
+    #[test]
+    fn where_alt_tab_begins() {
+        assert_eq!([first_choice(3, true, false), first_choice(3, true, true)], [1, 2]);
+        assert_eq!([first_choice(3, false, false), first_choice(3, false, true)], [0, 2], "from the desktop");
+        assert_eq!([first_choice(1, true, false), first_choice(0, true, false), first_choice(0, false, true)], [0; 3]);
     }
     #[test]
     fn whose_window() {

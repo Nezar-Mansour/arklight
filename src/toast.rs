@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// A small "Copied" note near the bottom of the screen that fades after a second.
-pub(crate) struct Toast(SharedString);
+pub(crate) struct Toast(SharedString, IconName);
 
 impl Render for Toast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -43,17 +43,25 @@ impl Render for Toast {
                     .items_center()
                     .justify_center()
                     .text_color(shell_hsla(pal.accent))
-                    .child(Icon::new(IconName::Check).size_3p5()),
+                    .child(Icon::new(self.1.clone()).size_3p5()),
             )
             .child(self.0.clone())
     }
 }
 
 pub(crate) fn toast(text: impl Into<SharedString>, cx: &mut App) {
-    let text: SharedString = text.into();
+    show(text.into(), IconName::Check, Duration::from_millis(1100), cx);
+}
+
+/// Something did not work: no check mark, and time to read it.
+pub(crate) fn warn(text: impl Into<SharedString>, cx: &mut App) {
+    show(text.into(), IconName::TriangleAlert, Duration::from_secs(5), cx);
+}
+
+fn show(text: SharedString, icon: IconName, stay: Duration, cx: &mut App) {
     let Some(display) = cx.primary_display() else { return };
     let screen = display.bounds();
-    let size = size(px((96. + 7.5 * text.chars().count() as f32).clamp(220., 620.)), px(46.));
+    let size = size(px((96. + 7.5 * text.chars().count() as f32).clamp(220., 760.)), px(46.));
     let origin = gpui::point(screen.center().x - size.width / 2., screen.bottom() - px(150.));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
@@ -68,11 +76,11 @@ pub(crate) fn toast(text: impl Into<SharedString>, cx: &mut App) {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
-    let handle = cx.open_window(options, move |_, cx| cx.new(|_| Toast(text)));
+    let handle = cx.open_window(options, move |_, cx| cx.new(|_| Toast(text, icon)));
     cx.spawn(async move |cx| {
         let Ok(handle) = handle.await else { return };
         cx.update(|_| extras::round_corners());
-        cx.background_executor().timer(Duration::from_millis(1100)).await;
+        cx.background_executor().timer(stay).await;
         let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
     })
     .detach();

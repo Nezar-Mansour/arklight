@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -28,9 +28,7 @@ pub fn explorer_bars() -> Vec<HWND> {
         for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
             let mut after = None;
             while let Ok(h) = FindWindowExW(None, after, class, None) {
-                let mut pid = 0;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                if pid != GetCurrentProcessId() && crate::util::process_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\explorer.exe")) {
+                if explorers(h) {
                     out.push(h);
                 }
                 after = Some(h);
@@ -38,6 +36,10 @@ pub fn explorer_bars() -> Vec<HWND> {
         }
     }
     out
+}
+fn explorers(h: HWND) -> bool {
+    let pid = crate::wins::pid(h);
+    pid != std::process::id() && crate::util::process_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\explorer.exe"))
 }
 
 fn data(h: HWND) -> APPBARDATA {
@@ -82,8 +84,8 @@ pub fn finish(time: Duration) -> bool {
     }
 }
 
-/// It is being given back, so nobody may hide it again.
-static RETURNED: AtomicBool = AtomicBool::new(false);
+/// This copy of the program hides it. Not before it has been asked to, and no longer once it gives it back.
+static OURS: AtomicBool = AtomicBool::new(false);
 
 pub fn hidden() -> bool {
     note().exists()
@@ -94,7 +96,7 @@ pub fn hide() {
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
-        RETURNED.store(false, SeqCst);
+        OURS.store(true, SeqCst);
         // Out of sight first: that needs no answer.
         cover();
         if state.is_some() {
@@ -103,17 +105,27 @@ pub fn hide() {
         }
     });
 }
+fn covering() -> bool {
+    OURS.load(SeqCst) && hidden()
+}
 /// Hide what Explorer has shown again.
 pub fn cover() {
-    if RETURNED.load(SeqCst) || !hidden() {
-        return;
+    if covering() {
+        explorer_bars().into_iter().for_each(put_away);
     }
-    for h in explorer_bars() {
-        unsafe {
-            if IsWindowVisible(h).as_bool() {
-                // Not waiting: if Explorer hangs, the bar must not hang with it.
-                let _ = ShowWindowAsync(h, SW_HIDE);
-            }
+}
+/// The same for one window, which has just been shown. Called where that is heard of first, and every time: until somebody
+/// answers, the old taskbar is in view.
+pub fn shown(h: HWND) {
+    if covering() && explorers(h) {
+        put_away(h);
+    }
+}
+fn put_away(h: HWND) {
+    unsafe {
+        if IsWindowVisible(h).as_bool() {
+            // Not waiting: if Explorer hangs, the bar must not hang with it.
+            let _ = ShowWindowAsync(h, SW_HIDE);
         }
     }
 }
@@ -121,7 +133,7 @@ pub fn cover() {
 pub fn cover_again() {
     cover();
     ask(|| {
-        if !RETURNED.load(SeqCst) && hidden() {
+        if covering() {
             set_state(ABS_AUTOHIDE);
             cover();
         }
@@ -142,7 +154,7 @@ pub fn restore() {
         // Explorer is not running; it will start with a visible taskbar and the note stays for later.
         return;
     }
-    RETURNED.store(true, SeqCst);
+    OURS.store(false, SeqCst);
     let show = || {
         for h in &bars {
             unsafe {
@@ -242,6 +254,31 @@ pub fn place(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_showing_is_answered() {
+        unsafe {
+            // Far off the screen, and it never takes the keyboard.
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = CreateWindowExW(ex, w!("Static"), w!("arklight test"), WS_POPUP, -32000, -32000, 10, 10, None, None, None, None).unwrap();
+            for _ in 0..5 {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                assert!(IsWindowVisible(h).as_bool());
+                put_away(h);
+                let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+                assert!(!IsWindowVisible(h).as_bool());
+            }
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            shown(h);
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            assert!(IsWindowVisible(h).as_bool(), "not a taskbar of Explorer");
+            let _ = DestroyWindow(h);
+        }
+    }
+    #[test]
+    fn nothing_is_hidden_unless_asked_to() {
+        // A trial, or a start with the taskbar left alone, never calls `hide`.
+        assert!(!covering());
+    }
     #[test]
     fn nobody_waits_for_an_explorer_that_does_not_answer() {
         let (tx, rx) = channel::<()>();

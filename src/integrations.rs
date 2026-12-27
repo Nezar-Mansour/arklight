@@ -822,11 +822,9 @@ pub fn argus_exe() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-/// Launch the Argus GUI window if installed.
-pub fn open_argus() {
-    if let Some(exe) = argus_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+/// Launch the Argus GUI window.
+pub fn open_argus() -> std::io::Result<()> {
+    std::process::Command::new(argus_exe().ok_or(std::io::ErrorKind::NotFound)?).spawn().map(drop)
 }
 
 /// Send one or more read-only tool calls to Argus over a single MCP process, with a 4-second deadline.
@@ -1336,11 +1334,9 @@ pub fn rust_torrent_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Launch the rustTorrent GUI window if installed.
-pub fn open_rust_torrent() {
-    if let Some(exe) = rust_torrent_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+/// Launch the rustTorrent GUI window.
+pub fn open_rust_torrent() -> std::io::Result<()> {
+    std::process::Command::new(rust_torrent_exe().ok_or(std::io::ErrorKind::NotFound)?).spawn().map(drop)
 }
 
 /// rustTorrent / rtbit HTTP API base URL (default `http://127.0.0.1:3030`).

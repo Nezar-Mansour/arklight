@@ -174,6 +174,10 @@ pub fn pid(h: HWND) -> u32 {
     unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
     p
 }
+/// Does it stay in front of the others, whether it is in use or not?
+pub fn on_top(h: isize) -> bool {
+    WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_TOPMOST)
+}
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
@@ -194,7 +198,11 @@ pub fn front(h: isize) {
     crate::util::earn_foreground();
     unsafe {
         // Bring its open dialog, if there is one.
-        let _ = SetForegroundWindow(GetLastActivePopup(hwnd(h)));
+        let w = GetLastActivePopup(hwnd(h));
+        if !SetForegroundWindow(w).as_bool() {
+            // Refused after all. This is how the switcher of Windows does it.
+            SwitchToThisWindow(w, true);
+        }
     }
 }
 
@@ -453,6 +461,7 @@ pub fn watch(post: Post<Change>) {
                 if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
                     return;
                 }
+                crate::taskbar::shown(h);
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
                 let now = Instant::now();
                 if SHOWN.get().is_some_and(|t| now - t < MOVES) {
