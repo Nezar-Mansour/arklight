@@ -298,8 +298,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_MOUSEMOVE => {
                 let mut need_track = false;
-                PIN.with_borrow_mut(|s| {
-                    let Some(pin) = s.as_mut() else { return };
+                let mut move_to: Option<(i32, i32)> = None;
+                let mut resize_to: Option<(i32, i32)> = None;
+                let mut cur_to: Option<PCWSTR> = None;
+                PIN.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else { return };
+                    let Some(pin) = slot.as_mut() else { return };
                     if !pin.tracking {
                         pin.tracking = true;
                         need_track = true;
@@ -313,22 +317,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             } else {
                                 None
                             };
-                            let cur = if pin.hover_btn.is_some() {
+                            cur_to = Some(if pin.hover_btn.is_some() {
                                 IDC_HAND
                             } else if grip_rect(pin.w as f32, pin.h as f32).contains(fx, fy) {
                                 IDC_SIZENWSE
                             } else {
                                 IDC_SIZEALL
-                            };
-                            if let Ok(c) = LoadCursorW(None, cur) {
-                                SetCursor(Some(c));
-                            }
+                            });
                         }
                         DragKind::Move { start_cur, start_win } => {
                             let (cx, cy) = os::util::cursor();
-                            let nx = start_win.0 + (cx - start_cur.0);
-                            let ny = start_win.1 + (cy - start_cur.1);
-                            let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            move_to = Some((start_win.0 + (cx - start_cur.0), start_win.1 + (cy - start_cur.1)));
                         }
                         DragKind::Resize { start_cur, start_w, start_h } => {
                             let (cx, cy) = os::util::cursor();
@@ -344,12 +343,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             if nw != pin.w || nh != pin.h {
                                 pin.w = nw;
                                 pin.h = nh;
-                                let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                                 let _ = pin.rt.Resize(&D2D_SIZE_U { width: nw as u32, height: nh as u32 });
+                                resize_to = Some((nw, nh));
                             }
                         }
                     }
                 });
+                if let Some(cur) = cur_to {
+                    if let Ok(c) = LoadCursorW(None, cur) {
+                        SetCursor(Some(c));
+                    }
+                }
+                if let Some((nx, ny)) = move_to {
+                    let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if let Some((nw, nh)) = resize_to {
+                    let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,

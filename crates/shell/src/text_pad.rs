@@ -519,22 +519,10 @@ impl PadSession {
     }
 
     fn read_text(&self) -> String {
-        unsafe {
-            let len = GetWindowTextLengthW(self.edit_hwnd);
-            if len <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; len as usize + 1];
-            let got = GetWindowTextW(self.edit_hwnd, &mut buf) as usize;
-            to_lf(&String::from_utf16_lossy(&buf[..got]))
-        }
+        read_edit_text(self.edit_hwnd)
     }
 
-    fn write_text(&mut self, text: &str) {
-        let wide: Vec<u16> = to_crlf(text).encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide.as_ptr()));
-        }
+    fn set_stats_from(&mut self, text: &str) {
         self.stats = text_stats(text);
     }
 
@@ -543,64 +531,65 @@ impl PadSession {
         self.stats = text_stats(&t);
     }
 
-    fn flash_hud(&mut self, hwnd: HWND, msg: impl Into<String>) {
+    fn set_hud(&mut self, msg: impl Into<String>) {
         self.hud = Some(msg.into());
-        unsafe {
-            let _ = SetTimer(Some(hwnd), TIMER_HUD, 1800, None);
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
     }
 
-    fn run_transform(&mut self, hwnd: HWND, t: Transform) {
+    /// Returns `Some(new_text)` to apply via `SetWindowTextW` after dropping the `PAD` borrow.
+    fn run_transform(&mut self, t: Transform) -> Option<String> {
         let cur = self.read_text();
         match apply_transform(&cur, t) {
             Ok(next) => {
                 if next == cur {
-                    self.flash_hud(hwnd, "No changes");
-                    return;
+                    self.set_hud("No changes");
+                    return None;
                 }
                 self.undo_stack.push(cur);
                 if self.undo_stack.len() > 24 {
                     self.undo_stack.remove(0);
                 }
-                self.write_text(&next);
-                self.flash_hud(hwnd, t.done_label());
+                self.set_stats_from(&next);
+                self.set_hud(t.done_label());
+                Some(next)
             }
-            Err(e) => self.flash_hud(hwnd, e),
+            Err(e) => {
+                self.set_hud(e);
+                None
+            }
         }
     }
 
-    fn undo(&mut self, hwnd: HWND) {
+    /// Returns `Some(prev_text)` to apply via `SetWindowTextW` after dropping the `PAD` borrow.
+    fn undo(&mut self) -> Option<String> {
         if let Some(prev) = self.undo_stack.pop() {
-            self.write_text(&prev);
-            self.flash_hud(hwnd, "Undone");
+            self.set_stats_from(&prev);
+            self.set_hud("Undone");
+            Some(prev)
         } else {
-            self.flash_hud(hwnd, "Nothing to undo");
+            self.set_hud("Nothing to undo");
+            None
         }
     }
 
-    fn toggle_pin(&mut self, hwnd: HWND) {
+    /// Returns new `topmost` flag to apply via `SetWindowPos` after dropping the `PAD` borrow.
+    fn toggle_pin(&mut self) -> bool {
         self.topmost ^= true;
-        unsafe {
-            let after = if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        self.flash_hud(hwnd, if self.topmost { "Pinned on top" } else { "Unpinned" });
+        self.set_hud(if self.topmost { "Pinned on top" } else { "Unpinned" });
+        self.topmost
     }
 
-    fn toggle_mono(&mut self, hwnd: HWND) {
+    /// Returns `(edit_hwnd, new_font)` to apply via `SendMessageW(WM_SETFONT)` after dropping the `PAD` borrow.
+    fn toggle_mono(&mut self) -> (HWND, HFONT) {
         self.mono ^= true;
         let font = if self.mono { self.font_mono } else { self.font_sans };
-        unsafe {
-            SendMessageW(self.edit_hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        }
-        self.flash_hud(hwnd, if self.mono { "Monospace font" } else { "UI font" });
+        self.set_hud(if self.mono { "Monospace font" } else { "UI font" });
+        (self.edit_hwnd, font)
     }
 
-    fn save_txt(&mut self, hwnd: HWND) {
+    fn save_txt(&mut self) {
         let text = self.read_text();
         if text.is_empty() {
-            self.flash_hud(hwnd, "Nothing to save");
+            self.set_hud("Nothing to save");
             return;
         }
         let dir = std::env::var_os("USERPROFILE")
@@ -614,20 +603,20 @@ impl PadSession {
         );
         let dest = dir.join(&name);
         match smooth_core::store::write_atomic(&dest, text.as_bytes()) {
-            Ok(()) => self.flash_hud(hwnd, format!("Saved {name}")),
-            Err(_) => self.flash_hud(hwnd, "Could not save file"),
+            Ok(()) => self.set_hud(format!("Saved {name}")),
+            Err(_) => self.set_hud("Could not save file"),
         }
     }
 
-    fn save_to_scratchpad(&mut self, hwnd: HWND) {
+    fn save_to_scratchpad(&mut self) {
         let text = self.read_text();
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            self.flash_hud(hwnd, "Nothing to add");
+            self.set_hud("Nothing to add");
             return;
         }
         let Some(appdata) = std::env::var_os("APPDATA") else {
-            self.flash_hud(hwnd, "APPDATA unavailable");
+            self.set_hud("APPDATA unavailable");
             return;
         };
         let path = PathBuf::from(appdata).join("arklight").join("scratchpad.md");
@@ -638,12 +627,13 @@ impl PadSession {
         lines.truncate(200);
         let body = format!("{}\n", lines.join("\n"));
         match smooth_core::store::write_atomic(&path, body.as_bytes()) {
-            Ok(()) => self.flash_hud(hwnd, "Saved to Scratchpad"),
-            Err(_) => self.flash_hud(hwnd, "Scratchpad write failed"),
+            Ok(()) => self.set_hud("Saved to Scratchpad"),
+            Err(_) => self.set_hud("Scratchpad write failed"),
         }
     }
 
-    fn finish_copy(&mut self, hwnd: HWND, paste: bool) {
+    /// Returns `true` when the caller should destroy the window (outside the `PAD` borrow!).
+    fn finish_copy(&mut self, paste: bool) -> bool {
         let text = self.read_text();
         let paste_to = if paste && self.before_hwnd != 0 { Some(self.before_hwnd) } else { None };
         self.link.send(Msg::TextPadDone {
@@ -652,11 +642,10 @@ impl PadSession {
             paste_to,
         });
         if paste {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            true
         } else {
-            self.flash_hud(hwnd, "Copied & updated Stash");
+            self.set_hud("Copied & updated Stash");
+            false
         }
     }
 
@@ -782,6 +771,32 @@ impl PadSession {
     }
 }
 
+fn read_edit_text(edit_hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(edit_hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = GetWindowTextW(edit_hwnd, &mut buf) as usize;
+        to_lf(&String::from_utf16_lossy(&buf[..got]))
+    }
+}
+
+fn write_edit_text(edit_hwnd: HWND, text: &str) {
+    let wide: Vec<u16> = to_crlf(text).encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(edit_hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+fn schedule_hud_redraw(hwnd: HWND) {
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_HUD, 1800, None);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, ((l.0 >> 16) & 0xffff) as i16 as i32);
@@ -790,9 +805,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                PAD.with_borrow(|s| {
-                    if let Some(pad) = s.as_ref() {
-                        pad.paint();
+                PAD.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow() {
+                        if let Some(pad) = slot.as_ref() {
+                            pad.paint();
+                        }
                     }
                 });
                 let _ = EndPaint(hwnd, &ps);
@@ -800,8 +817,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(w.0 as _);
-                let brush = PAD.with_borrow(|s| {
-                    let pad = s.as_ref()?;
+                let brush = PAD.with(|cell| {
+                    let slot = cell.try_borrow().ok()?;
+                    let pad = slot.as_ref()?;
                     SetTextColor(hdc, COLORREF(pad.edit_fg_rgb));
                     SetBkColor(hdc, COLORREF(pad.edit_bg_rgb));
                     Some(pad.edit_bg_brush)
@@ -814,9 +832,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let id = w.0 & 0xffff;
                 let code = ((w.0 >> 16) & 0xffff) as u32;
                 if id == EDIT_ID && code == EN_CHANGE {
-                    PAD.with_borrow_mut(|s| {
-                        if let Some(pad) = s.as_mut() {
-                            pad.refresh_stats();
+                    PAD.with(|cell| {
+                        if let Ok(mut slot) = cell.try_borrow_mut() {
+                            if let Some(pad) = slot.as_mut() {
+                                pad.refresh_stats();
+                            }
                         }
                     });
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -825,9 +845,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_TIMER if w.0 == TIMER_HUD => {
                 let _ = KillTimer(Some(hwnd), TIMER_HUD);
-                PAD.with_borrow_mut(|s| {
-                    if let Some(pad) = s.as_mut() {
-                        pad.hud = None;
+                PAD.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(pad) = slot.as_mut() {
+                            pad.hud = None;
+                        }
                     }
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -837,8 +859,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let (cx, cy) = os::util::cursor();
                 let mut pt = POINT { x: cx, y: cy };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let cur = PAD.with_borrow(|s| {
-                    let Some(pad) = s.as_ref() else { return IDC_ARROW };
+                let cur = PAD.with(|cell| {
+                    let Ok(slot) = cell.try_borrow() else { return IDC_ARROW };
+                    let Some(pad) = slot.as_ref() else { return IDC_ARROW };
                     if edit_area(pad.w as f32, pad.h as f32).contains(pt.x as f32, pt.y as f32) {
                         return IDC_IBEAM;
                     }
@@ -859,8 +882,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_MOUSEMOVE => {
                 let mut need_track = false;
-                PAD.with_borrow_mut(|s| {
-                    let Some(pad) = s.as_mut() else { return };
+                let mut move_to: Option<(i32, i32)> = None;
+                let mut resize_to: Option<(i32, i32, HWND, Rect)> = None;
+                PAD.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else { return };
+                    let Some(pad) = slot.as_mut() else { return };
                     if !pad.tracking {
                         pad.tracking = true;
                         need_track = true;
@@ -875,9 +901,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         }
                         DragKind::Move { start_cur, start_win } => {
                             let (cx, cy) = os::util::cursor();
-                            let nx = start_win.0 + (cx - start_cur.0);
-                            let ny = start_win.1 + (cy - start_cur.1);
-                            let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            move_to = Some((start_win.0 + (cx - start_cur.0), start_win.1 + (cy - start_cur.1)));
                         }
                         DragKind::Resize { start_cur, start_w, start_h } => {
                             let (cx, cy) = os::util::cursor();
@@ -886,14 +910,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             if nw != pad.w || nh != pad.h {
                                 pad.w = nw;
                                 pad.h = nh;
-                                let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                                 let _ = pad.rt.Resize(&D2D_SIZE_U { width: nw as u32, height: nh as u32 });
-                                let ea = edit_area(nw as f32, nh as f32);
-                                let _ = MoveWindow(pad.edit_hwnd, ea.x.round() as i32, ea.y.round() as i32, ea.w.round() as i32, ea.h.round() as i32, true);
+                                resize_to = Some((nw, nh, pad.edit_hwnd, edit_area(nw as f32, nh as f32)));
                             }
                         }
                     }
                 });
+                if let Some((nx, ny)) = move_to {
+                    let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if let Some((nw, nh, edit_hwnd, ea)) = resize_to {
+                    let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = MoveWindow(edit_hwnd, ea.x.round() as i32, ea.y.round() as i32, ea.w.round() as i32, ea.h.round() as i32, true);
+                }
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -907,10 +936,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                PAD.with_borrow_mut(|s| {
-                    if let Some(pad) = s.as_mut() {
-                        pad.tracking = false;
-                        pad.hover = None;
+                PAD.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(pad) = slot.as_mut() {
+                            pad.tracking = false;
+                            pad.hover = None;
+                        }
                     }
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -918,39 +949,94 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_LBUTTONDOWN => {
                 let mut close_now = false;
-                PAD.with_borrow_mut(|s| {
-                    let Some(pad) = s.as_mut() else { return };
+                let mut set_text: Option<(HWND, String)> = None;
+                let mut set_pin: Option<bool> = None;
+                let mut set_font: Option<(HWND, HFONT)> = None;
+                let mut flash_hud = false;
+                let mut capture = false;
+                let mut focus_edit: Option<HWND> = None;
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let start_cur = os::util::cursor();
+                PAD.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else { return };
+                    let Some(pad) = slot.as_mut() else { return };
                     let (fx, fy) = (x as f32, y as f32);
                     if let Some((_, btn)) = layout_buttons(pad.w as f32, pad.h as f32, pad.before_hwnd != 0)
                         .into_iter()
                         .find(|(r, _)| r.contains(fx, fy))
                     {
                         match btn {
-                            PadBtn::Pin => pad.toggle_pin(hwnd),
-                            PadBtn::Mono => pad.toggle_mono(hwnd),
+                            PadBtn::Pin => {
+                                set_pin = Some(pad.toggle_pin());
+                                flash_hud = true;
+                            }
+                            PadBtn::Mono => {
+                                set_font = Some(pad.toggle_mono());
+                                flash_hud = true;
+                            }
                             PadBtn::Close => close_now = true,
-                            PadBtn::Transform(t) => pad.run_transform(hwnd, t),
-                            PadBtn::Undo => pad.undo(hwnd),
-                            PadBtn::SaveTxt => pad.save_txt(hwnd),
-                            PadBtn::ToNote => pad.save_to_scratchpad(hwnd),
-                            PadBtn::Copy => pad.finish_copy(hwnd, false),
-                            PadBtn::Paste => pad.finish_copy(hwnd, true),
+                            PadBtn::Transform(t) => {
+                                if let Some(next) = pad.run_transform(t) {
+                                    set_text = Some((pad.edit_hwnd, next));
+                                }
+                                flash_hud = true;
+                            }
+                            PadBtn::Undo => {
+                                if let Some(prev) = pad.undo() {
+                                    set_text = Some((pad.edit_hwnd, prev));
+                                }
+                                flash_hud = true;
+                            }
+                            PadBtn::SaveTxt => {
+                                pad.save_txt();
+                                flash_hud = true;
+                            }
+                            PadBtn::ToNote => {
+                                pad.save_to_scratchpad();
+                                flash_hud = true;
+                            }
+                            PadBtn::Copy => {
+                                close_now = pad.finish_copy(false);
+                                flash_hud = !close_now;
+                            }
+                            PadBtn::Paste => {
+                                close_now = pad.finish_copy(true);
+                                flash_hud = !close_now;
+                            }
                         }
                         return;
                     }
-                    let start_cur = os::util::cursor();
                     if grip_rect(pad.w as f32, pad.h as f32).contains(fx, fy) {
                         pad.drag = DragKind::Resize { start_cur, start_w: pad.w, start_h: pad.h };
-                        SetCapture(hwnd);
+                        capture = true;
                     } else if fy < HEADER_H || fy >= pad.h as f32 - FOOTER_H {
-                        let mut wr = RECT::default();
-                        let _ = GetWindowRect(hwnd, &mut wr);
                         pad.drag = DragKind::Move { start_cur, start_win: (wr.left, wr.top) };
-                        SetCapture(hwnd);
+                        capture = true;
                     } else {
-                        let _ = SetFocus(Some(pad.edit_hwnd));
+                        focus_edit = Some(pad.edit_hwnd);
                     }
                 });
+                // Execute all synchronous Win32 side-effects strictly AFTER the PAD borrow is dropped.
+                if let Some((eh, txt)) = set_text {
+                    write_edit_text(eh, &txt);
+                }
+                if let Some(topmost) = set_pin {
+                    let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                    let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                if let Some((eh, font)) = set_font {
+                    SendMessageW(eh, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                }
+                if capture {
+                    SetCapture(hwnd);
+                }
+                if let Some(eh) = focus_edit {
+                    let _ = SetFocus(Some(eh));
+                }
+                if flash_hud {
+                    schedule_hud_redraw(hwnd);
+                }
                 if close_now {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -958,9 +1044,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                PAD.with_borrow_mut(|s| {
-                    if let Some(pad) = s.as_mut() {
-                        pad.drag = DragKind::None;
+                PAD.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(pad) = slot.as_mut() {
+                            pad.drag = DragKind::None;
+                        }
                     }
                 });
                 return LRESULT(0);
@@ -1158,27 +1246,39 @@ fn run_pad(stash_id: Option<u64>, initial: String, pal: Palette, link: Link, bef
                         continue;
                     }
                     VK_RETURN if ctrl => {
-                        PAD.with_borrow_mut(|s| {
-                            if let Some(pad) = s.as_mut() {
-                                pad.finish_copy(hwnd, pad.before_hwnd != 0);
-                            }
+                        let close_now = PAD.with(|cell| {
+                            cell.try_borrow_mut()
+                                .ok()
+                                .and_then(|mut s| s.as_mut().map(|pad| pad.finish_copy(pad.before_hwnd != 0)))
+                                .unwrap_or(false)
                         });
+                        if close_now {
+                            let _ = DestroyWindow(hwnd);
+                        } else {
+                            schedule_hud_redraw(hwnd);
+                        }
                         continue;
                     }
                     VK_C if ctrl && shift => {
-                        PAD.with_borrow_mut(|s| {
-                            if let Some(pad) = s.as_mut() {
-                                pad.finish_copy(hwnd, false);
+                        PAD.with(|cell| {
+                            if let Ok(mut s) = cell.try_borrow_mut() {
+                                if let Some(pad) = s.as_mut() {
+                                    let _ = pad.finish_copy(false);
+                                }
                             }
                         });
+                        schedule_hud_redraw(hwnd);
                         continue;
                     }
                     VK_S if ctrl => {
-                        PAD.with_borrow_mut(|s| {
-                            if let Some(pad) = s.as_mut() {
-                                pad.save_txt(hwnd);
+                        PAD.with(|cell| {
+                            if let Ok(mut s) = cell.try_borrow_mut() {
+                                if let Some(pad) = s.as_mut() {
+                                    pad.save_txt();
+                                }
                             }
                         });
+                        schedule_hud_redraw(hwnd);
                         continue;
                     }
                     _ => {}

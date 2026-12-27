@@ -4,6 +4,11 @@
 //! Runs lazily on a single dedicated STA thread (zero threads/windows when all widgets are OFF).
 //! Receives pushed snapshots from the shell thread on change (zero polling), remembers dragged
 //! coordinates in `config.toml`, and supports resting on the desktop or pinning always-on-top.
+//!
+//! IMPORTANT: Win32 window calls (`CreateWindowExW`, `DestroyWindow`, `SetWindowPos`, `ShowWindow`)
+//! synchronously re-enter `widget_proc`. Therefore EVERY `RefCell` borrow on `CTX` is strictly
+//! scoped to pure Rust state access and dropped BEFORE any Win32 API call, and `WM_WINDOWPOSCHANGING`
+//! reads a lock-free `AtomicBool` (`PIN_ON_TOP`).
 
 use crate::bridge::ShellCmd;
 use crate::jobs::{Link, Msg};
@@ -13,7 +18,7 @@ use smooth_core::{rect, Rect};
 use smooth_platform as os;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Once};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -33,6 +38,7 @@ const MGR_CLASS: PCWSTR = w!("ArklightDeskWidgetMgr");
 const WM_SYNC_WIDGETS: u32 = WM_APP + 41;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 static CLASSES_ONCE: Once = Once::new();
+static PIN_ON_TOP: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WidgetId {
@@ -383,15 +389,12 @@ impl ThreadCtx {
                 WidgetId::Vitals => {
                     self.draw_text(rt, "SYSTEM VITALS", rect(16.0, 10.0, 160.0, 16.0), (10.0, 700, c.accent), false, DWRITE_TEXT_ALIGNMENT_LEADING);
                     let ring_col = |v: f32| if v > 0.92 { c.bad } else if v > 0.80 { c.warn } else { c.accent };
-                    // CPU ring
                     Self::draw_ring(rt, (46.0, 62.0), 24.0, 4.0, m.cpu, ring_col(m.cpu), c.track);
                     self.draw_text(rt, &format!("{}%", (m.cpu * 100.0).round() as u32), rect(18.0, 46.0, 56.0, 20.0), (12.5, 700, c.text), false, DWRITE_TEXT_ALIGNMENT_CENTER);
                     self.draw_text(rt, "CPU", rect(18.0, 66.0, 56.0, 14.0), (9.5, 600, c.dim), false, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    // RAM ring
                     Self::draw_ring(rt, (114.0, 62.0), 24.0, 4.0, m.mem, ring_col(m.mem), c.track);
                     self.draw_text(rt, &format!("{}%", (m.mem * 100.0).round() as u32), rect(86.0, 46.0, 56.0, 20.0), (12.5, 700, c.text), false, DWRITE_TEXT_ALIGNMENT_CENTER);
                     self.draw_text(rt, "RAM", rect(86.0, 66.0, 56.0, 14.0), (9.5, 600, c.dim), false, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    // Right side: RAM bytes + network down/up
                     self.draw_text(rt, &m.mem_text, rect(154.0, 34.0, wf - 168.0, 18.0), (11.5, 600, c.text), false, DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.draw_text(rt, &format!("↓ {}", m.down_text), rect(154.0, 56.0, wf - 168.0, 18.0), (11.5, 500, c.dim), false, DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.draw_text(rt, &format!("↑ {}", m.up_text), rect(154.0, 76.0, wf - 168.0, 18.0), (11.5, 500, c.dim), false, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -452,85 +455,146 @@ impl ThreadCtx {
         }
     }
 
-    fn sync(&mut self) {
-        let next = self.model_arc.lock().ok().and_then(|g| g.clone());
-        let Some(m) = next else { return };
-        let pin_changed = self.model.as_ref().is_none_or(|old| old.pin_on_top != m.pin_on_top);
-        let mat_changed = self.model.as_ref().is_none_or(|old| old.material != m.material || old.pal.dark != m.pal.dark);
-        self.model = Some(m.clone());
+    fn find_by_hwnd(&self, hwnd: HWND) -> Option<WidgetId> {
+        self.windows.iter().find(|(_, w)| w.hwnd == hwnd).map(|(id, _)| *id)
+    }
+}
 
-        let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else { return };
-        let hinst: HINSTANCE = hmod.into();
+/// Synchronize live desktop widget HWNDs with the latest pushed `WidgetModel`.
+/// Never holds a `CTX` borrow across any Win32 call that can re-enter `widget_proc`.
+fn sync_windows() {
+    struct Plan {
+        model: WidgetModel,
+        factory: ID2D1Factory1,
+        pin_changed: bool,
+        mat_changed: bool,
+        to_destroy: Vec<HWND>,
+        to_create: Vec<(WidgetId, i32, i32, i32, i32)>,
+        existing: Vec<HWND>,
+    }
 
+    let plan = CTX.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return None };
+        let ctx = slot.as_mut()?;
+        let m = ctx.model_arc.lock().ok().and_then(|g| g.clone())?;
+        let pin_changed = ctx.model.as_ref().is_none_or(|old| old.pin_on_top != m.pin_on_top);
+        let mat_changed = ctx.model.as_ref().is_none_or(|old| old.material != m.material || old.pal.dark != m.pal.dark);
+        PIN_ON_TOP.store(m.pin_on_top, SeqCst);
+        ctx.model = Some(m.clone());
+
+        let mut to_destroy = Vec::new();
+        let mut to_create = Vec::new();
+        let mut existing = Vec::new();
         for id in WidgetId::ALL {
-            let want = m.is_enabled(id);
-            if !want {
-                if let Some(old) = self.windows.remove(&id) {
-                    unsafe {
-                        let _ = DestroyWindow(old.hwnd);
-                    }
+            if !m.is_enabled(id) {
+                if let Some(old) = ctx.windows.remove(&id) {
+                    to_destroy.push(old.hwnd);
                 }
-                continue;
-            }
-            if !self.windows.contains_key(&id) {
+            } else if let Some(win) = ctx.windows.get(&id) {
+                existing.push(win.hwnd);
+            } else {
                 let (w, h) = id.size();
                 let (x, y) = m.positions.get(id.key()).copied().unwrap_or_else(|| default_pos(id));
-                let ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | if m.pin_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
-                if let Ok(hwnd) = unsafe {
-                    CreateWindowExW(ex, CLASS_NAME, w!("Arklight Widget"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None)
-                } {
-                    unsafe {
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 246, LWA_ALPHA);
-                        apply_window_chrome(hwnd, m.material, m.pal.dark);
-                        let z = if m.pin_on_top { HWND_TOPMOST } else { HWND_BOTTOM };
-                        let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            ..Default::default()
-                        };
-                        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                            hwnd,
-                            pixelSize: D2D_SIZE_U { width: w as u32, height: h as u32 },
-                            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                        };
-                        if let Ok(rt) = self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            self.windows.insert(
-                                id,
-                                WidgetWin { hwnd, w, h, rt, hovered: false, tracking: false, hover_hit: None, dragging: None },
-                            );
-                        } else {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                }
-            } else if let Some(win) = self.windows.get(&id) {
-                unsafe {
-                    if pin_changed {
-                        let z = if m.pin_on_top { HWND_TOPMOST } else { HWND_BOTTOM };
-                        let _ = SetWindowPos(win.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                    if mat_changed {
-                        apply_window_chrome(win.hwnd, m.material, m.pal.dark);
-                    }
-                }
+                to_create.push((id, x, y, w, h));
             }
-            if let Some(win) = self.windows.get(&id) {
-                unsafe {
-                    let _ = InvalidateRect(Some(win.hwnd), None, false);
+        }
+        Some(Plan {
+            model: m,
+            factory: ctx.factory.clone(),
+            pin_changed,
+            mat_changed,
+            to_destroy,
+            to_create,
+            existing,
+        })
+    });
+    let Some(plan) = plan else { return };
+
+    // 1. Destroy removed widgets with zero borrows held.
+    for hwnd in plan.to_destroy {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    // 2. Create newly enabled widgets with zero borrows held.
+    let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let hinst: HINSTANCE = hmod.into();
+    let mut created = Vec::new();
+    for (id, x, y, w, h) in plan.to_create {
+        let ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | if plan.model.pin_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+        let Ok(hwnd) = (unsafe {
+            CreateWindowExW(ex, CLASS_NAME, w!("Arklight Widget"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None)
+        }) else {
+            continue;
+        };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 246, LWA_ALPHA);
+            apply_window_chrome(hwnd, plan.model.material, plan.model.pal.dark);
+            let z = if plan.model.pin_on_top { HWND_TOPMOST } else { HWND_BOTTOM };
+            let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U { width: w as u32, height: h as u32 },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            match plan.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                Ok(rt) => {
+                    created.push((id, hwnd, w, h, rt));
+                }
+                Err(_) => {
+                    let _ = DestroyWindow(hwnd);
                 }
             }
         }
     }
 
-    fn find_by_hwnd(&self, hwnd: HWND) -> Option<WidgetId> {
-        self.windows.iter().find(|(_, w)| w.hwnd == hwnd).map(|(id, _)| *id)
+    // 3. Register new windows in CTX before showing/painting them.
+    let mut newly_shown = Vec::new();
+    if !created.is_empty() {
+        CTX.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some(ctx) = slot.as_mut() {
+                    for (id, hwnd, w, h, rt) in created {
+                        newly_shown.push(hwnd);
+                        ctx.windows.insert(
+                            id,
+                            WidgetWin { hwnd, w, h, rt, hovered: false, tracking: false, hover_hit: None, dragging: None },
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // 4. Show newly created widgets and update/repaint existing ones with zero borrows held.
+    for hwnd in newly_shown {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+    for hwnd in plan.existing {
+        unsafe {
+            if plan.pin_changed {
+                let z = if plan.model.pin_on_top { HWND_TOPMOST } else { HWND_BOTTOM };
+                let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if plan.mat_changed {
+                apply_window_chrome(hwnd, plan.model.material, plan.model.pal.dark);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -560,11 +624,7 @@ fn hit_test(id: WidgetId, w: f32, h: f32, x: f32, y: f32) -> Option<WidgetHit> {
 unsafe extern "system" fn mgr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_SYNC_WIDGETS {
-            CTX.with_borrow_mut(|c| {
-                if let Some(ctx) = c.as_mut() {
-                    ctx.sync();
-                }
-            });
+            sync_windows();
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, w, l)
@@ -579,10 +639,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                CTX.with_borrow(|c| {
-                    if let Some(ctx) = c.as_ref() {
-                        if let Some(id) = ctx.find_by_hwnd(hwnd) {
-                            ctx.paint_widget(id);
+                CTX.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow() {
+                        if let Some(ctx) = slot.as_ref() {
+                            if let Some(id) = ctx.find_by_hwnd(hwnd) {
+                                ctx.paint_widget(id);
+                            }
                         }
                     }
                 });
@@ -590,8 +652,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             WM_SETCURSOR => {
-                let cur = CTX.with_borrow(|c| {
-                    let Some(ctx) = c.as_ref() else { return IDC_ARROW };
+                let cur = CTX.with(|cell| {
+                    let Ok(slot) = cell.try_borrow() else { return IDC_ARROW };
+                    let Some(ctx) = slot.as_ref() else { return IDC_ARROW };
                     let Some(id) = ctx.find_by_hwnd(hwnd) else { return IDC_ARROW };
                     if ctx.windows.get(&id).is_some_and(|w| w.hover_hit.is_some()) {
                         IDC_HAND
@@ -606,8 +669,10 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_MOUSEMOVE => {
                 let mut need_track = false;
-                CTX.with_borrow_mut(|c| {
-                    let Some(ctx) = c.as_mut() else { return };
+                let mut move_to: Option<(i32, i32)> = None;
+                CTX.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else { return };
+                    let Some(ctx) = slot.as_mut() else { return };
                     let Some(id) = ctx.find_by_hwnd(hwnd) else { return };
                     let Some(win) = ctx.windows.get_mut(&id) else { return };
                     if !win.tracking {
@@ -617,13 +682,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     win.hovered = true;
                     if let Some((start_cur, start_win)) = win.dragging {
                         let (cx, cy) = os::util::cursor();
-                        let nx = start_win.0 + (cx - start_cur.0);
-                        let ny = start_win.1 + (cy - start_cur.1);
-                        let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        move_to = Some((start_win.0 + (cx - start_cur.0), start_win.1 + (cy - start_cur.1)));
                     } else {
                         win.hover_hit = hit_test(id, win.w as f32, win.h as f32, x as f32, y as f32);
                     }
                 });
+                if let Some((nx, ny)) = move_to {
+                    let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -637,13 +703,16 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                CTX.with_borrow_mut(|c| {
-                    let Some(ctx) = c.as_mut() else { return };
-                    if let Some(id) = ctx.find_by_hwnd(hwnd) {
-                        if let Some(win) = ctx.windows.get_mut(&id) {
-                            win.hovered = false;
-                            win.tracking = false;
-                            win.hover_hit = None;
+                CTX.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(ctx) = slot.as_mut() {
+                            if let Some(id) = ctx.find_by_hwnd(hwnd) {
+                                if let Some(win) = ctx.windows.get_mut(&id) {
+                                    win.hovered = false;
+                                    win.tracking = false;
+                                    win.hover_hit = None;
+                                }
+                            }
                         }
                     }
                 });
@@ -651,8 +720,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
-                CTX.with_borrow_mut(|c| {
-                    let Some(ctx) = c.as_mut() else { return };
+                let mut capture = false;
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let start_cur = os::util::cursor();
+                CTX.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else { return };
+                    let Some(ctx) = slot.as_mut() else { return };
                     let Some(id) = ctx.find_by_hwnd(hwnd) else { return };
                     let (w, h) = ctx.windows.get(&id).map_or((0.0, 0.0), |w| (w.w as f32, w.h as f32));
                     if let Some(hit) = hit_test(id, w, h, x as f32, y as f32) {
@@ -664,43 +738,47 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         }
                         return;
                     }
-                    let start_cur = os::util::cursor();
-                    let mut wr = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut wr);
                     if let Some(win) = ctx.windows.get_mut(&id) {
                         win.dragging = Some((start_cur, (wr.left, wr.top)));
+                        capture = true;
                     }
-                    SetCapture(hwnd);
                 });
+                if capture {
+                    SetCapture(hwnd);
+                }
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                CTX.with_borrow_mut(|c| {
-                    let Some(ctx) = c.as_mut() else { return };
-                    let Some(id) = ctx.find_by_hwnd(hwnd) else { return };
-                    let was_drag = ctx.windows.get_mut(&id).and_then(|w| w.dragging.take()).is_some();
-                    if was_drag {
-                        let mut wr = RECT::default();
-                        if GetWindowRect(hwnd, &mut wr).is_ok() {
-                            ctx.link.send(Msg::WidgetMoved { id: id.key().into(), x: wr.left, y: wr.top });
+                let mut wr = RECT::default();
+                let has_rect = GetWindowRect(hwnd, &mut wr).is_ok();
+                CTX.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(ctx) = slot.as_mut() {
+                            if let Some(id) = ctx.find_by_hwnd(hwnd) {
+                                let was_drag = ctx.windows.get_mut(&id).and_then(|w| w.dragging.take()).is_some();
+                                if was_drag && has_rect {
+                                    ctx.link.send(Msg::WidgetMoved { id: id.key().into(), x: wr.left, y: wr.top });
+                                }
+                            }
                         }
                     }
                 });
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                CTX.with_borrow(|c| {
-                    if let Some(ctx) = c.as_ref() {
-                        ctx.link.send(Msg::WidgetTogglePin);
+                CTX.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow() {
+                        if let Some(ctx) = slot.as_ref() {
+                            ctx.link.send(Msg::WidgetTogglePin);
+                        }
                     }
                 });
                 return LRESULT(0);
             }
             WM_WINDOWPOSCHANGING => {
-                // Keep unpinned widgets smoothly anchored on the desktop layer.
-                let pin_on_top = CTX.with_borrow(|c| c.as_ref().and_then(|x| x.model.as_ref()).is_some_and(|m| m.pin_on_top));
-                if !pin_on_top {
+                // Lock-free atomic read: never borrows CTX during synchronous Win32 Z-order callbacks!
+                if !PIN_ON_TOP.load(SeqCst) {
                     let wp = &mut *(l.0 as *mut WINDOWPOS);
                     wp.hwndInsertAfter = HWND_BOTTOM;
                 }
@@ -754,16 +832,70 @@ fn run_thread(model_arc: Arc<Mutex<Option<WidgetModel>>>, mgr_slot: Arc<AtomicIs
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        CTX.with_borrow_mut(|c| {
-            if let Some(ctx) = c.as_mut() {
-                for (_, w) in std::mem::take(&mut ctx.windows) {
-                    let _ = DestroyWindow(w.hwnd);
-                }
-            }
+        let hwnds: Vec<HWND> = CTX.with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.as_mut().map(|ctx| std::mem::take(&mut ctx.windows).into_values().map(|w| w.hwnd).collect()))
+                .unwrap_or_default()
         });
         CTX.set(None);
+        for h in hwnds {
+            let _ = DestroyWindow(h);
+        }
         let _ = DestroyWindow(mgr_hwnd);
     }
     mgr_slot.store(0, SeqCst);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_lifecycle_creates_toggles_and_destroys_without_reentrant_panic() {
+        let (link, _rx) = Link::new(0);
+        let mut mgr = DeskWidgetManager::default();
+        let mut model = WidgetModel {
+            pal: Palette::new(true, smooth_core::color::rgb(0x7aa2f7), 0.62),
+            material: Material::LiquidGlass,
+            pin_on_top: false,
+            enabled: [true, true, true, true],
+            positions: BTreeMap::new(),
+            time_str: "15:05".into(),
+            date_str: "Sun, Dec 27".into(),
+            greeting: "Good afternoon".into(),
+            weather: Some("21°".into()),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            lyric: Some("Lyric line".into()),
+            playing: true,
+            has_track: true,
+            cpu: 0.25,
+            mem: 0.48,
+            mem_text: "16 GB / 32 GB".into(),
+            down_text: "1.2 MB/s".into(),
+            up_text: "120 KB/s".into(),
+            ai_items: vec![],
+            muse_label: Some("● Muse".into()),
+        };
+
+        // Enable all 4 widgets (exercises CreateWindowExW + SetWindowPos + ShowWindow + WM_WINDOWPOSCHANGING + WM_PAINT).
+        mgr.sync(model.clone(), &link);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+
+        // Toggle pin_on_top & material while live.
+        model.pin_on_top = true;
+        model.material = Material::CrispPixel;
+        mgr.sync(model.clone(), &link);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Disable all 4 widgets (exercises DestroyWindow).
+        model.enabled = [false, false, false, false];
+        mgr.sync(model, &link);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        mgr.stop();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
