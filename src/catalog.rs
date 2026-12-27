@@ -124,12 +124,8 @@ pub(crate) fn system_entries() -> Vec<Entry> {
         target: Target::ResetLauncherPosition,
     });
     entries.extend(shell_modes::catalog_entries());
-    if arke::arke_exe().is_some() {
-        entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
-    }
-    if integrations::argus_exe().is_some() {
-        entries.push(mode("Processes", "Type ps, ps mem, ps group or ps chrome", "ps "));
-    }
+    entries.push(mode("Arke tabs & selection", "Type arke to jump to open tabs, archives & selection", "arke "));
+    entries.push(mode("Processes", "Type ps, ps mem, ps group or ps chrome", "ps "));
     if integrations::rust_torrent_exe().is_some() {
         entries.push(mode("Torrents", "Type tor or torrent to view and control rustTorrent", "tor "));
     }
@@ -177,6 +173,11 @@ pub(crate) fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
         Target::System(_) | Target::Quit => ("System", IconName::Settings, hsla(0., 0., 0.7, 1.)),
         Target::Mode(prefix) => match *prefix {
             "shell " => ("Shell", IconName::Settings, tint(215.)),
+            "suite " => ("Suite", IconName::Plus, tint(165.)),
+            "note " => ("Notes", IconName::FileText, tint(45.)),
+            "layout " => ("Layout", IconName::LayoutDashboard, tint(250.)),
+            "shelf " => ("Shelf", IconName::Folder, tint(185.)),
+            "chat " => ("AI Chat", IconName::Bot, tint(265.)),
             "vol " => ("Audio", IconName::Bell, tint(200.)),
             "quick " => ("Quick", IconName::PanelLeft, tint(190.)),
             "pick " => ("Color", IconName::Eye, tint(330.)),
@@ -228,6 +229,20 @@ pub(crate) fn kind(e: &Entry) -> (&'static str, IconName, Hsla) {
             }
         }
         Target::ResetLauncherPosition => ("Window", IconName::Maximize, tint(215.)),
+        Target::SuiteApp { installed: true, .. } => ("Installed", IconName::Check, tint(145.)),
+        Target::SuiteApp { installed: false, .. } | Target::SuiteInstallAll | Target::SuitePrompt => {
+            ("Suite", IconName::Plus, tint(165.))
+        }
+        Target::NoteAdd(_) => ("Add Note", IconName::Plus, tint(45.)),
+        Target::NoteLine { text, .. } => {
+            if text.starts_with("- [x] ") || text.starts_with("- [X] ") {
+                ("Done", IconName::Check, tint(145.))
+            } else {
+                ("Note", IconName::FileText, tint(45.))
+            }
+        }
+        Target::LayoutSave(_) => ("Save", IconName::Plus, tint(250.)),
+        Target::LayoutApply { .. } => ("Layout", IconName::LayoutDashboard, tint(250.)),
     }
 }
 
@@ -240,8 +255,10 @@ pub(crate) fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(Sh
     let Some(top) = rows.next() else { return Vec::new() };
     let rest: Vec<Entry> = rows.collect();
     let mut out: Vec<(SharedString, Vec<Entry>)> = vec![("Top hit".into(), vec![top])];
-    const ORDER: [(&str, &str); 24] = [
+    const ORDER: [(&str, &str); 28] = [
         ("Update", "Update"),
+        ("Suite", "Rust Suite"),
+        ("Installed", "Rust Suite"),
         ("Ask", "Ask"),
         ("Copy", "Calculator"),
         ("Application", "Applications"),
@@ -251,6 +268,8 @@ pub(crate) fn sections(shown: Vec<Entry>, mode: Option<&'static str>) -> Vec<(Sh
         ("Shell", "Shell"),
         ("ON", "Shell"),
         ("OFF", "Shell"),
+        ("Layout", "Layouts"),
+        ("Note", "Scratchpad"),
         ("LLM", "Commands"),
         ("Arke", "Commands"),
         ("System", "Commands"),

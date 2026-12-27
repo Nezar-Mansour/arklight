@@ -461,6 +461,7 @@ impl App {
                     Button::Middle => match spot.act {
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        Act::AiChatPick(provider) => self.act(Act::AiChatStart { provider, resume: false }, at),
                         _ => {}
                     },
                 }
@@ -642,6 +643,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Widget(Island::AiChat) => Some(Field::AiPrompt),
             _ => None,
         }
     }
@@ -782,7 +784,7 @@ impl App {
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
                 } else if let Some(What::Welcome(n)) = self.panel() {
-                    let next = if *n < 2 { Act::Open(What::Welcome(n + 1)) } else { Act::Close };
+                    let next = if *n < 3 { Act::Open(What::Welcome(n + 1)) } else { Act::Close };
                     self.act(next, self.keyboard());
                 }
                 return;
@@ -980,14 +982,14 @@ impl App {
                 if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
                     self.close(true)
                 } else if self.st.cfg.modules.start_uses_arklight && self.has_launcher() {
-                    self.trigger_launcher();
+                    self.trigger_launcher(None);
                 } else {
                     toggle(self, What::Start)
                 }
             }
             Key::Search => {
                 if self.st.cfg.modules.start_uses_arklight && self.has_launcher() {
-                    self.trigger_launcher();
+                    self.trigger_launcher(None);
                 } else {
                     toggle(self, What::Start)
                 }
@@ -1036,6 +1038,10 @@ impl App {
                 }
             }
             Key::Snip => self.start_snip(0),
+            Key::Ocr => self.start_ocr(0),
+            Key::DropShelf => toggle(self, What::Shelf),
+            Key::Scratchpad => self.trigger_launcher(Some("note ")),
+            Key::StayOnTop => self.toggle_stay_on_top(),
         }
     }
     fn choose(&mut self, by: isize) {
@@ -1145,10 +1151,16 @@ impl App {
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].point(x, y);
                 let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
+                if on_pill && self.shown.panel.is_none() {
+                    if self.st.cfg.modules.drop_shelf {
+                        if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
+                            self.open_soft(What::Shelf, m, r);
+                        }
+                    } else if self.st.cfg.home.stash {
+                        (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
+                        if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
+                            self.open_soft(What::Home, m, r);
+                        }
                     }
                 }
                 self.cancel(Tick::Unhover);
@@ -1158,12 +1170,28 @@ impl App {
     }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
+        let to_shelf = self.panel() == Some(&What::Shelf) || self.st.cfg.modules.drop_shelf;
         if !files.is_empty() {
+            if to_shelf {
+                self.st.shelf.add_files(files.clone());
+            }
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+            if to_shelf {
+                self.st.shelf.add_text(t.clone());
+            }
             self.keep(StashKind::Text(t));
         }
-        self.after(Tick::Unhover, 1200);
+        if to_shelf {
+            self.soft = false;
+            self.cancel(Tick::Unhover);
+            self.dirty |= topic::LISTS | topic::VIEW;
+            if self.panel() != Some(&What::Shelf) {
+                self.open(What::Shelf, Some(self.here()), None);
+            }
+        } else {
+            self.after(Tick::Unhover, 1200);
+        }
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {

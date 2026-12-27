@@ -221,8 +221,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
-    /// Callback into Arklight's GPUI launcher when Start / Win key triggers it.
-    on_launcher: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Callback into Arklight's GPUI launcher when Start / Win key triggers it (with optional mode prefix like `"note "`).
+    on_launcher: Option<crate::LauncherCallback>,
     /// Shared read-only snapshot mirrored for Arklight's GPUI modes.
     bridge_snap: Option<Arc<RwLock<crate::bridge::ShellSnapshot>>>,
     quit: bool,
@@ -235,7 +235,7 @@ pub fn file(name: &str) -> PathBuf {
 impl App {
     pub fn new(
         run: Run,
-        on_launcher: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_launcher: Option<crate::LauncherCallback>,
         bridge: Option<&Arc<crate::bridge::ShellBridge>>,
     ) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
@@ -361,16 +361,98 @@ impl App {
         self.on_launcher.is_some()
     }
 
-    pub fn trigger_launcher(&mut self) {
+    pub fn trigger_launcher(&mut self, prefix: Option<&str>) {
         self.close(false);
         if let Some(cb) = &self.on_launcher {
-            cb();
+            cb(prefix);
         }
     }
 
     pub fn start_snip(&mut self, delay_ms: u64) {
         self.close(false);
-        crate::snip::open(self.st.pal, self.link.clone(), delay_ms);
+        crate::snip::open(self.st.pal, self.link.clone(), delay_ms, crate::snip::SnipMode::Normal);
+    }
+
+    pub fn start_ocr(&mut self, delay_ms: u64) {
+        self.close(false);
+        crate::snip::open(self.st.pal, self.link.clone(), delay_ms, crate::snip::SnipMode::Ocr);
+    }
+
+    /// Pin or unpin the active desktop window always-on-top (`Win+Ctrl+T`).
+    pub fn toggle_stay_on_top(&mut self) {
+        let target = self.in_use().unwrap_or_else(wins::foreground);
+        if target == 0 || wins::pid(util::hwnd(target)) == std::process::id() {
+            self.say("Stay on top", "Focus a window first");
+            return;
+        }
+        let title = {
+            let raw = wins::title(target);
+            if raw.trim().is_empty() {
+                self.st.owner.get(&target).map(|id| self.st.app_name(id)).unwrap_or_else(|| "Window".into())
+            } else {
+                raw
+            }
+        };
+        match wins::toggle_topmost(target) {
+            Some(true) => self.say("Pinned always on top", &title),
+            Some(false) => self.say("Unpinned from top", &title),
+            None => self.say("Could not pin window", "Elevated or system windows cannot be pinned"),
+        }
+    }
+
+    /// Launch an interactive AI CLI chat window for Antigravity (AGY), Claude Code, or Codex off the UI thread.
+    pub fn start_ai_chat(&mut self, provider: os::ai_chat::AiProvider, prompt: Option<String>, resume: bool) {
+        wins::let_forward();
+        self.say(
+            provider.name(),
+            if resume {
+                "Continuing last chat…"
+            } else if prompt.is_some() {
+                "Starting chat with prompt…"
+            } else {
+                "Opening new CLI chat…"
+            },
+        );
+        let link = self.link.clone();
+        util::thread("ai-chat", move || {
+            let cwd = util::arke_api_raw(r#"{"v":1,"cmd":"state","selection":false}"#)
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| {
+                    for w in v["windows"].as_array()? {
+                        if w["active"].as_bool() != Some(true) {
+                            continue;
+                        }
+                        for t in w["tabs"].as_array()? {
+                            if t["active"].as_bool() != Some(true) {
+                                continue;
+                            }
+                            for p in t["panes"].as_array()? {
+                                if p["active"].as_bool() == Some(true) && p["location"]["kind"].as_str() == Some("folder") {
+                                    if let Some(path) = p["location"]["path"].as_str() {
+                                        let pb = PathBuf::from(path);
+                                        if pb.is_dir() {
+                                            return Some(pb);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+            if let Err(e) = os::ai_chat::launch_cli(provider, prompt.as_deref(), resume, cwd.as_deref()) {
+                link.send(Msg::NotStarted(provider.name().into(), e));
+            }
+        });
+    }
+
+    /// Bring up or launch the desktop app for Antigravity, Claude, or Codex.
+    pub fn open_ai_app(&mut self, provider: os::ai_chat::AiProvider) {
+        if let Some(app_id) = crate::views::bar::provider_app_id(&self.st, provider) {
+            self.act(Act::App(app_id), self.keyboard());
+        } else {
+            self.say(provider.name(), "Desktop app not found in Start menu");
+        }
     }
 
     // Time.
@@ -518,14 +600,15 @@ impl App {
         } else if !stats {
             self.cancel(Tick::Stats);
         }
-        // The second hand: a running timer, or a song that is being looked at.
+        // The second hand: a running timer, a song in Home, or live synced lyrics in the Media Pill.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+        let live_lyrics = self.st.cfg.modules.live_lyrics && self.st.lyrics.is_some() && bar && self.st.cfg.bar.order.contains(&Island::Media);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
+        } else if (home || live_lyrics) && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -562,7 +645,9 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                let media_tick = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home)
+                    || (self.st.cfg.modules.live_lyrics && self.st.lyrics.is_some());
+                self.dirty |= topic::TIMER | if media_tick { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
                 let top = match self.shown.panel.as_ref().map(|p| &p.what) {
@@ -937,7 +1022,22 @@ impl App {
                     }
                     None => st.cover = None,
                 }
+                let next_key = t
+                    .as_ref()
+                    .map(|tr| format!("{}|{}", tr.title.trim(), tr.artist.trim()))
+                    .unwrap_or_default();
+                let mut fetch = None;
+                if next_key != st.lyrics_key {
+                    st.lyrics_key = next_key.clone();
+                    st.lyrics = None;
+                    if let Some(tr) = t.as_ref().filter(|tr| st.cfg.modules.live_lyrics && !tr.title.trim().is_empty()) {
+                        fetch = Some((next_key, tr.title.clone(), tr.artist.clone(), tr.duration));
+                    }
+                }
                 st.track = t;
+                if let Some((key, title, artist, duration)) = fetch {
+                    jobs::lyrics(&self.link, key, title, artist, duration);
+                }
                 self.dirty |= topic::MEDIA;
             }
             Msg::Levels(v) => {
@@ -1163,6 +1263,34 @@ impl App {
                     self.say("Screenshot copied", &name);
                 }
             }
+            Msg::OcrDone(res) => match res {
+                Ok(text) => {
+                    let lines = text.lines().filter(|l| !l.trim().is_empty()).count().max(1);
+                    let preview: String = text.lines().next().unwrap_or("").chars().take(64).collect();
+                    let title = if lines == 1 { "OCR copied (1 line)".into() } else { format!("OCR copied ({lines} lines)") };
+                    self.say(&title, &preview);
+                }
+                Err(e) => self.say("OCR could not extract text", &e),
+            },
+            Msg::Downloaded(path) => self.offer_download(path),
+            Msg::Lyrics(key, synced) => {
+                if st.lyrics_key == key {
+                    st.lyrics = synced;
+                    self.dirty |= topic::MEDIA;
+                }
+            }
+            Msg::SuiteStatus(list) => {
+                st.suite = list;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::SuiteInstalled(id, res) => {
+                st.suite_busy.remove(&id);
+                match res {
+                    Ok(msg) => self.say("Rust Suite", &msg),
+                    Err(e) => self.say("Suite install failed", &e),
+                }
+                self.dirty |= topic::VIEW;
+            }
             Msg::Muse(m) => {
                 if st.muse != m {
                     st.muse = m;
@@ -1304,6 +1432,11 @@ impl App {
         let clips = on && g.clips_key && m.rich_clipboard && self.st.cfg.feeds.clipboard;
         let snip = on && m.screenshot_flyin;
         let snip_capture = on && m.replace_printscreen;
+        let ocr_capture = on && (m.replace_printscreen || g.win_key);
+        let drop_shelf = on && m.drop_shelf;
+        let scratchpad = on && g.win_key && self.has_launcher();
+        let stay_on_top = on && g.win_key;
+        let downloads_flyin = m.downloads_flyin;
         let replace = m.replace_taskbar;
         keys::WIN_TAP.store(win_tap, Relaxed);
         keys::BAR_APPS.store(bar_apps, Relaxed);
@@ -1313,10 +1446,19 @@ impl App {
         keys::CLIPS.store(clips, Relaxed);
         keys::SNIP_WATCH.store(snip, Relaxed);
         keys::SNIP_CAPTURE.store(snip_capture, Relaxed);
-        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip || snip_capture) {
+        keys::OCR_CAPTURE.store(ocr_capture, Relaxed);
+        keys::DROP_SHELF.store(drop_shelf, Relaxed);
+        keys::SCRATCHPAD.store(scratchpad, Relaxed);
+        keys::STAY_ON_TOP.store(stay_on_top, Relaxed);
+        if on && !self.game && (win_tap || bar_apps || quick || alt_tab || volume || clips || snip || snip_capture || ocr_capture || drop_shelf || scratchpad || stay_on_top) {
             keys::start(self.link.post(Msg::Key));
         } else {
             self.release_keys();
+        }
+        if downloads_flyin && !self.run.hands_off {
+            os::downloads::watch(self.link.post(Msg::Downloaded));
+        } else {
+            os::downloads::stop();
         }
         if on && replace {
             crate::guard::start();
@@ -1696,6 +1838,14 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::AiChat) => {
+                for (i, p) in os::ai_chat::AiProvider::ALL.into_iter().enumerate() {
+                    self.st.ai_cli[i] = os::ai_chat::find_cli(p)
+                        .and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()));
+                }
+                self.st.drafts.entry(Field::AiPrompt).or_default();
+                self.set_field(Some(Field::AiPrompt));
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
@@ -1704,13 +1854,19 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                if *page == Page::Suite || self.st.suite.is_empty() {
+                    jobs::suite_status(&self.link);
+                }
+            }
+            What::Welcome(_) => {
+                jobs::suite_status(&self.link);
             }
             _ => {}
         }
@@ -2048,6 +2204,15 @@ impl App {
         if was.modules.muse_url != now.modules.muse_url {
             let _ = self.to.muse.send(os::muse::Cmd::SetUrl(now.modules.muse_url.clone()));
         }
+        if was.modules.live_lyrics != now.modules.live_lyrics {
+            if !now.modules.live_lyrics {
+                self.st.lyrics = None;
+            } else if let Some(tr) = self.st.track.as_ref().filter(|tr| !tr.title.trim().is_empty()) {
+                let key = format!("{}|{}", tr.title.trim(), tr.artist.trim());
+                self.st.lyrics_key = key.clone();
+                jobs::lyrics(&self.link, key, tr.title.clone(), tr.artist.clone(), tr.duration);
+            }
+        }
         if !now.alerts.shots || !now.feeds.clipboard || !now.modules.screenshot_flyin {
             self.drop_shot();
         }
@@ -2123,6 +2288,7 @@ impl App {
         wins::stop_watch();
         os::privacy::stop_watch();
         os::apps::stop_watch();
+        os::downloads::stop();
         let _ = self.to.audio.send(audio::Cmd::Stop);
         let _ = self.to.media.send(media::Cmd::Stop);
         let _ = self.to.net.send(net::Cmd::Stop);
@@ -2150,6 +2316,7 @@ impl App {
         w.modules = st.cfg.modules.clone();
         w.auto_hide_bar = st.cfg.bar.hide == Hide::Always;
         w.media_island = st.cfg.bar.order.contains(&Island::Media);
+        w.ai_chat_island = st.cfg.bar.order.contains(&Island::AiChat);
         w.win_key = st.cfg.general.win_key;
         w.media_keys = st.cfg.general.media_keys;
         w.do_not_disturb = st.cfg.alerts.do_not_disturb;
@@ -2174,6 +2341,14 @@ impl App {
             can_seek: t.can_seek,
             sources: t.sources,
         });
+        w.lyrics_line = if st.cfg.modules.live_lyrics {
+            st.track
+                .as_ref()
+                .and_then(|t| st.lyrics.as_ref()?.current(t.now()).map(str::to_string))
+        } else {
+            None
+        };
+        w.shelf_count = st.shelf.len();
         w.timer = st.timer.as_ref().map(|t| crate::bridge::TimerSnapshot {
             total: t.total,
             left_secs: t.left().as_secs(),
@@ -2216,10 +2391,13 @@ impl App {
                     PanelTarget::QuickBluetooth => What::Quick(Quick::Bluetooth),
                     PanelTarget::QuickPower => What::Quick(Quick::Power),
                     PanelTarget::Clips => What::Clips,
+                    PanelTarget::Shelf => What::Shelf,
                     PanelTarget::Settings => What::Settings(Page::General),
                     PanelTarget::SettingsModules => What::Settings(Page::Modules),
+                    PanelTarget::SettingsSuite => What::Settings(Page::Suite),
                     PanelTarget::SettingsAi => What::Settings(Page::Ai),
                     PanelTarget::AiLimits => What::Widget(Island::Ai),
+                    PanelTarget::AiChat => What::Widget(Island::AiChat),
                     PanelTarget::Weather => What::Weather,
                     PanelTarget::Wallpaper => What::Widget(Island::Wallpaper),
                     PanelTarget::ScreenTime => What::Widget(Island::ScreenTime),
@@ -2233,6 +2411,24 @@ impl App {
             ShellCmd::ClosePanels => self.close(false),
             ShellCmd::StartColorPicker => self.act(Act::ColorPicker, kb),
             ShellCmd::StartSnip => self.start_snip(120),
+            ShellCmd::StartOcr => self.start_ocr(120),
+            ShellCmd::ToggleDropShelf => self.act(Act::Toggle(What::Shelf), kb),
+            ShellCmd::ToggleStayOnTop => self.toggle_stay_on_top(),
+            ShellCmd::InstallCompanion(id) => self.act(Act::InstallCompanion(id), kb),
+            ShellCmd::ShelfAddFiles(paths) => {
+                let added = self.st.shelf.add_files(paths);
+                if added > 0 {
+                    self.open(What::Shelf, Some(self.here()), None);
+                    self.dirty |= topic::LISTS | topic::VIEW;
+                }
+            }
+            ShellCmd::ShelfClear => self.act(Act::ShelfClear, kb),
+            ShellCmd::StartAiChat { provider, prompt, resume } => {
+                if let Some(p) = os::ai_chat::AiProvider::from_id(&provider) {
+                    self.close(false);
+                    self.start_ai_chat(p, prompt, resume);
+                }
+            }
             ShellCmd::SetVolume(v) => {
                 self.slide_to(&Slide::Volume, v.clamp(0.0, 1.0));
             }
@@ -2327,7 +2523,7 @@ impl App {
 /// Start the interface and stay in it until the end.
 pub fn start(
     run: Run,
-    on_launcher: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_launcher: Option<crate::LauncherCallback>,
     bridge: Option<Arc<crate::bridge::ShellBridge>>,
 ) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };

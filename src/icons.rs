@@ -110,6 +110,7 @@ pub(crate) fn icon_key(target: &Target) -> Option<String> {
             smooth_shell::StashKind::Files(files) => files.first().cloned(),
             _ => None,
         },
+        Target::SuiteApp { exe: Some(p), .. } => Some(p.display().to_string()),
         _ => None,
     }
 }

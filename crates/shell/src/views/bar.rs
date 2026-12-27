@@ -138,7 +138,14 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
             Pill::Muse => (st.muse.short_label(), Act::Toggle(What::Widget(Island::Ai))),
-            Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
+            Pill::Shot => {
+                let lbl = if st.shot.is_some_and(|s| s.is_download) {
+                    "Downloaded".into()
+                } else {
+                    tr("Screenshot").into()
+                };
+                (lbl, Act::Open(What::Shot))
+            }
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
@@ -151,7 +158,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
-        Island::Status | Island::Apps | Island::Media => None,
+        Island::Status | Island::Apps | Island::Media | Island::AiChat => None,
     }
 }
 
@@ -252,6 +259,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     match i {
         Island::Pill => return pill(f, st),
         Island::Media => return media_pill(f, st),
+        Island::AiChat => return ai_chat_pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Status => {
             f.gap(6.0);
@@ -496,6 +504,91 @@ fn ai_ring_color(c: &Palette, id: &str, used_frac: f32, outer: bool) -> Color {
     }
 }
 
+/// Match an AI Chat provider (`Antigravity`, `Claude`, `Codex`) to its installed Start menu app id.
+pub fn provider_app_id(st: &State, provider: smooth_platform::ai_chat::AiProvider) -> Option<String> {
+    use smooth_platform::ai_chat::AiProvider;
+    let find = |pred: &dyn Fn(&smooth_platform::apps::App) -> bool| st.apps.iter().find(|a| pred(a)).map(|a| a.id.clone());
+    match provider {
+        AiProvider::Antigravity => find(&|a| a.name.eq_ignore_ascii_case("antigravity") || a.id.to_ascii_lowercase().contains("antigravity")),
+        AiProvider::Claude => find(&|a| a.name.eq_ignore_ascii_case("claude") || a.id.to_ascii_lowercase().contains("claude")),
+        AiProvider::Codex => find(&|a| a.id.to_ascii_lowercase().contains("codex") || a.name.eq_ignore_ascii_case("codex") || a.name.eq_ignore_ascii_case("chatgpt")),
+    }
+}
+
+/// Brand accent color for each AI Chat provider.
+pub fn provider_color(provider: smooth_platform::ai_chat::AiProvider) -> Color {
+    use smooth_platform::ai_chat::AiProvider;
+    match provider {
+        AiProvider::Antigravity => smooth_core::color::rgb(0x60a5fa),
+        AiProvider::Claude => smooth_core::color::rgb(0xe07b53),
+        AiProvider::Codex => smooth_core::color::rgb(0x34d399),
+    }
+}
+
+/// Draw crisp vector fallback brand emblem for an AI Chat provider.
+pub fn draw_provider_mark(ui: &mut Ui, cx: f32, cy: f32, provider: smooth_platform::ai_chat::AiProvider) {
+    use smooth_platform::ai_chat::AiProvider;
+    match provider {
+        AiProvider::Claude => {
+            let col = smooth_core::color::rgb(0xe07b53);
+            let r = 5.4;
+            for k in 0..4 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, cs) = a.sin_cos();
+                ui.p.line((cx - r * cs, cy - r * s), (cx + r * cs, cy + r * s), 1.45, col);
+            }
+            ui.p.circle(cx, cy, 1.8, col);
+        }
+        AiProvider::Antigravity => {
+            let col = smooth_core::color::rgb(0x60a5fa);
+            ui.p.line((cx - 4.4, cy + 4.4), (cx, cy - 4.8), 1.7, col);
+            ui.p.line((cx, cy - 4.8), (cx + 4.4, cy + 4.4), 1.7, col);
+            ui.p.line((cx - 2.3, cy + 1.2), (cx + 2.3, cy + 1.2), 1.4, smooth_core::color::rgb(0xa78bfa));
+        }
+        AiProvider::Codex => {
+            let col = smooth_core::color::rgb(0x34d399);
+            let r = 4.8;
+            for k in 0..3 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_3;
+                let (s, cs) = a.sin_cos();
+                ui.p.line((cx - r * cs, cy - r * s), (cx + r * cs, cy + r * s), 1.45, col);
+            }
+            ui.p.circle(cx, cy, 2.0, ui.c.solid);
+            ui.p.ring(cx, cy, 2.2, 1.2, 1.0, col, col);
+        }
+    }
+}
+
+/// Optional bar pill with 1-click chat buttons for Antigravity (AGY), Claude Code, and Codex.
+fn ai_chat_pill(f: &mut Flow, st: &State) {
+    use smooth_platform::ai_chat::AiProvider;
+    f.gap(6.0);
+    for (idx, provider) in AiProvider::ALL.into_iter().enumerate() {
+        if idx > 0 {
+            f.gap(4.0);
+        }
+        f.add(30.0, |ui, r| {
+            let btn = r.center(28.0, 28.0);
+            let col = provider_color(provider);
+            ui.p.circle(btn.cx(), btn.cy(), 13.0, col.alpha(0.14));
+            ui.p.ring(btn.cx(), btn.cy(), 13.0, 1.3, 1.0, col.alpha(0.45), col.alpha(0.45));
+            if let Some(app_id) = provider_app_id(st, provider) {
+                if let Some(bmp) = ui.st.icon(&app_id) {
+                    ui.p.image(&bmp, btn.center(17.0, 17.0), 8.5, 1.0);
+                } else {
+                    draw_provider_mark(ui, btn.cx(), btn.cy(), provider);
+                }
+            } else {
+                draw_provider_mark(ui, btn.cx(), btn.cy(), provider);
+            }
+            let s = ui.spot(btn, &format!("Chat with {}", provider.name()), 14.0, Act::AiChatPick(provider));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(format!("Chat with {} · Middle-click instant CLI", provider.name()));
+        });
+    }
+    f.gap(6.0);
+}
+
 /// Draw crisp vector fallback brand emblem inside the center of a dual-ring AI medallion.
 fn draw_ai_fallback_mark(ui: &mut Ui, cx: f32, cy: f32, p: &smooth_core::usage::Plan) {
     let id = p.id.to_ascii_lowercase();
@@ -587,14 +680,23 @@ fn media_pill(f: &mut Flow, st: &State) {
             }
         });
         f.gap(8.0);
-        let tw = f.sh.measure(&t.title, 12.5, 600, None).0.max(f.sh.measure(&t.artist, 10.5, 400, None).0).ceil() + 2.0;
-        let shown = tw.clamp(48.0, 132.0);
+        let live_lyric = if st.cfg.modules.live_lyrics && t.playing {
+            st.lyrics.as_ref().and_then(|l| l.current(t.now()))
+        } else {
+            None
+        };
+        let sub_text = live_lyric.map(|l| format!("♪ {l}"));
+        let sub_ref = sub_text.as_deref().unwrap_or(&t.artist);
+        let max_w = if live_lyric.is_some() { 184.0 } else { 132.0 };
+        let tw = f.sh.measure(&t.title, 12.5, 600, None).0.max(f.sh.measure(sub_ref, 10.5, 400, None).0).ceil() + 2.0;
+        let shown = tw.clamp(48.0, max_w);
         f.add(shown, |ui, r| {
-            if t.artist.is_empty() {
+            if sub_ref.is_empty() {
                 ui.text(&t.title, r, 12.5, 600, c.text);
             } else {
+                let sub_col = if live_lyric.is_some() { tint.mix(c.text, 0.35) } else { c.dim };
                 ui.text(&t.title, rect(r.x, 4.0, r.w, 17.0), 12.5, 600, c.text);
-                ui.text(&t.artist, rect(r.x, 20.0, r.w, 15.0), 10.5, 400, c.dim);
+                ui.text(sub_ref, rect(r.x, 20.0, r.w, 15.0), 10.5, if live_lyric.is_some() { 500 } else { 400 }, sub_col);
             }
         });
         let info_r = rect(from, 3.0, f.x - from, f.h - 6.0);
@@ -745,10 +847,13 @@ pub fn music_color(st: &State) -> Color {
     st.cover.as_ref().and_then(|c| c.2).filter(|_| st.cfg.look.album_colour).unwrap_or(st.pal.accent)
 }
 
-/// Where the picture of a screenshot sits in the pill.
+/// Where the picture or download icon sits in the pill.
 pub fn shot_place(st: &State) -> Option<Rect> {
-    let p = st.stash.get(st.shot?.id)?.picture?;
-    let w = (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round();
+    let item = st.stash.get(st.shot?.id)?;
+    let w = match item.picture {
+        Some(p) => (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round(),
+        None => SHOT_H,
+    };
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
@@ -898,20 +1003,37 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(SHOT_GAP);
             f.add(place.w, |ui, r| {
                 let r = r.center(place.w, place.h);
-                match item.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
-                    Some(b) if !shot.away => {
-                        ui.p.image(&b, r, SHOT_ROUND, 1.0);
-                        ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
+                if shot.is_download {
+                    ui.p.fill(r, SHOT_ROUND, c.track);
+                    if let smooth_core::stash::StashKind::Files(files) = &item.kind {
+                        if let Some(first) = files.first() {
+                            ui.picture(&IconRef::File(first.clone()), r.center(24.0, 24.0));
+                        } else {
+                            ui.p.icon(g::DOWNLOAD, r, 16.0, c.accent);
+                        }
+                    } else {
+                        ui.p.icon(g::DOWNLOAD, r, 16.0, c.accent);
                     }
-                    // Its place, until it is there.
-                    _ => ui.p.fill(r, SHOT_ROUND, c.track),
+                } else {
+                    match item.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
+                        Some(b) if !shot.away => {
+                            ui.p.image(&b, r, SHOT_ROUND, 1.0);
+                            ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
+                        }
+                        // Its place, until it is there.
+                        _ => ui.p.fill(r, SHOT_ROUND, c.track),
+                    }
                 }
             });
             f.gap(11.0);
-            let (title, sub) = (tr("Screenshot"), tr("Drag it anywhere"));
-            let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
+            let (title, sub): (String, &str) = if shot.is_download {
+                (super::clips::title(item), "Downloaded · Drag anywhere")
+            } else {
+                (tr("Screenshot").into(), tr("Drag it anywhere"))
+            };
+            let w = f.sh.measure(&title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).clamp(90.0, 210.0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
             });
             f.gap(20.0);

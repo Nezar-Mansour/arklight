@@ -383,9 +383,70 @@ impl App {
         }
         let away = !self.motion.flight().is_zero();
         let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64) + self.motion.flight();
-        self.st.shot = Some(Shot { id, until, away });
+        self.st.shot = Some(Shot { id, until, away, is_download: false });
         self.flight = away.then(|| Flight { picture: b, at: self.pointer(), width: 230.0, fresh: true });
         self.dirty |= topic::PILL | topic::NOTES;
+    }
+
+    /// Fly a newly finished `%USERPROFILE%\Downloads` file straight into the Dynamic Island Pill & Stash.
+    pub fn offer_download(&mut self, path: String) {
+        if !self.st.cfg.modules.downloads_flyin || self.game {
+            return;
+        }
+        if !std::path::Path::new(&path).is_file() {
+            return;
+        }
+        self.keep_as(StashKind::Files(vec![path]), None);
+        let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
+        self.stop_flight();
+        if self.panel() == Some(&What::Shot) {
+            self.close(false);
+        }
+        let until = Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds.max(6) as u64);
+        self.st.shot = Some(Shot { id, until, away: false, is_download: true });
+        self.dirty |= topic::PILL | topic::NOTES | topic::LISTS;
+    }
+
+    /// Copy every item currently staged on the Drop Shelf to the Windows clipboard.
+    pub fn copy_shelf(&mut self) {
+        let Some(load) = self.st.shelf.load() else { return };
+        let n = self.st.shelf.len();
+        let ok = if self.run.hands_off {
+            true
+        } else {
+            match load {
+                Load::Files(paths) => {
+                    if paths.len() == 1 && smooth_core::stash::is_picture(&paths[0]) {
+                        std::fs::read(&paths[0])
+                            .ok()
+                            .is_some_and(|b| clipboard::write(self.link_host(), &clipboard::Clip::Png(b)))
+                    } else {
+                        clipboard::write(self.link_host(), &clipboard::Clip::Files(paths))
+                    }
+                }
+                Load::Text(t) => clipboard::write(self.link_host(), &clipboard::Clip::Text(t)),
+            }
+        };
+        if ok {
+            self.say("Copied from Drop Shelf", &if n == 1 { "1 item".into() } else { format!("{n} items") });
+        }
+    }
+
+    /// Package all files on the Drop Shelf into a ZIP archive in `%USERPROFILE%\Downloads`.
+    pub fn zip_shelf(&mut self) {
+        match self.st.shelf.zip_to_downloads() {
+            Ok(dest) => {
+                let path_str = dest.to_string_lossy().into_owned();
+                let name = dest.file_name().map_or_else(|| "bundle.zip".into(), |n| n.to_string_lossy().into_owned());
+                self.say("Zipped Drop Shelf", &name);
+                if self.st.cfg.modules.downloads_flyin {
+                    self.offer_download(path_str);
+                } else {
+                    util::thread("reveal-zip", move || util::reveal(&path_str));
+                }
+            }
+            Err(e) => self.say("Could not zip Drop Shelf", &e),
+        }
     }
     /// The pill knows where the picture goes, so off it flies.
     pub fn take_off(&mut self) {
@@ -452,6 +513,52 @@ impl App {
     // Dragging it into another program.
 
     pub fn take_out(&mut self, id: u64, scale: f32) {
+        if id == crate::shelf::TAKE_SHELF_ALL {
+            let Some(load) = self.st.shelf.load() else { return };
+            let n = self.st.shelf.len();
+            let label = if n == 1 {
+                self.st.shelf.items[0].label.clone()
+            } else {
+                format!("Drop Shelf · {n} items")
+            };
+            let w = (self.gfx.shared.measure(&label, 13.0, 600, None).0 + 54.0).clamp(120.0, 290.0);
+            let h = 44.0;
+            let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+            let (st, monitor) = (&self.st, self.st.monitor);
+            let drawn = self.gfx.offscreen(pw, ph, scale, |p| {
+                let a = p.area();
+                let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+                let c = ui.c;
+                ui.p.fill(a, 14.0, if c.dark { smooth_core::color::rgb(0x22242c) } else { smooth_core::color::rgb(0xf6f6f8) });
+                ui.p.stroke(a, 14.0, 1.4, c.accent);
+                let mut r = a.inset(8.0, 7.0);
+                let badge = r.cut_left(28.0).center(26.0, 26.0);
+                ui.p.fill(badge, 13.0, c.accent);
+                ui.center(&n.to_string(), badge, 12.0, 700, c.on_accent);
+                r.cut_left(9.0);
+                ui.text(&label, r, 13.0, 600, c.text);
+                ui.out = Default::default();
+            });
+            let Ok(bgra) = drawn else { return };
+            win::capture(None);
+            self.close(true);
+            self.taking = Some(Taking {
+                id,
+                look: Bitmap::new(pw, ph, bgra),
+                size: (w, h),
+                face: None,
+                at: self.pointer(),
+                when: Instant::now(),
+                speed: 0.0,
+                lean: 0.0,
+            });
+            self.aside();
+            self.hang();
+            if self.run.hands_off || !take::start(&self.link, load) {
+                self.taken(false);
+            }
+            return;
+        }
         let Some(item) = self.st.stash.get(id).cloned() else { return };
         let batch_n = if self.st.clip_picked.contains(&id) && self.st.clip_picked.len() > 1 {
             self.st.clip_picked.len()

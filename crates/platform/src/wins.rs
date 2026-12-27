@@ -191,6 +191,65 @@ pub fn running_since(pid: u32) -> Option<SystemTime> {
 pub fn on_top(h: isize) -> bool {
     WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_TOPMOST)
 }
+/// Toggle `WS_EX_TOPMOST` on a window. Returns `Some(true)` if now pinned on top, `Some(false)`
+/// if unpinned, or `None` if Windows refused (invalid handle or elevated target).
+pub fn toggle_topmost(h: isize) -> Option<bool> {
+    if h == 0 || !exists(h) {
+        return None;
+    }
+    let next = !on_top(h);
+    let insert = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        SetWindowPos(hwnd(h), Some(insert), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).ok()?;
+    }
+    Some(next)
+}
+/// Current screen rectangle `(x, y, w, h, maximized)` of a window for saving named window layouts.
+pub fn bounds(h: isize) -> Option<(i32, i32, i32, i32, bool)> {
+    if h == 0 || !exists(h) {
+        return None;
+    }
+    unsafe {
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() {
+            return None;
+        }
+        let maximized = IsZoomed(w).as_bool();
+        let mut r = RECT::default();
+        if maximized {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(w, &mut p).ok()?;
+            r = p.rcNormalPosition;
+        } else {
+            GetWindowRect(w, &mut r).ok()?;
+        }
+        let width = r.right - r.left;
+        let height = r.bottom - r.top;
+        (width > 20 && height > 20).then_some((r.left, r.top, width, height, maximized))
+    }
+}
+/// Move and resize a window to saved layout bounds. Returns `false` if Windows refuses (e.g. elevated).
+pub fn restore_bounds(h: isize, x: i32, y: i32, width: i32, height: i32, maximized: bool) -> bool {
+    if h == 0 || !exists(h) || width <= 20 || height <= 20 {
+        return false;
+    }
+    unsafe {
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
+            let _ = ShowWindowAsync(w, SW_RESTORE);
+        }
+        // Set twice so cross-DPI monitor hops settle at the saved size.
+        for _ in 0..2 {
+            if SetWindowPos(w, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_err() {
+                return false;
+            }
+        }
+        if maximized {
+            let _ = ShowWindowAsync(w, SW_MAXIMIZE);
+        }
+        true
+    }
+}
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }

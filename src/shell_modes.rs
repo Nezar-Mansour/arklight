@@ -42,6 +42,18 @@ pub fn otp_query(lower: &str) -> Option<&str> {
 pub fn media_query(lower: &str) -> Option<&str> {
     strip_word(lower, &["media", "now", "music", "playing"])
 }
+pub fn suite_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["suite", "bundle", "companions", "rust-suite"])
+}
+pub fn shelf_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["shelf", "dropshelf", "drop"])
+}
+pub fn ocr_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["ocr"])
+}
+pub fn chat_query(lower: &str) -> Option<&str> {
+    strip_word(lower, &["chat", "aichat"])
+}
 
 pub fn is_shell_mode(lower: &str) -> bool {
     shell_query(lower).is_some()
@@ -53,6 +65,10 @@ pub fn is_shell_mode(lower: &str) -> bool {
         || todo_query(lower).is_some()
         || otp_query(lower).is_some()
         || media_query(lower).is_some()
+        || suite_query(lower).is_some()
+        || shelf_query(lower).is_some()
+        || ocr_query(lower).is_some()
+        || chat_query(lower).is_some()
 }
 
 /// Top-level catalog entries exposing Smooth shell controls & visual panels in default search.
@@ -77,6 +93,11 @@ pub fn catalog_entries() -> Vec<Entry> {
         },
     };
     vec![
+        mode("Rust Companion Suite (Arke, Argus, FrameRust)", "Type suite to install or launch the Rust desktop trio", "suite "),
+        mode("Persistent Scratchpad (Win+Shift+N)", "Type note or note <idea> for instant markdown notes", "note "),
+        mode("Window Layouts", "Type layout or layout save <name> to snapshot & restore windows", "layout "),
+        mode("Floating Drop Shelf (Win+Shift+D)", "Type shelf to stage files & drag all out or ZIP", "shelf "),
+        mode("AI Quick Chat (AGY, Claude Code, Codex)", "Type chat or chat <prompt> to start a session with any AI CLI", "chat "),
         mode("Shell modules & toggles", "Type shell or bar to toggle any module ON/OFF", "shell "),
         mode("Volume & audio mixer", "Type vol, vol 65, or audio for outputs & per-app mixer", "vol "),
         mode("Quick settings & brightness", "Type quick or bright 70 for brightness, Wi-Fi, BT & power", "quick "),
@@ -89,6 +110,27 @@ pub fn catalog_entries() -> Vec<Entry> {
             "Take Screenshot (Snip)",
             "Capture a window, region, or full screen with Arklight's Liquid Glass snipper (PrintScreen)",
             ShellCmd::StartSnip,
+            None,
+            false,
+        ),
+        cmd(
+            "Extract Text from Screen (OCR · Win+Shift+T)",
+            "Drag over any text on screen — offline Windows OCR straight to clipboard",
+            ShellCmd::StartOcr,
+            None,
+            false,
+        ),
+        cmd(
+            "Toggle Floating Drop Shelf (Win+Shift+D)",
+            "Park files, screenshots & text from anywhere, then drag all out or ZIP",
+            ShellCmd::ToggleDropShelf,
+            None,
+            false,
+        ),
+        cmd(
+            "Toggle Active Window Always-On-Top (Win+Ctrl+T)",
+            "Pin or unpin the currently focused window above all other windows",
+            ShellCmd::ToggleStayOnTop,
             None,
             false,
         ),
@@ -121,6 +163,9 @@ pub fn catalog_entries() -> Vec<Entry> {
             false,
         ),
         panel("Open Visual Shell Settings", "Configure bar, appearance, glass, modules & feeds", PanelTarget::SettingsModules),
+        panel("Open AI Quick Chat Widget (AGY · Claude · Codex)", "Prompt box to start or continue Antigravity, Claude Code & Codex chats", PanelTarget::AiChat),
+        panel("Open Rust Companion Suite Hub", "Install or manage Arke, Argus & FrameRust", PanelTarget::SettingsSuite),
+        panel("Open Floating Drop Shelf", "Glass staging shelf for multi-folder drag-and-drop & ZIP", PanelTarget::Shelf),
         panel("Open Quick Settings (Win+A)", "Wi-Fi, Bluetooth, audio mixer, brightness & tray", PanelTarget::Quick),
         panel("Open Home Panel", "Media, timers, stash, to-dos, calendar & notifications", PanelTarget::Home),
         panel("Open Rich Clipboard (Win+V)", "Visual grid of copied images, colors, files & text", PanelTarget::Clips),
@@ -663,7 +708,9 @@ pub fn media_entries(snap: &ShellSnapshot) -> Vec<Entry> {
         } else {
             String::new()
         };
-        let sub = if t.artist.is_empty() {
+        let sub = if let Some(lyric) = &snap.lyrics_line {
+            format!("♪ {lyric} · {cur}{dur}")
+        } else if t.artist.is_empty() {
             format!("{state} · {cur}{dur}")
         } else {
             format!("{} · {state} · {cur}{dur}", t.artist)
@@ -726,6 +773,152 @@ pub fn media_entries(snap: &ShellSnapshot) -> Vec<Entry> {
         detail: "Album art, live spectrum & timeline scrubber".into(),
         target: Target::ShellPanel(PanelTarget::Home),
     });
+    out
+}
+
+/// `suite` / `bundle` / `companions` mode: live Rust Companion Suite (Core Trio) hub & 1-click official installers.
+pub fn suite_entries(q: &str) -> Vec<Entry> {
+    let ql = q.trim().to_lowercase();
+    let statuses = smooth_shell::suite_status_all();
+    let missing_count = statuses.iter().filter(|s| !s.installed).count();
+    let mut out = Vec::new();
+    if missing_count > 1 && (ql.is_empty() || "install all missing".contains(&ql)) {
+        out.push(Entry {
+            label: format!("Install All Missing Rust Companions ({missing_count})").into(),
+            detail: "Downloads & launches official GitHub Release installers one by one".into(),
+            target: Target::SuiteInstallAll,
+        });
+    }
+    for comp in smooth_shell::SUITE_CORE {
+        let st = statuses.iter().find(|s| s.id == comp.id);
+        let installed = st.is_some_and(|s| s.installed);
+        let exe = st.and_then(|s| s.exe.clone());
+        if !ql.is_empty()
+            && !comp.name.to_lowercase().contains(&ql)
+            && !comp.tagline.to_lowercase().contains(&ql)
+            && !comp.unlocks.to_lowercase().contains(&ql)
+        {
+            continue;
+        }
+        let badge = if installed { "[Installed] " } else { "[Get] " };
+        let detail = if installed {
+            format!("{} · Enter launches · Ctrl+Enter GitHub", comp.tagline)
+        } else {
+            format!("{} · Enter installs latest release from {}", comp.tagline, comp.repo)
+        };
+        out.push(Entry {
+            label: format!("{badge}{}", comp.name).into(),
+            detail: detail.into(),
+            target: Target::SuiteApp { id: comp.id.to_string(), installed, exe },
+        });
+    }
+    if ql.is_empty() || "visual settings".contains(&ql) {
+        out.push(Entry {
+            label: "Open Visual Rust Suite Hub".into(),
+            detail: "Manage Arke, Argus & FrameRust in Arklight Settings".into(),
+            target: Target::ShellPanel(PanelTarget::SettingsSuite),
+        });
+    }
+    out
+}
+
+/// `shelf` / `drop` mode: open, inspect, or clear the Floating Drop Shelf.
+pub fn shelf_entries(snap: &ShellSnapshot) -> Vec<Entry> {
+    let count = snap.shelf_count;
+    let mut out = vec![Entry {
+        label: if count > 0 {
+            format!("Open Floating Drop Shelf ({count} staged)")
+        } else {
+            "Open Floating Drop Shelf".to_string()
+        }
+        .into(),
+        detail: "Win+Shift+D · Drag files onto the Dynamic Island Pill to stage & batch-drop or ZIP".into(),
+        target: Target::ShellPanel(PanelTarget::Shelf),
+    }];
+    if count > 0 {
+        out.push(Entry {
+            label: format!("Clear Drop Shelf ({count} items)").into(),
+            detail: "Remove all staged items from the Drop Shelf".into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::ShelfClear,
+                toast_msg: Some("Cleared Drop Shelf".into()),
+                keep_open: true,
+            },
+        });
+    }
+    out
+}
+
+/// `ocr` mode: launch offline Windows OCR region capture immediately.
+pub fn ocr_entries() -> Vec<Entry> {
+    vec![
+        Entry {
+            label: "Extract Text from Screen (Offline OCR)".into(),
+            detail: "Win+Shift+T · Drag over any text on screen to copy via Windows OCR".into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::StartOcr,
+                toast_msg: None,
+                keep_open: false,
+            },
+        },
+        Entry {
+            label: "Take Screenshot (Snipper with OCR, Pin & Beautify)".into(),
+            detail: "PrintScreen · Press T in snipper for OCR, M for Mockup Frame, Ctrl+P to Pin".into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::StartSnip,
+                toast_msg: None,
+                keep_open: false,
+            },
+        },
+    ]
+}
+
+/// `chat` / `aichat` mode: start a fresh or continued chat with Antigravity (AGY), Claude Code, or Codex.
+pub fn chat_entries(q: &str) -> Vec<Entry> {
+    let prompt = q.trim();
+    let mut out = Vec::new();
+    for (id, name, desc) in [
+        ("antigravity", "Antigravity (AGY)", "Google Antigravity interactive CLI"),
+        ("claude", "Claude Code", "Anthropic Claude Code interactive CLI"),
+        ("codex", "Codex", "OpenAI Codex interactive CLI"),
+    ] {
+        let label = if prompt.is_empty() {
+            format!("New {name} Chat")
+        } else {
+            format!("Ask {name}: {prompt}")
+        };
+        out.push(Entry {
+            label: label.into(),
+            detail: format!("{desc} · opens in Windows Terminal (active Arke folder)").into(),
+            target: Target::ShellCmd {
+                cmd: ShellCmd::StartAiChat {
+                    provider: id.into(),
+                    prompt: (!prompt.is_empty()).then(|| prompt.to_string()),
+                    resume: false,
+                },
+                toast_msg: None,
+                keep_open: false,
+            },
+        });
+    }
+    if prompt.is_empty() {
+        for (id, name) in [("antigravity", "Antigravity (AGY)"), ("claude", "Claude Code"), ("codex", "Codex")] {
+            out.push(Entry {
+                label: format!("Continue Last {name} Chat").into(),
+                detail: "Resumes the most recent CLI conversation".into(),
+                target: Target::ShellCmd {
+                    cmd: ShellCmd::StartAiChat { provider: id.into(), prompt: None, resume: true },
+                    toast_msg: None,
+                    keep_open: false,
+                },
+            });
+        }
+        out.push(Entry {
+            label: "Open AI Quick Chat Widget".into(),
+            detail: "Floating glass quick-chat prompt for AGY, Claude Code & Codex".into(),
+            target: Target::ShellPanel(PanelTarget::AiChat),
+        });
+    }
     out
 }
 

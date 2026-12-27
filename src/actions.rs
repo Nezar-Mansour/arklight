@@ -10,7 +10,7 @@ use gpui::{App, ClipboardItem, SharedString};
 use gpui_component::IconName;
 
 use crate::{
-    CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations,
+    CREATE_NO_WINDOW, Entry, Target, arke, extensions, extras, integrations, layouts, scratchpad,
     toast::{toast, warn},
     updater,
 };
@@ -135,6 +135,25 @@ pub enum ActionKind {
     EnterMode(&'static str),
     SetLauncherOpacity(Option<f32>),
     ResetLauncherPosition,
+    // Rust Companion Suite
+    InstallCompanion(String),
+    InstallAllMissingCompanions,
+    DismissSuiteTip,
+    // Scratchpad (`note`)
+    NoteAdd(String),
+    NoteToggleOrCopy { index: usize, text: String },
+    NoteDelete(usize),
+    NoteClearAll,
+    // Window Layouts (`layout`)
+    SaveLayout(String),
+    ApplyLayout(String),
+    DeleteLayout(String),
+    // Instant Image Tools & Drop Shelf
+    CompressImage(PathBuf),
+    ResizeImageHalf(PathBuf),
+    BeautifyImage(PathBuf),
+    OcrImageFile(PathBuf),
+    AddFilesToShelf(Vec<String>),
     Quit,
 }
 
@@ -143,6 +162,9 @@ pub enum ActionOutcome {
     Close,
     KeepOpen,
     RefreshShell,
+    RefreshList,
+    ResetQueryTo(&'static str),
+    DismissSuiteTip,
     SetLauncherOpacity(Option<f32>),
     ResetLauncherPosition,
     StartChat(String),
@@ -273,6 +295,28 @@ pub fn actions_for(entry: &Entry) -> Vec<ContextAction> {
         Target::ResetLauncherPosition => vec![
             act("Center Window", None, Some("↵"), IconName::Maximize, "Window", false, ActionKind::ResetLauncherPosition),
         ],
+        Target::SuiteApp { id, installed, exe } => suite_app_actions(id, *installed, exe.as_deref()),
+        Target::SuiteInstallAll => vec![
+            act("Install All Missing Companions", None, Some("↵"), IconName::Plus, "Rust Suite", false, ActionKind::InstallAllMissingCompanions),
+            act("Open Visual Rust Suite Hub", None, Some("Ctrl ↵"), IconName::Settings, "Rust Suite", false, ActionKind::OpenShellPanel(smooth_shell::PanelTarget::SettingsSuite)),
+        ],
+        Target::SuitePrompt => vec![
+            act("Browse & Install Rust Companions", None, Some("↵"), IconName::Plus, "Rust Suite", false, ActionKind::EnterMode("suite ")),
+            act("Open Visual Rust Suite Hub", None, Some("Ctrl ↵"), IconName::Settings, "Rust Suite", false, ActionKind::OpenShellPanel(smooth_shell::PanelTarget::SettingsSuite)),
+            act("Dismiss Suggestion", None, None, IconName::Ban, "Rust Suite", false, ActionKind::DismissSuiteTip),
+        ],
+        Target::NoteAdd(text) => vec![
+            act("Add to Scratchpad", None, Some("↵"), IconName::Plus, "Scratchpad", false, ActionKind::NoteAdd(text.clone())),
+        ],
+        Target::NoteLine { index, text } => note_line_actions(*index, text),
+        Target::LayoutSave(name) => vec![
+            act("Save Current Windows Layout", Some(name.clone().into()), Some("↵"), IconName::Plus, "Layout", false, ActionKind::SaveLayout(name.clone())),
+        ],
+        Target::LayoutApply { name, .. } => vec![
+            act("Restore Window Layout", Some(name.clone().into()), Some("↵"), IconName::LayoutDashboard, "Layout", false, ActionKind::ApplyLayout(name.clone())),
+            act("Update with Current Windows", None, Some("Ctrl ↵"), IconName::RefreshCw, "Layout", false, ActionKind::SaveLayout(name.clone())),
+            act("Delete Layout", None, None, IconName::Delete, "Manage", true, ActionKind::DeleteLayout(name.clone())),
+        ],
         Target::Quit => vec![
             act("Quit Arklight", None, Some("↵"), IconName::Close, "Arklight", true, ActionKind::Quit),
         ],
@@ -325,6 +369,10 @@ fn file_actions(path: &Path) -> Vec<ContextAction> {
     if extras::is_image(path) {
         out.push(act("Copy Image to Clipboard", None, None, IconName::Copy, "Image", false, ActionKind::CopyImageToClipboard(path.to_path_buf())));
         out.push(act("Copy & Paste Image", None, None, IconName::ExternalLink, "Image", false, ActionKind::CopyAndPasteImage(path.to_path_buf())));
+        out.push(act("Beautify / Add Mockup Frame", Some("Liquid Glass gradient + shadow".into()), None, IconName::Star, "Image Tools", false, ActionKind::BeautifyImage(path.to_path_buf())));
+        out.push(act("Compress for Discord (< 8 MB)", Some("Auto JPEG".into()), None, IconName::HardDrive, "Image Tools", false, ActionKind::CompressImage(path.to_path_buf())));
+        out.push(act("Resize 50%", Some("Lanczos3 PNG".into()), None, IconName::Minimize, "Image Tools", false, ActionKind::ResizeImageHalf(path.to_path_buf())));
+        out.push(act("Extract Text (Offline OCR)", None, None, IconName::FileText, "Image Tools", false, ActionKind::OcrImageFile(path.to_path_buf())));
     }
     if extras::is_text_like(path) {
         out.push(act("Copy File Contents", None, None, IconName::FileText, "Text", false, ActionKind::CopyFileContents(path.to_path_buf())));
@@ -350,6 +398,7 @@ fn file_actions(path: &Path) -> Vec<ContextAction> {
     out.push(act("Choose Another App…", None, None, IconName::Ellipsis, "Open With", false, ActionKind::OpenWithDialog(path.to_path_buf())));
 
     // General file operations
+    out.push(act("Add to Floating Drop Shelf", None, None, IconName::Plus, "Drop Shelf", false, ActionKind::AddFilesToShelf(vec![path.display().to_string()])));
     out.push(act("Copy File", Some("CF_HDROP".into()), None, IconName::Copy, "Copy", false, ActionKind::CopyFileToClipboard(path.to_path_buf())));
     out.push(act("Copy Path", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(path.display().to_string())));
     if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) {
@@ -550,6 +599,11 @@ pub fn actions_for_screenshot(path: &Path) -> Vec<ContextAction> {
     vec![
         act("Copy Image", None, Some("↵"), IconName::Copy, "Screenshot", false, ActionKind::CopyImageToClipboard(path.to_path_buf())),
         act("Copy & Paste Image", None, Some("Ctrl ↵"), IconName::ExternalLink, "Screenshot", false, ActionKind::CopyAndPasteImage(path.to_path_buf())),
+        act("Beautify / Add Mockup Frame", Some("Gradient + rounded shadow".into()), None, IconName::Star, "Image Tools", false, ActionKind::BeautifyImage(path.to_path_buf())),
+        act("Compress for Discord (< 8 MB)", Some("Auto JPEG".into()), None, IconName::HardDrive, "Image Tools", false, ActionKind::CompressImage(path.to_path_buf())),
+        act("Resize 50%", Some("Lanczos3 PNG".into()), None, IconName::Minimize, "Image Tools", false, ActionKind::ResizeImageHalf(path.to_path_buf())),
+        act("Extract Text (Offline OCR)", None, None, IconName::FileText, "Image Tools", false, ActionKind::OcrImageFile(path.to_path_buf())),
+        act("Add to Floating Drop Shelf", None, None, IconName::Plus, "Drop Shelf", false, ActionKind::AddFilesToShelf(vec![path.display().to_string()])),
         act("Open Image", None, None, IconName::Eye, "File", false, ActionKind::OpenDefault(path.to_path_buf())),
         act("Open With…", None, None, IconName::Ellipsis, "File", false, ActionKind::OpenWithDialog(path.to_path_buf())),
         act("Show in Arke", None, None, IconName::FolderOpen, "Arke", false, ActionKind::RevealInArke(path.to_path_buf(), false)),
@@ -558,6 +612,48 @@ pub fn actions_for_screenshot(path: &Path) -> Vec<ContextAction> {
         act("Copy Path", None, None, IconName::Copy, "Copy", false, ActionKind::CopyText(path.display().to_string())),
         act("Move to Recycle Bin", None, None, IconName::Delete, "Manage", true, ActionKind::TrashPath(path.to_path_buf())),
     ]
+}
+
+fn suite_app_actions(id: &str, installed: bool, exe: Option<&Path>) -> Vec<ContextAction> {
+    let comp = smooth_shell::SuiteCompanion::by_id(id);
+    let name = comp.map_or(id, |c| c.name);
+    let url = comp.map(|c| c.github_url()).unwrap_or_else(|| "https://github.com/Nezar-Mansour/arklight".into());
+    let mut out = Vec::new();
+    if installed {
+        if let Some(p) = exe {
+            out.push(act(format!("Launch {name}"), None, Some("↵"), IconName::Play, "Rust Suite", false, ActionKind::OpenDefault(p.to_path_buf())));
+        }
+        out.push(act(format!("Open {name} on GitHub"), None, Some("Ctrl ↵"), IconName::Github, "Rust Suite", false, ActionKind::OpenUrl(url)));
+        out.push(act(format!("Reinstall Latest {name} Release"), None, None, IconName::RefreshCw, "Rust Suite", false, ActionKind::InstallCompanion(id.to_string())));
+    } else {
+        out.push(act(format!("Download & Install {name}"), Some("Official GitHub Release".into()), Some("↵"), IconName::Plus, "Rust Suite", false, ActionKind::InstallCompanion(id.to_string())));
+        out.push(act(format!("Open {name} on GitHub"), None, Some("Ctrl ↵"), IconName::Github, "Rust Suite", false, ActionKind::OpenUrl(url)));
+    }
+    out
+}
+
+fn note_line_actions(index: usize, text: &str) -> Vec<ContextAction> {
+    let is_check = text.starts_with("- [ ] ") || text.starts_with("- [x] ") || text.starts_with("- [X] ");
+    let mut out = vec![
+        act(
+            if is_check { "Toggle Checkbox" } else { "Copy Note" },
+            None,
+            Some("↵"),
+            if is_check { IconName::Check } else { IconName::Copy },
+            "Scratchpad",
+            false,
+            ActionKind::NoteToggleOrCopy { index, text: text.to_string() },
+        ),
+        act("Paste into Active App", None, Some("Ctrl ↵"), IconName::ExternalLink, "Scratchpad", false, ActionKind::PasteText(text.to_string())),
+        act("Ask Local LLM About Scratchpad", None, None, IconName::Bot, "LLM", false, ActionKind::AskLlm(format!("Here are my scratchpad notes:\n\n{}\n\nHelp me organize or act on them.", scratchpad::full_text()))),
+        act("Copy All Notes", None, None, IconName::Copy, "Scratchpad", false, ActionKind::CopyText(scratchpad::full_text())),
+    ];
+    if let Some(p) = scratchpad::path() {
+        out.push(act("Open scratchpad.md", None, None, IconName::FileText, "Scratchpad", false, ActionKind::OpenDefault(p)));
+    }
+    out.push(act("Delete Note", None, None, IconName::Delete, "Manage", true, ActionKind::NoteDelete(index)));
+    out.push(act("Clear Entire Scratchpad", None, None, IconName::TriangleAlert, "Manage", true, ActionKind::NoteClearAll));
+    out
 }
 
 pub fn actions_for_chat() -> Vec<ContextAction> {
@@ -1141,6 +1237,212 @@ pub fn execute(action: &ActionKind, cx: &mut App) -> ActionOutcome {
         }
         ActionKind::SetLauncherOpacity(op) => return ActionOutcome::SetLauncherOpacity(op),
         ActionKind::ResetLauncherPosition => return ActionOutcome::ResetLauncherPosition,
+
+        // Rust Companion Suite
+        ActionKind::InstallCompanion(id) => {
+            let name = smooth_shell::SuiteCompanion::by_id(&id).map_or(id.clone(), |c| c.name.to_string());
+            toast(format!("Downloading latest {name} installer…"), cx);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { smooth_shell::install_companion(&id) })
+                    .await;
+                cx.update(|cx| match res {
+                    Ok(msg) => toast(msg, cx),
+                    Err(e) => warn(e, cx),
+                });
+            })
+            .detach();
+        }
+        ActionKind::InstallAllMissingCompanions => {
+            let missing: Vec<String> = smooth_shell::suite_status_all()
+                .into_iter()
+                .filter(|s| !s.installed)
+                .map(|s| s.id.to_string())
+                .collect();
+            if missing.is_empty() {
+                toast("All Rust companions are already installed!", cx);
+                return ActionOutcome::KeepOpen;
+            }
+            toast(format!("Downloading {} official installers…", missing.len()), cx);
+            cx.spawn(async move |cx| {
+                for id in missing {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { smooth_shell::install_companion(&id) })
+                        .await;
+                    cx.update(|cx| match res {
+                        Ok(msg) => toast(msg, cx),
+                        Err(e) => warn(e, cx),
+                    });
+                }
+            })
+            .detach();
+        }
+        ActionKind::DismissSuiteTip => return ActionOutcome::DismissSuiteTip,
+
+        // Scratchpad (`note`)
+        ActionKind::NoteAdd(text) => match scratchpad::add(&text) {
+            Ok(_) => {
+                toast("Added to scratchpad", cx);
+                return ActionOutcome::ResetQueryTo("note ");
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+        ActionKind::NoteToggleOrCopy { index, text } => match scratchpad::toggle_checkbox(index) {
+            Ok(Some(checked)) => {
+                toast(if checked { "Checked off" } else { "Unchecked" }, cx);
+                return ActionOutcome::RefreshList;
+            }
+            Ok(None) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                toast("Copied note", cx);
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+        ActionKind::NoteDelete(index) => match scratchpad::delete(index) {
+            Ok(()) => {
+                toast("Deleted note", cx);
+                return ActionOutcome::RefreshList;
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+        ActionKind::NoteClearAll => match scratchpad::clear() {
+            Ok(()) => {
+                toast("Cleared scratchpad", cx);
+                return ActionOutcome::RefreshList;
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+
+        // Named Multi-Monitor Window Layouts
+        ActionKind::SaveLayout(name) => match layouts::save_current(&name) {
+            Ok(n) => {
+                toast(format!("Saved layout '{name}' ({n} windows)"), cx);
+                return ActionOutcome::ResetQueryTo("layout ");
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+        ActionKind::ApplyLayout(name) => match layouts::apply(&name) {
+            Ok((moved, total)) => toast(format!("Applied '{name}' ({moved}/{total} windows)"), cx),
+            Err(e) => warn(e, cx),
+        },
+        ActionKind::DeleteLayout(name) => match layouts::delete(&name) {
+            Ok(()) => {
+                toast(format!("Deleted layout '{name}'"), cx);
+                return ActionOutcome::RefreshList;
+            }
+            Err(e) => {
+                warn(e, cx);
+                return ActionOutcome::KeepOpen;
+            }
+        },
+
+        // Instant Image Tools & Drop Shelf
+        ActionKind::CompressImage(path) => {
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (dest, bytes) = extras::compress_image_for_discord(&path)?;
+                        let _ = extras::copy_files_to_clipboard(std::slice::from_ref(&dest));
+                        Ok::<_, String>((dest, bytes))
+                    })
+                    .await;
+                cx.update(|cx| match res {
+                    Ok((dest, bytes)) => {
+                        let kb = bytes / 1024;
+                        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                        toast(format!("Compressed ({kb} KB) & copied: {name}"), cx);
+                    }
+                    Err(e) => warn(e, cx),
+                });
+            })
+            .detach();
+        }
+        ActionKind::ResizeImageHalf(path) => {
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (dest, w, h) = extras::resize_image_half(&path)?;
+                        let _ = extras::copy_image(&dest);
+                        Ok::<_, String>((dest, w, h))
+                    })
+                    .await;
+                cx.update(|cx| match res {
+                    Ok((dest, w, h)) => {
+                        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                        toast(format!("Resized {w}×{h} & copied: {name}"), cx);
+                    }
+                    Err(e) => warn(e, cx),
+                });
+            })
+            .detach();
+        }
+        ActionKind::BeautifyImage(path) => {
+            let accent = crate::shell_snapshot(cx).palette.accent;
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let dest = extras::beautify_image_file(&path, accent)?;
+                        let _ = extras::copy_image(&dest);
+                        Ok::<_, String>(dest)
+                    })
+                    .await;
+                cx.update(|cx| match res {
+                    Ok(dest) => {
+                        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                        toast(format!("Beautified & copied: {name}"), cx);
+                    }
+                    Err(e) => warn(e, cx),
+                });
+            })
+            .detach();
+        }
+        ActionKind::OcrImageFile(path) => {
+            toast("Extracting text (OCR)…", cx);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = std::fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
+                        let px = smooth_platform::image::decode(&bytes, 0).map_err(|e| format!("Decode failed: {e}"))?;
+                        smooth_platform::ocr::recognize(&px)
+                    })
+                    .await;
+                cx.update(|cx| match res {
+                    Ok(text) => {
+                        let lines = text.lines().filter(|l| !l.trim().is_empty()).count().max(1);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        toast(format!("OCR copied ({lines} lines)"), cx);
+                    }
+                    Err(e) => warn(e, cx),
+                });
+            })
+            .detach();
+        }
+        ActionKind::AddFilesToShelf(paths) => {
+            if let Some(b) = crate::shell_bridge(cx) {
+                b.send(smooth_shell::ShellCmd::ShelfAddFiles(paths));
+            }
+        }
         ActionKind::Quit => {
             if let Some(b) = crate::shell_bridge(cx) {
                 b.shutdown();

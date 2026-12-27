@@ -3,7 +3,7 @@ resolver = "2"
 members = [".", "crates/*"]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.90"
 license = "GPL-3.0-only"
@@ -29,7 +29,7 @@ features = [
   "ApplicationModel", "Data_Xml_Dom", "Devices_Bluetooth", "Devices_Enumeration", "Devices_Radios",
   "Foundation", "Foundation_Collections", "Foundation_Numerics",
   "Graphics", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Graphics_Effects", "Graphics_Imaging",
-  "Management_Deployment", "Media", "Media_Control", "Networking_Connectivity",
+  "Management_Deployment", "Media", "Media_Control", "Media_Ocr", "Networking_Connectivity",
   "Storage", "Storage_FileProperties", "Storage_Search", "Storage_Streams",
   "System", "System_Power", "UI", "UI_Composition", "UI_Composition_Desktop",
   "UI_Notifications", "UI_Notifications_Management",

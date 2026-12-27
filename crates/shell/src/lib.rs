@@ -15,8 +15,10 @@ mod jobs;
 mod layout;
 mod overlay;
 mod pick;
+mod pin_shot;
 mod render;
 mod search;
+mod shelf;
 mod snip;
 mod state;
 mod surface;
@@ -28,6 +30,7 @@ mod views;
 mod win;
 
 pub use bridge::{ModuleKey, PanelTarget, ShellBridge, ShellCmd, ShellSnapshot, TimerSnapshot, TrackSnapshot};
+pub use snip::{beautify_pixels, Beautify};
 pub use smooth_core::color::{Color as ShellColor, Palette as ShellPalette};
 pub use smooth_core::config::Modules;
 pub use smooth_core::date::Date;
@@ -36,10 +39,13 @@ pub use smooth_core::quickadd;
 pub use smooth_core::release::{read as read_release, Release};
 pub use smooth_core::stash::{StashItem, StashKind};
 pub use smooth_core::store::{OwnEvent, Todo};
+pub use smooth_core::suite::{Companion as SuiteCompanion, CORE as SUITE_CORE};
 pub use smooth_core::usage::Plan;
 pub use smooth_platform::audio::Sound;
 pub use smooth_platform::net::Net;
 pub use smooth_platform::power::{Mode as PowerMode, Screen as MonitorScreen};
+pub use smooth_platform::suite::{detect as detect_companion, install_companion, status_all as suite_status_all, CompanionState};
+pub use smooth_platform::wins::{bounds as window_bounds, restore_bounds as restore_window_bounds, Lister as WindowLister, Win as WindowInfo};
 pub use update::install as install_update;
 
 /// True while an Arklight OLE drag-and-drop operation is currently in flight.
@@ -116,12 +122,15 @@ pub fn dispatch_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// Callback invoked when the shell asks Arklight's GPUI launcher to open (with an optional mode prefix).
+pub type LauncherCallback = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// Start the embedded Smooth DirectComposition shell on a dedicated STA OS thread.
 ///
 /// Zero GPU contention with GPUI (Smooth's DirectComposition compositor uses WARP software
 /// rasterization). `modules.replace_taskbar` is on by default; with `trial` the Windows taskbar
 /// stays untouched whatever the settings say.
-pub fn start_shell(trial: bool, on_launcher: Arc<dyn Fn() + Send + Sync>) -> Result<Arc<ShellBridge>, String> {
+pub fn start_shell(trial: bool, on_launcher: LauncherCallback) -> Result<Arc<ShellBridge>, String> {
     smooth_core::i18n::set_polish(util::system_look().polish);
     if !trial {
         // Says that this copy is here, so the guard of an earlier one leaves the taskbar to it.

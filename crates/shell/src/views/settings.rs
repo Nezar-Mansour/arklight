@@ -19,6 +19,7 @@ const ROW_RADIUS: f32 = 14.0;
 fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::Modules => (g::APPS, "Modules"),
+        Page::Suite => (g::DOWNLOAD, "Rust Suite"),
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
@@ -178,6 +179,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
+        Island::AiChat => "AI quick chat",
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
@@ -222,6 +224,20 @@ fn rows(l: &mut List, p: Page) {
                     }
                 })),
             );
+            let aichat_on = cfg.bar.order.contains(&Island::AiChat);
+            l.switch(
+                "AI Quick Chat Pill (AGY · Claude · Codex)",
+                "Bar pill with 1-click chat starters for Antigravity (AGY), Claude Code, and Codex",
+                aichat_on,
+                Act::Set(Rc::new(move |c| {
+                    if aichat_on {
+                        c.bar.order.retain(|i| *i != Island::AiChat);
+                    } else if !c.bar.order.contains(&Island::AiChat) {
+                        let at = c.bar.order.iter().position(|i| *i == Island::Ai).map_or(c.bar.order.len(), |p| p + 1);
+                        c.bar.order.insert(at, Island::AiChat);
+                    }
+                })),
+            );
             l.toggle(
                 "Windows Key Opens Arklight",
                 "Route Win key & Start button to Arklight launcher (OFF uses Smooth Start menu)",
@@ -243,13 +259,53 @@ fn rows(l: &mut List, p: Page) {
             });
             l.toggle(
                 "Replace PrintScreen",
-                "Intercept PrintScreen with Arklight's frosted Liquid Glass snipper & annotator",
+                "Intercept PrintScreen with Arklight's frosted Liquid Glass snipper, OCR, Pin Float & Beautifier",
                 cfg.modules.replace_printscreen,
                 |c| c.modules.replace_printscreen ^= true,
+            );
+            l.toggle(
+                "Live Downloads Fly-In",
+                "Watch Downloads folder (zero idle CPU) and fly newly finished files into the pill",
+                cfg.modules.downloads_flyin,
+                |c| c.modules.downloads_flyin ^= true,
+            );
+            l.toggle(
+                "Floating Drop Shelf (Win+Shift+D)",
+                "Stage files, screenshots & text from anywhere and drag all out at once or ZIP",
+                cfg.modules.drop_shelf,
+                |c| c.modules.drop_shelf ^= true,
+            );
+            l.toggle(
+                "Live Synced Song Lyrics",
+                "Show time-synced LRCLIB song lyrics in the Home media card and Media Pill",
+                cfg.modules.live_lyrics,
+                |c| c.modules.live_lyrics ^= true,
             );
             l.toggle("Live Muse Glimmer Telemetry (:11437)", "Shows local Pyroclast / Muse tok/s & status in AI island and pill", cfg.modules.muse_pill, |c| c.modules.muse_pill ^= true);
             l.section("Safety & Recovery");
             l.button("Windows Taskbar", "Restore the standard Windows taskbar immediately at any time", "Restore Taskbar", Act::RestoreTaskbar);
+        }
+        Page::Suite => {
+            l.section("Core Rust Companion Trio");
+            l.note("Install these lightweight open-source Rust apps directly from their official GitHub Releases to unlock Arklight's full Windows replacement workflow.");
+            for comp in smooth_core::suite::CORE {
+                let state = st.suite.iter().find(|s| s.id == comp.id);
+                let installed = state.is_some_and(|s| s.installed);
+                let busy = st.suite_busy.contains(comp.id);
+                let sub = format!("{} · github.com/{}", comp.tagline, comp.repo);
+                if installed {
+                    let exe = state.and_then(|s| s.exe.as_ref()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    l.button(comp.name, &sub, "Launch", Act::Url(exe));
+                } else if busy {
+                    let _ = l.row(comp.name, "Downloading official GitHub Release installer…", 0.0);
+                } else {
+                    l.button(comp.name, &sub, "Install", Act::InstallCompanion(comp.id.into()));
+                }
+            }
+            l.section("Learn More");
+            for comp in smooth_core::suite::CORE {
+                l.button(&format!("{} on GitHub", comp.name), comp.unlocks, "Open GitHub", Act::Url(comp.github_url()));
+            }
         }
         Page::General => {
             l.section(tr("Basics"));
@@ -391,6 +447,10 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
                 ("PrintScreen", "Liquid Glass screenshot snipper"),
+                ("Win + Shift + T", "Instant offline OCR text extractor"),
+                ("Win + Shift + D", "Floating Drop Shelf (batch drag & ZIP)"),
+                ("Win + Shift + N", "Instant persistent Scratchpad"),
+                ("Win + Ctrl + T", "Pin / unpin active window always-on-top"),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),

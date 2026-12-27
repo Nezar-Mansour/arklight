@@ -53,6 +53,48 @@ pub const SWATCHES: [Color; 6] = [
     rgb(0xFFFFFF), // White
 ];
 
+/// Launch mode for the Liquid Glass snipper overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnipMode {
+    /// Standard screenshot capture & annotation toolbar.
+    Normal,
+    /// Instant offline WinRT OCR mode: drag or click a window to extract text straight to clipboard.
+    Ocr,
+}
+
+/// Optional studio gradient & rounded-shadow mockup frame baked onto exported screenshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Beautify {
+    #[default]
+    None,
+    Aurora,
+    Sunset,
+    Ocean,
+    Carbon,
+}
+
+impl Beautify {
+    pub fn next(self) -> Self {
+        match self {
+            Beautify::None => Beautify::Aurora,
+            Beautify::Aurora => Beautify::Sunset,
+            Beautify::Sunset => Beautify::Ocean,
+            Beautify::Ocean => Beautify::Carbon,
+            Beautify::Carbon => Beautify::None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Beautify::None => "",
+            Beautify::Aurora => "Aurora",
+            Beautify::Sunset => "Sunset",
+            Beautify::Ocean => "Ocean",
+            Beautify::Carbon => "Carbon",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -92,6 +134,9 @@ enum Btn {
     Undo,
     Redo,
     Fullscreen,
+    Ocr,
+    Beautify,
+    Pin,
     SaveAs,
     Cancel,
     Copy,
@@ -126,6 +171,8 @@ enum DragMode {
 enum Outcome {
     Cancel,
     Copy,
+    Ocr,
+    Pin,
     SaveTo { path: PathBuf, open_in_arke: bool },
 }
 
@@ -376,6 +423,8 @@ struct SaveLayout {
 /// Pure-Rust snipper geometry & interaction state (fully unit-tested without Win32).
 #[derive(Clone, Debug)]
 struct SnipState {
+    mode: SnipMode,
+    beautify: Beautify,
     w: f32,
     h: f32,
     monitors: Vec<MonRect>,
@@ -395,8 +444,10 @@ struct SnipState {
 }
 
 impl SnipState {
-    fn new(w: f32, h: f32, monitors: Vec<MonRect>, windows: Vec<Rect>, cursor: (f32, f32)) -> Self {
+    fn new(w: f32, h: f32, monitors: Vec<MonRect>, windows: Vec<Rect>, cursor: (f32, f32), mode: SnipMode) -> Self {
         let mut s = Self {
+            mode,
+            beautify: Beautify::None,
             w,
             h,
             monitors,
@@ -703,8 +754,9 @@ impl SnipState {
         let tools_w = tools.len() as f32 * btn_s + (tools.len() - 1) as f32 * gap;
         let swatches_w = SWATCHES.len() as f32 * swatch_s + (SWATCHES.len() - 1) as f32 * swatch_gap;
         let edit_w = 3.0 * btn_s + 2.0 * gap; // Undo, Redo, Fullscreen
+        let pro_w = 3.0 * btn_s + 2.0 * gap; // OCR, Beautify, Pin
         let actions_w = btn_s + gap + btn_s + gap + copy_w; // Save, Cancel, Copy
-        let total_w = pad_x * 2.0 + tools_w + div_w + swatches_w + div_w + edit_w + div_w + actions_w;
+        let total_w = pad_x * 2.0 + tools_w + div_w + swatches_w + div_w + edit_w + div_w + pro_w + div_w + actions_w;
 
         let margin = 12.0 * sc;
         let x = (sel.cx() - total_w / 2.0).clamp(mon.r.x + margin, (mon.r.right() - total_w - margin).max(mon.r.x + margin));
@@ -718,7 +770,7 @@ impl SnipState {
         let bar = rect(x.round(), y.round(), total_w.round(), bar_h.round());
         let cy = bar.cy();
 
-        let mut spots = Vec::with_capacity(18);
+        let mut spots = Vec::with_capacity(22);
         let mut cur = bar.x + pad_x;
         for t in tools {
             spots.push(BtnSpot { r: rect(cur, cy - btn_s / 2.0, btn_s, btn_s), btn: Btn::Tool(t) });
@@ -733,6 +785,12 @@ impl SnipState {
         cur -= swatch_gap;
         cur += div_w;
         for b in [Btn::Undo, Btn::Redo, Btn::Fullscreen] {
+            spots.push(BtnSpot { r: rect(cur, cy - btn_s / 2.0, btn_s, btn_s), btn: b });
+            cur += btn_s + gap;
+        }
+        cur -= gap;
+        cur += div_w;
+        for b in [Btn::Ocr, Btn::Beautify, Btn::Pin] {
             spots.push(BtnSpot { r: rect(cur, cy - btn_s / 2.0, btn_s, btn_s), btn: b });
             cur += btn_s + gap;
         }
@@ -759,6 +817,9 @@ impl SnipState {
             Btn::Undo => self.undo(),
             Btn::Redo => self.redo(),
             Btn::Fullscreen => self.set_fullscreen(),
+            Btn::Ocr => self.outcome = Some(Outcome::Ocr),
+            Btn::Beautify => self.beautify = self.beautify.next(),
+            Btn::Pin => self.outcome = Some(Outcome::Pin),
             Btn::SaveAs => self.open_save_dialog(initial_save_folders(), os::util::arke_exe().is_some()),
             Btn::Cancel => self.outcome = Some(Outcome::Cancel),
             Btn::Copy => self.outcome = Some(Outcome::Copy),
@@ -920,12 +981,18 @@ impl SnipState {
                 if let Some(w) = self.hover_win {
                     self.sel = Some(self.clamp_rect(w));
                     self.hover_win = None;
+                    if self.mode == SnipMode::Ocr {
+                        self.outcome = Some(Outcome::Ocr);
+                    }
                 }
             }
             DragMode::SelectDrag { x0, y0 } => {
                 let r = self.clamp_rect(rect_from_points(x0, y0, fx, fy));
                 if r.w >= MIN_SEL && r.h >= MIN_SEL {
                     self.sel = Some(r);
+                    if self.mode == SnipMode::Ocr {
+                        self.outcome = Some(Outcome::Ocr);
+                    }
                 } else {
                     self.sel = None;
                     self.update_hover_win();
@@ -1103,6 +1170,9 @@ impl SnipState {
             VK_ESCAPE => self.outcome = Some(Outcome::Cancel),
             VK_RETURN if self.sel.is_some() => self.outcome = Some(Outcome::Copy),
             VK_C if ctrl && self.sel.is_some() => self.outcome = Some(Outcome::Copy),
+            VK_P if ctrl && self.sel.is_some() => self.outcome = Some(Outcome::Pin),
+            VK_T if !ctrl && self.sel.is_some() => self.outcome = Some(Outcome::Ocr),
+            VK_M if !ctrl && self.sel.is_some() => self.beautify = self.beautify.next(),
             VK_S if ctrl && self.sel.is_some() => {
                 self.open_save_dialog(initial_save_folders(), os::util::arke_exe().is_some());
                 opened_save = true;
@@ -1147,7 +1217,7 @@ fn rect_from_points(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
 
 /// Open Arklight's native Liquid Glass snipper on a dedicated thread.
 /// `delay_ms` gives panels/launchers time to close before freezing the screen (`0` for PrintScreen).
-pub fn open(pal: Palette, link: Link, delay_ms: u64) {
+pub fn open(pal: Palette, link: Link, delay_ms: u64, mode: SnipMode) {
     if ACTIVE.swap(true, SeqCst) {
         return;
     }
@@ -1168,7 +1238,7 @@ pub fn open(pal: Palette, link: Link, delay_ms: u64) {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            let _ = run_session(pal, link);
+            let _ = run_session(pal, link, mode);
             unsafe {
                 CoUninitialize();
             }
@@ -1857,11 +1927,27 @@ impl Renderer {
                     }
                 }
 
-                // Floating frosted-glass dimension badge (`W × H`).
+                // Floating frosted-glass dimension badge (`W × H` + optional Beautify frame preset).
                 let sc = st.active_monitor().scale.clamp(1.0, 2.25);
                 let mon = st.active_monitor();
-                let dim_text = format!("{} × {}", sel.w.round() as u32, sel.h.round() as u32);
-                let pill_w = (dim_text.len() as f32 * 7.8 + 20.0) * sc;
+                let dim_text = if st.beautify != Beautify::None {
+                    format!("{} × {}  ·  {} Frame", sel.w.round() as u32, sel.h.round() as u32, st.beautify.label())
+                } else {
+                    format!("{} × {}", sel.w.round() as u32, sel.h.round() as u32)
+                };
+                if st.beautify != Beautify::None {
+                    let frame_col = beautify_preview_color(st.beautify, pal.accent);
+                    if let Some(fb) = self.brush(frame_col.alpha(0.55)) {
+                        let outer = sel.inset(-6.0 * sc, -6.0 * sc);
+                        self.rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: d2d_rect(outer), radiusX: 12.0 * sc, radiusY: 12.0 * sc },
+                            &fb,
+                            4.5 * sc,
+                            None,
+                        );
+                    }
+                }
+                let pill_w = (dim_text.len() as f32 * 7.6 + 22.0) * sc;
                 let pill_h = 26.0 * sc;
                 let px = sel.x.clamp(mon.r.x + 8.0 * sc, (mon.r.right() - pill_w - 8.0 * sc).max(mon.r.x + 8.0 * sc));
                 let py = if sel.y - pill_h - 8.0 * sc >= mon.r.y + 8.0 * sc {
@@ -1892,8 +1978,12 @@ impl Renderer {
                     self.rt.DrawLine(v2(st.cursor.0, mon.r.y), v2(st.cursor.0, mon.r.bottom()), &g, 1.0, None);
                     self.rt.DrawLine(v2(mon.r.x, st.cursor.1), v2(mon.r.right(), st.cursor.1), &g, 1.0, None);
                 }
-                let hint = "Click a window or drag to capture  ·  F Full screen  ·  Esc Cancel";
-                let hw = (430.0 * sc).min(mon.r.w - 32.0 * sc);
+                let hint = if st.mode == SnipMode::Ocr {
+                    "Drag over any text to extract (OCR)  ·  Click a window  ·  Esc Cancel"
+                } else {
+                    "Click a window or drag to capture  ·  F Full screen  ·  T OCR  ·  Esc Cancel"
+                };
+                let hw = (470.0 * sc).min(mon.r.w - 32.0 * sc);
                 let hh = 36.0 * sc;
                 let hr = rect((mon.r.cx() - hw / 2.0).round(), (mon.r.y + 24.0 * sc).round(), hw.round(), hh.round());
                 self.fill_glass_pill(hr, hh / 2.0, pal);
@@ -1907,7 +1997,7 @@ impl Renderer {
 
                 // Subtle vertical dividers between groups.
                 if let Some(db) = self.brush(pal.line) {
-                    for idx in [5usize, 11, 14] {
+                    for idx in [5usize, 11, 14, 17] {
                         if let (Some(a), Some(b)) = (spots.get(idx), spots.get(idx + 1)) {
                             let dx = (a.r.right() + b.r.x) / 2.0;
                             self.rt.DrawLine(v2(dx, bar.y + 10.0 * sc), v2(dx, bar.bottom() - 10.0 * sc), &db, 1.0, None);
@@ -1963,13 +2053,21 @@ impl Renderer {
                                 }
                             }
                         }
-                        Btn::Undo | Btn::Redo | Btn::Fullscreen | Btn::SaveAs | Btn::Cancel => {
+                        Btn::Undo | Btn::Redo | Btn::Fullscreen | Btn::Ocr | Btn::Beautify | Btn::Pin | Btn::SaveAs | Btn::Cancel => {
                             let enabled = match spot.btn {
                                 Btn::Undo => !st.annotations.is_empty(),
                                 Btn::Redo => !st.redo.is_empty(),
                                 _ => true,
                             };
-                            if hovered && enabled {
+                            let active = spot.btn == Btn::Beautify && st.beautify != Beautify::None;
+                            if active {
+                                if let Some(b) = self.brush(pal.accent) {
+                                    self.rt.FillRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT { rect: d2d_rect(spot.r), radiusX: 10.0 * sc, radiusY: 10.0 * sc },
+                                        &b,
+                                    );
+                                }
+                            } else if hovered && enabled {
                                 if let Some(b) = self.brush(pal.glow) {
                                     self.rt.FillRoundedRectangle(
                                         &D2D1_ROUNDED_RECT { rect: d2d_rect(spot.r), radiusX: 10.0 * sc, radiusY: 10.0 * sc },
@@ -1981,11 +2079,22 @@ impl Renderer {
                                 Btn::Undo => "\u{E7A7}",
                                 Btn::Redo => "\u{E7A6}",
                                 Btn::Fullscreen => "\u{E740}",
+                                Btn::Ocr => "\u{E8C1}",
+                                Btn::Beautify => "\u{E734}",
+                                Btn::Pin => "\u{E718}",
                                 Btn::SaveAs => "\u{E74E}",
                                 Btn::Cancel => "\u{E711}",
                                 _ => "",
                             };
-                            let fg = if !enabled { pal.faint } else if spot.btn == Btn::Cancel && hovered { pal.bad } else { pal.text };
+                            let fg = if active {
+                                pal.on_accent
+                            } else if !enabled {
+                                pal.faint
+                            } else if spot.btn == Btn::Cancel && hovered {
+                                pal.bad
+                            } else {
+                                pal.text
+                            };
                             self.draw_text(glyph, spot.r, 14.5 * sc, 400, fg, true);
                         }
                         Btn::Copy => {
@@ -2293,7 +2402,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
 }
 
-fn run_session(pal: Palette, link: Link) -> Result<()> {
+fn run_session(pal: Palette, link: Link, mode: SnipMode) -> Result<()> {
     let cap = capture_desktop()?;
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     CLASS_ONCE.call_once(|| unsafe {
@@ -2308,7 +2417,7 @@ fn run_session(pal: Palette, link: Link) -> Result<()> {
         RegisterClassW(&wc);
     });
 
-    let st = SnipState::new(cap.desktop.w as f32, cap.desktop.h as f32, cap.monitors, cap.windows, cap.cursor);
+    let st = SnipState::new(cap.desktop.w as f32, cap.desktop.h as f32, cap.monitors, cap.windows, cap.cursor, mode);
     let inbox = Arc::new(ArkeInbox { tabs: Mutex::new(None), search: Mutex::new(None) });
     SESSION.set(Some(Session { pal, st, ann_anchor: (0.0, 0.0), renderer: None, inbox }));
 
@@ -2358,7 +2467,24 @@ fn run_session(pal: Palette, link: Link) -> Result<()> {
     }
     let Some(sel) = sess.st.sel else { return Ok(()) };
 
-    let baked = bake_crop(&cap.desktop, sel, &sess.st.annotations);
+    let raw_baked = bake_crop(&cap.desktop, sel, &sess.st.annotations);
+    if outcome == Outcome::Ocr {
+        let link = link.clone();
+        let _ = std::thread::Builder::new().name("arklight-ocr".into()).spawn(move || {
+            let res = os::ocr::recognize(&raw_baked);
+            if let Ok(ref text) = res {
+                os::clipboard::write(0, &Clip::Text(text.clone()));
+            }
+            link.send(Msg::OcrDone(res));
+        });
+        return Ok(());
+    }
+
+    let baked = if sess.st.beautify != Beautify::None {
+        beautify_pixels(&raw_baked, sess.st.beautify, pal.accent)
+    } else {
+        raw_baked
+    };
     match outcome {
         Outcome::Copy => {
             let saved = auto_save_png(&baked);
@@ -2368,6 +2494,15 @@ fn run_session(pal: Palette, link: Link) -> Result<()> {
                 os::clipboard::write(0, &Clip::Png(bytes));
             }
             link.send(Msg::Snipped { path: saved.map(|p| p.to_string_lossy().into_owned()), saved_as: false });
+        }
+        Outcome::Pin => {
+            let screen_rect = (
+                cap.vx + sel.x.round() as i32,
+                cap.vy + sel.y.round() as i32,
+                baked.w as i32,
+                baked.h as i32,
+            );
+            crate::pin_shot::open(baked, screen_rect, pal, link);
         }
         Outcome::SaveTo { path: dest, open_in_arke } => {
             if let Some(parent) = dest.parent() {
@@ -2386,7 +2521,7 @@ fn run_session(pal: Palette, link: Link) -> Result<()> {
                 link.send(Msg::Snipped { path: Some(path_str), saved_as: true });
             }
         }
-        Outcome::Cancel => {}
+        Outcome::Cancel | Outcome::Ocr => {}
     }
     Ok(())
 }
@@ -2571,6 +2706,10 @@ fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     first
 }
 
+pub fn save_to_screenshots(p: &Pixels) -> Option<PathBuf> {
+    auto_save_png(p)
+}
+
 fn auto_save_png(p: &Pixels) -> Option<PathBuf> {
     let dir = screenshots_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -2585,6 +2724,121 @@ fn encode_png_bytes(p: &Pixels) -> Option<Vec<u8>> {
     let bytes = std::fs::read(&tmp).ok();
     let _ = std::fs::remove_file(&tmp);
     bytes
+}
+
+fn beautify_preview_color(style: Beautify, accent: Color) -> Color {
+    match style {
+        Beautify::None => accent,
+        Beautify::Aurora => rgb(0x38BDF8),
+        Beautify::Sunset => rgb(0xF43F5E),
+        Beautify::Ocean => rgb(0x14B8A6),
+        Beautify::Carbon => rgb(0x94A3B8),
+    }
+}
+
+/// Wrap a screenshot in a studio gradient canvas with rounded corners, specular rim, and smooth SDF drop shadow.
+pub fn beautify_pixels(src: &Pixels, style: Beautify, accent: Color) -> Pixels {
+    if style == Beautify::None || src.w < 4 || src.h < 4 {
+        return src.clone();
+    }
+    let pad = (src.w.min(src.h) as f32 * 0.085).clamp(28.0, 72.0).round() as u32;
+    let cw = src.w + pad * 2;
+    let ch = src.h + pad * 2;
+    let mut bgra = vec![0u8; (cw * ch * 4) as usize];
+
+    let (c0, c1, c2) = match style {
+        Beautify::Aurora => (rgb(0x1E1B4B), rgb(0x0EA5E9).mix(accent, 0.28), rgb(0x8B5CF6)),
+        Beautify::Sunset => (rgb(0x3B0764), rgb(0xF43F5E), rgb(0xF59E0B)),
+        Beautify::Ocean => (rgb(0x0F172A), rgb(0x0D9488), rgb(0x38BDF8)),
+        Beautify::Carbon => (rgb(0x111318), rgb(0x1F2633), rgb(0x334155)),
+        Beautify::None => (accent, accent, accent),
+    };
+
+    let rad = (src.w.min(src.h) as f32 * 0.035).clamp(10.0, 18.0);
+    let sx0 = pad as f32;
+    let sy0 = pad as f32;
+    let hx = src.w as f32 / 2.0 - rad;
+    let hy = src.h as f32 / 2.0 - rad;
+    let cx = sx0 + src.w as f32 / 2.0;
+    let cy = sy0 + src.h as f32 / 2.0;
+    let sh_y = cy + (pad as f32 * 0.16);
+    let sh_blur = (pad as f32 * 0.52).max(12.0);
+    let inv_w = 1.0 / cw.max(1) as f32;
+    let inv_h = 1.0 / ch.max(1) as f32;
+
+    let sdf = |px: f32, py: f32, center_y: f32| -> f32 {
+        let qx = (px - cx).abs() - hx;
+        let qy = (py - center_y).abs() - hy;
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+    };
+
+    for y in 0..ch {
+        let fy = y as f32 + 0.5;
+        let v = y as f32 * inv_h;
+        for x in 0..cw {
+            let fx = x as f32 + 0.5;
+            let u = x as f32 * inv_w;
+
+            // Smooth 3-stop diagonal mesh gradient background.
+            let t = (u * 0.65 + v * 0.55).clamp(0.0, 1.0);
+            let mut bg = if t < 0.5 {
+                c0.mix(c1, t * 2.0)
+            } else {
+                c1.mix(c2, (t - 0.5) * 2.0)
+            };
+            // Subtle warm/bright top-left studio highlight.
+            let glow = (1.0 - ((u - 0.22).hypot(v - 0.18) * 1.45).clamp(0.0, 1.0)).powi(2) * 0.14;
+            bg = bg.mix(Color::WHITE, glow);
+
+            let d_sh = sdf(fx, fy, sh_y);
+            let mut r = bg.r;
+            let mut g = bg.g;
+            let mut b = bg.b;
+
+            if d_sh < sh_blur * 1.9 {
+                let sh_alpha = if d_sh <= 0.0 {
+                    0.46
+                } else {
+                    let k = d_sh / sh_blur;
+                    0.46 * (-k * k * 1.65).exp()
+                };
+                let inv = 1.0 - sh_alpha;
+                r *= inv;
+                g *= inv;
+                b *= inv;
+            }
+
+            let d = sdf(fx, fy, cy);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let ix = ((x as i32) - pad as i32).clamp(0, src.w.saturating_sub(1) as i32) as u32;
+                let iy = ((y as i32) - pad as i32).clamp(0, src.h.saturating_sub(1) as i32) as u32;
+                let si = ((iy * src.w + ix) * 4) as usize;
+                let mut sb = src.bgra[si] as f32 / 255.0;
+                let mut sg = src.bgra[si + 1] as f32 / 255.0;
+                let mut sr = src.bgra[si + 2] as f32 / 255.0;
+                // Crisp 1.2px specular glass rim right inside the rounded border.
+                if d > -1.35 {
+                    let rim = 0.22 * (1.0 - (d.abs() / 1.35).clamp(0.0, 1.0));
+                    sr += (1.0 - sr) * rim;
+                    sg += (1.0 - sg) * rim;
+                    sb += (1.0 - sb) * rim;
+                }
+                let inv = 1.0 - cov;
+                r = r * inv + sr * cov;
+                g = g * inv + sg * cov;
+                b = b * inv + sb * cov;
+            }
+
+            let di = ((y * cw + x) * 4) as usize;
+            bgra[di] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 2] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 3] = 255;
+        }
+    }
+
+    Pixels { w: cw, h: ch, bgra }
 }
 
 // ---------- Software Crop & High-Quality Anti-Aliased Annotation Rasterizer ----------
@@ -2837,7 +3091,7 @@ mod tests {
     fn test_state() -> SnipState {
         let mons = vec![MonRect { r: rect(0.0, 0.0, 1920.0, 1080.0), scale: 1.0 }];
         let wins = vec![rect(100.0, 100.0, 600.0, 400.0), rect(400.0, 300.0, 800.0, 500.0)];
-        SnipState::new(1920.0, 1080.0, mons, wins, (200.0, 200.0))
+        SnipState::new(1920.0, 1080.0, mons, wins, (200.0, 200.0), SnipMode::Normal)
     }
 
     #[test]
@@ -2937,5 +3191,23 @@ mod tests {
         st.on_key(VK_RETURN, true, false);
         assert_eq!(st.outcome, Some(Outcome::SaveTo { path: sub.join("demo.png"), open_in_arke: true }));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ocr_mode_finishes_on_first_region_drag_and_beautify_frames_pixels() {
+        let mons = vec![MonRect { r: rect(0.0, 0.0, 1920.0, 1080.0), scale: 1.0 }];
+        let mut st = SnipState::new(1920.0, 1080.0, mons, vec![], (100.0, 100.0), SnipMode::Ocr);
+        st.on_mouse_down(100, 100);
+        st.on_mouse_move(260, 180);
+        st.on_mouse_up(260, 180);
+        assert_eq!(st.outcome, Some(Outcome::Ocr));
+
+        let src = Pixels { w: 60, h: 40, bgra: vec![200u8; 60 * 40 * 4] };
+        let framed = beautify_pixels(&src, Beautify::Aurora, rgb(0x7AA2F7));
+        assert!(framed.w > src.w && framed.h > src.h);
+        // Center pixel stays untouched original brightness.
+        let ci = ((framed.h / 2) * framed.w + (framed.w / 2)) as usize * 4;
+        assert_eq!(framed.bgra[ci], 200);
+        assert_eq!(framed.bgra[ci + 3], 255);
     }
 }

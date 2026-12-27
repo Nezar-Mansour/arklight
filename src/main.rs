@@ -9,6 +9,8 @@ mod extras;
 mod icons;
 mod integrations;
 mod launcher;
+mod layouts;
+mod scratchpad;
 mod shell_modes;
 mod theme;
 mod toast;
@@ -93,6 +95,20 @@ enum Target {
     SetLauncherOpacity(Option<f32>),
     /// Reset remembered launcher position back to screen center.
     ResetLauncherPosition,
+    /// A Rust Companion Suite app (Arke, Argus, FrameRust) in `suite` mode or contextual install cards.
+    SuiteApp { id: String, installed: bool, exe: Option<PathBuf> },
+    /// Download & install every missing Rust Companion Suite app.
+    SuiteInstallAll,
+    /// Dismissible Home prompt when one or more Core Trio Rust companions aren't installed yet.
+    SuitePrompt,
+    /// Add a line or checklist item to the persistent scratchpad (`note <text>`).
+    NoteAdd(String),
+    /// Existing line in `%APPDATA%\arklight\scratchpad.md`.
+    NoteLine { index: usize, text: String },
+    /// Snapshot all visible desktop windows under a named layout (`layout save <name>`).
+    LayoutSave(String),
+    /// Restore a saved multi-monitor window layout (`layout <name>`).
+    LayoutApply { name: String, count: usize },
     Quit,
 }
 
@@ -152,8 +168,8 @@ impl Global for UpdateState {}
 enum Wake {
     /// Another launch of the program. That should always bring it up, and never close it.
     Show,
-    /// The Windows key or the Start button, by way of the shell.
-    Shell,
+    /// The Windows key, Start button, or Scratchpad hotkey (`Win+Shift+N`) via the shell.
+    Shell(Option<String>),
     Hotkey,
 }
 
@@ -187,7 +203,12 @@ fn main() {
         move || drop(wake.try_send(why()))
     };
     extras::on_show_requested(show_signal, waker(|| Wake::Show));
-    let shell_bridge_init = smooth_shell::start_shell(trial, Arc::new(waker(|| Wake::Shell))).ok();
+    let shell_wake = wake.clone();
+    let shell_bridge_init = smooth_shell::start_shell(
+        trial,
+        Arc::new(move |prefix| drop(shell_wake.try_send(Wake::Shell(prefix.map(ToString::to_string))))),
+    )
+    .ok();
 
     let on_hotkey = waker(|| Wake::Hotkey);
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
@@ -249,7 +270,8 @@ fn main() {
                 while let Ok(why) = woken.recv().await {
                     cx.update(|cx| match why {
                         Wake::Show => launcher::show(cx),
-                        Wake::Shell => toggle(cx),
+                        Wake::Shell(Some(prefix)) => launcher::open_with_query(cx, &prefix),
+                        Wake::Shell(None) => toggle(cx),
                         Wake::Hotkey => {
                             extras::close_stray_window_menu();
                             toggle(cx);

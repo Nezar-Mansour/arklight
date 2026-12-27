@@ -32,6 +32,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
                 let body_h = if plans(st).next().is_none() && !st.cfg.modules.muse_pill { 210.0 } else { (muse_h + plans_height(st)).max(150.0) };
                 (404.0, (PAD * 2.0 + 34.0 + body_h).min(max).min(640.0))
             }
+            Island::AiChat => (416.0, 218.0),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -135,6 +136,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
+        Island::AiChat => ai_chat_panel(ui, a),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
@@ -284,6 +286,60 @@ fn plan_height(p: &Plan, now: i64) -> f32 {
 }
 fn plans_height(st: &State) -> f32 {
     plans(st).map(|p| plan_height(p, utc(st))).sum()
+}
+
+fn ai_chat_panel(ui: &mut Ui, mut a: Rect) {
+    use smooth_platform::ai_chat::AiProvider;
+    let (st, c) = (ui.st, ui.c);
+    let provider = st.ai_provider;
+    let accent = provider_color(provider);
+    let idx = AiProvider::ALL.iter().position(|p| *p == provider).unwrap_or(0);
+
+    let mut head = a.cut_top(26.0);
+    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    ui.text("AI Quick Chat", head, 15.0, 600, c.text);
+    a.cut_top(10.0);
+
+    // Provider selector: Antigravity | Claude Code | Codex
+    let segs: Vec<(String, bool, Act)> = AiProvider::ALL
+        .into_iter()
+        .map(|p| (p.name().to_string(), p == provider, Act::AiChatPick(p)))
+        .collect();
+    ui.segments(a.cut_top(34.0), &segs);
+    a.cut_top(10.0);
+
+    // Status line showing cached CLI binary readiness (populated once when panel opens).
+    let status = match &st.ai_cli[idx] {
+        Some(exe) => format!("{} ready ({exe}) · opens in Windows Terminal", provider.name()),
+        None => format!("{} CLI not found on PATH — Open App still works", provider.name()),
+    };
+    let mut srow = a.cut_top(18.0);
+    let dot = srow.cut_left(12.0);
+    ui.p.circle(dot.cx(), dot.cy(), 3.6, accent);
+    srow.cut_left(4.0);
+    ui.text(&status, srow, 11.5, 400, c.dim);
+    a.cut_top(8.0);
+
+    // Prompt input field
+    let hint = format!("Ask {}… (or leave blank & press Enter)", provider.name());
+    ui.field(a.cut_top(38.0), Field::AiPrompt, &hint, Some(g::CODE), 13.0);
+    a.cut_top(12.0);
+
+    // Footer actions: Start Chat (Enter), Continue Last, Open App
+    let mut foot = a.cut_top(34.0);
+    let app_w = ui.p.measure("Open App", 12.5, 600) + 26.0;
+    ui.button(foot.cut_right(app_w), None, "Open App", Kind::Normal, Act::AiChatApp(provider));
+    foot.cut_right(8.0);
+    let cont_w = ui.p.measure("Continue", 12.5, 600) + 26.0;
+    ui.button(foot.cut_right(cont_w), None, "Continue", Kind::Normal, Act::AiChatStart { provider, resume: true });
+    foot.cut_right(8.0);
+    ui.button(
+        foot,
+        Some(g::PLAY),
+        &format!("Start {} Chat", provider.short()),
+        Kind::Primary,
+        Act::AiChatStart { provider, resume: false },
+    );
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {

@@ -71,6 +71,16 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// Arklight's built-in Liquid Glass snipper finished exporting a capture.
     Snipped { path: Option<String>, saved_as: bool },
+    /// Offline WinRT OCR text extraction finished.
+    OcrDone(Result<String, String>),
+    /// A newly finished file landed in `%USERPROFILE%\Downloads`.
+    Downloaded(String),
+    /// Timestamped LRCLIB lyrics lookup finished for the given track key.
+    Lyrics(String, Option<smooth_core::lyrics::SyncedLyrics>),
+    /// Live Rust Companion Suite installation status snapshot.
+    SuiteStatus(Vec<os::suite::CompanionState>),
+    /// Official companion installer finished launching (or failed).
+    SuiteInstalled(String, Result<String, String>),
     /// Live local Pyroclast / Muse Glimmer telemetry.
     Muse(smooth_core::muse::MuseStatus),
     /// Command sent from Arklight's GPUI frontend.
@@ -540,5 +550,67 @@ pub fn choose_icon(link: &Link, id: String) {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
+    });
+}
+
+/// Fetch synced LRC lyrics from LRCLIB (cached in-memory per track key so re-plays cost 0 requests).
+pub fn lyrics(link: &Link, key: String, title: String, artist: String, duration: f64) {
+    static CACHE: Mutex<Vec<(String, Option<smooth_core::lyrics::SyncedLyrics>)>> = Mutex::new(vec![]);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((_, hit)) = g.iter().find(|(k, _)| *k == key) {
+            link.send(Msg::Lyrics(key, hit.clone()));
+            return;
+        }
+    }
+    let Some(url) = smooth_core::lyrics::lrclib_url(&title, &artist, duration) else {
+        link.send(Msg::Lyrics(key, None));
+        return;
+    };
+    let link = link.clone();
+    thread("lyrics", move || {
+        let parsed = os::web::get(&url)
+            .ok()
+            .and_then(|json| smooth_core::lyrics::parse_lrclib(key.clone(), &json));
+        if let Ok(mut g) = CACHE.lock() {
+            if g.len() > 64 {
+                g.remove(0);
+            }
+            g.retain(|(k, _)| *k != key);
+            g.push((key.clone(), parsed.clone()));
+        }
+        link.send(Msg::Lyrics(key, parsed));
+    });
+}
+
+/// Refresh installed status for the Core Trio Rust Companion Suite (Arke, Argus, FrameRust).
+pub fn suite_status(link: &Link) {
+    let link = link.clone();
+    thread("suite-status", move || {
+        link.send(Msg::SuiteStatus(os::suite::status_all()));
+    });
+}
+
+/// Download and launch the latest official GitHub release installer for a companion app.
+pub fn install_companion(link: &Link, id: String) {
+    let link = link.clone();
+    thread("suite-install", move || {
+        let res = os::suite::install_companion(&id);
+        link.send(Msg::SuiteInstalled(id, res));
+        link.send(Msg::SuiteStatus(os::suite::status_all()));
+    });
+}
+
+/// Extract text from an image file on disk using offline Windows OCR and copy it to the clipboard.
+pub fn ocr_file(link: &Link, path: String) {
+    let link = link.clone();
+    thread("ocr-file", move || {
+        let res = std::fs::read(&path)
+            .map_err(|e| format!("Could not read image: {e}"))
+            .and_then(|bytes| os::image::decode(&bytes, 0).map_err(|e| format!("Could not decode image: {e}")))
+            .and_then(|px| os::ocr::recognize(&px));
+        if let Ok(ref text) = res {
+            os::clipboard::write(0, &os::clipboard::Clip::Text(text.clone()));
+        }
+        link.send(Msg::OcrDone(res));
     });
 }

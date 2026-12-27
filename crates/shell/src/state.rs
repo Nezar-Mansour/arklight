@@ -29,7 +29,9 @@ pub enum What {
     Code,
     /// What was copied, to choose from.
     Clips,
-    /// The screenshot that was just taken.
+    /// Floating Dropover-style staging shelf for batching drags.
+    Shelf,
+    /// The screenshot or download that was just taken.
     Shot,
     /// A new version, and what is new in it.
     Update,
@@ -73,6 +75,7 @@ pub enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Modules,
+    Suite,
     General,
     Look,
     Bar,
@@ -86,7 +89,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 12] = [Page::Modules, Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 13] = [Page::Modules, Page::Suite, Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +117,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// Quick prompt box in the AI Chat widget (AGY, Claude Code, Codex).
+    AiPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,9 +183,24 @@ pub enum Act {
     StashPin(u64),
     StashDelete(u64),
     StashClear,
+    ShelfAdd(u64),
+    ShelfRemove(u64),
+    ShelfCopyAll,
+    ShelfZip,
+    ShelfClear,
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
+    /// Extract text from a saved picture with offline WinRT OCR.
+    OcrImage(String),
+    /// Download & launch an official Rust Companion Suite installer (`arke`, `argus`, `framerust`).
+    InstallCompanion(String),
+    /// Select an AI provider and open the AI Quick Chat widget (`Island::AiChat`).
+    AiChatPick(os::ai_chat::AiProvider),
+    /// Launch an interactive CLI chat with the chosen AI provider (fresh or continue last).
+    AiChatStart { provider: os::ai_chat::AiProvider, resume: bool },
+    /// Focus or launch the native desktop app for Antigravity, Claude, or Codex.
+    AiChatApp(os::ai_chat::AiProvider),
     TodoDone(usize),
     TodoDelete(usize),
     NoteOpen(u32),
@@ -311,13 +331,15 @@ pub struct Code {
     pub until: Instant,
 }
 
-/// A screenshot the pill has on offer.
+/// A screenshot or finished download the pill has on offer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shot {
     pub id: u64,
     pub until: Instant,
     /// Its picture is still on the way there.
     pub away: bool,
+    /// True when offered from the live Downloads watcher rather than a screenshot.
+    pub is_download: bool,
 }
 
 /// What the pill is showing while closed; the first that applies.
@@ -364,6 +386,8 @@ pub struct State {
 
     pub track: Option<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
+    pub lyrics: Option<smooth_core::lyrics::SyncedLyrics>,
+    pub lyrics_key: String,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub net: os::net::Net,
@@ -394,8 +418,14 @@ pub struct State {
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
     pub stash: Stash,
+    pub shelf: crate::shelf::Shelf,
+    pub suite: Vec<os::suite::CompanionState>,
+    pub suite_busy: HashSet<String>,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
+    pub ai_provider: os::ai_chat::AiProvider,
+    /// Cached CLI binary filename for `[Antigravity, Claude, Codex]`, populated when AI Quick Chat opens.
+    pub ai_cli: [Option<String>; 3],
     pub found: crate::jobs::Found,
     pub muse: smooth_core::muse::MuseStatus,
     pub github: Vec<(Date, u8, u32)>,
@@ -453,6 +483,8 @@ impl State {
             wanted: Default::default(),
             track: None,
             cover: None,
+            lyrics: None,
+            lyrics_key: String::new(),
             levels: Default::default(),
             sound: Default::default(),
             net: Default::default(),
@@ -478,8 +510,13 @@ impl State {
             own: vec![],
             todos: vec![],
             stash: Default::default(),
+            shelf: Default::default(),
+            suite: vec![],
+            suite_busy: Default::default(),
             screen: Default::default(),
             accounts: vec![],
+            ai_provider: os::ai_chat::AiProvider::Antigravity,
+            ai_cli: [None, None, None],
             found: Default::default(),
             muse: Default::default(),
             github: vec![],

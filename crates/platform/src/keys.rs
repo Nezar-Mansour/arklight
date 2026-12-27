@@ -31,6 +31,14 @@ pub enum Key {
     Mute,
     /// PrintScreen: open Arklight's Liquid Glass snipper.
     Snip,
+    /// Win+Shift+T: drag-select text on screen and extract with offline Windows OCR.
+    Ocr,
+    /// Win+Shift+D: toggle Arklight's floating Drop Shelf.
+    DropShelf,
+    /// Win+Shift+N: open Arklight's persistent Scratchpad.
+    Scratchpad,
+    /// Win+Ctrl+T: pin or unpin the active window always-on-top.
+    StayOnTop,
 }
 
 /// Lone Windows key tap + `Win+S` / `Win+Q` (routes to Arklight launcher or Smooth Start).
@@ -49,6 +57,14 @@ pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static SNIP_WATCH: AtomicBool = AtomicBool::new(true);
 /// Intercept `PrintScreen` to launch Arklight's built-in Liquid Glass snipper.
 pub static SNIP_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Intercept `Win+Shift+T` for instant offline OCR text capture.
+pub static OCR_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Intercept `Win+Shift+D` to toggle the floating Drop Shelf.
+pub static DROP_SHELF: AtomicBool = AtomicBool::new(false);
+/// Intercept `Win+Shift+N` to open Arklight's persistent Scratchpad.
+pub static SCRATCHPAD: AtomicBool = AtomicBool::new(false);
+/// Intercept `Win+Ctrl+T` to toggle always-on-top on the active window.
+pub static STAY_ON_TOP: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -101,6 +117,10 @@ struct On {
     volume: bool,
     clips: bool,
     snip_capture: bool,
+    ocr: bool,
+    drop_shelf: bool,
+    scratchpad: bool,
+    stay_on_top: bool,
     switching: bool,
 }
 
@@ -159,9 +179,9 @@ impl Machine {
                     }
                 } else {
                     self.win = false;
-                    if !self.used && (on.win_tap || self.kept) {
+                    if self.kept || (!self.used && on.win_tap) {
                         out.mask = true;
-                        if !self.kept {
+                        if !self.kept && !self.used {
                             out.key = Some(Key::Win);
                         }
                     }
@@ -220,7 +240,12 @@ impl Machine {
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
         }
         if self.win {
-            if !self.alt && !self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RCONTROL.0 as usize] {
+            let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+            if !self.alt && ctrl && !self.shift && vk == 0x54 && on.stay_on_top {
+                self.kept = true;
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::StayOnTop) };
+            }
+            if !self.alt && !ctrl {
                 let k = match vk {
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
                     0x31..=0x39 if on.bar_apps => Some(Key::App(vk as usize - 0x31, self.shift)),
@@ -228,6 +253,12 @@ impl Machine {
                     0x42 if on.quick && !self.shift => Some(Key::Tray),
                     // Win+Shift+S is a screenshot and stays with Windows.
                     0x53 | 0x51 if on.win_tap && !self.shift => Some(Key::Search),
+                    // Win+Shift+T: offline OCR text extractor.
+                    0x54 if on.ocr && self.shift => Some(Key::Ocr),
+                    // Win+Shift+D: floating Drop Shelf.
+                    0x44 if on.drop_shelf && self.shift => Some(Key::DropShelf),
+                    // Win+Shift+N: persistent Scratchpad.
+                    0x4E if on.scratchpad && self.shift => Some(Key::Scratchpad),
                     _ => None,
                 };
                 if let Some(k) = k {
@@ -284,6 +315,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     snip_capture: SNIP_CAPTURE.load(Relaxed),
+                    ocr: OCR_CAPTURE.load(Relaxed),
+                    drop_shelf: DROP_SHELF.load(Relaxed),
+                    scratchpad: SCRATCHPAD.load(Relaxed),
+                    stay_on_top: STAY_ON_TOP.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
@@ -363,7 +398,34 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_tap: true, bar_apps: true, quick: true, alt_tab: true, volume: true, clips: true, snip_capture: true, switching: false };
+    const ALL: On = On {
+        win_tap: true,
+        bar_apps: true,
+        quick: true,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        snip_capture: true,
+        ocr: true,
+        drop_shelf: true,
+        scratchpad: true,
+        stay_on_top: true,
+        switching: false,
+    };
+    const OFF: On = On {
+        win_tap: false,
+        bar_apps: false,
+        quick: false,
+        alt_tab: false,
+        volume: false,
+        clips: false,
+        snip_capture: false,
+        ocr: false,
+        drop_shelf: false,
+        scratchpad: false,
+        stay_on_top: false,
+        switching: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -380,7 +442,7 @@ mod tests {
     #[test]
     fn independent_flags_isolate_shortcuts() {
         // Only Win tap enabled: Win+1 and Win+A stay with Windows, lone Win triggers Key::Win.
-        let win_only = On { win_tap: true, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: false, switching: false };
+        let win_only = On { win_tap: true, ..OFF };
         let v = run(&mut Machine::default(), &win_only, &[(LWIN, true), (0x31, true), (0x31, false), (LWIN, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()), "Win+1 must pass through when bar_apps is off");
         let v = run(&mut Machine::default(), &win_only, &[(LWIN, true), (0x41, true), (0x41, false), (LWIN, false)]);
@@ -458,13 +520,12 @@ mod tests {
     }
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win_tap: false, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: false, switching: false };
-        let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true), (VK_SNAPSHOT.0, true)]);
+        let v = run(&mut Machine::default(), &OFF, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true), (VK_SNAPSHOT.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }
     #[test]
     fn printscreen_opens_snipper_when_enabled() {
-        let on = On { snip_capture: true, ..On { win_tap: false, bar_apps: false, quick: false, alt_tab: false, volume: false, clips: false, snip_capture: true, switching: false } };
+        let on = On { snip_capture: true, ..OFF };
         let v = run(&mut Machine::default(), &on, &[(VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, false)]);
         assert_eq!(v[0], Verdict { swallow: true, mask: false, key: Some(Key::Snip) });
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: None }, "repeats do not re-trigger");
@@ -472,5 +533,29 @@ mod tests {
         // Alt+PrintScreen stays untouched.
         let v = run(&mut Machine::default(), &on, &[(ALT, true), (VK_SNAPSHOT.0, true), (VK_SNAPSHOT.0, false), (ALT, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn ocr_shelf_scratchpad_and_stay_on_top_hotkeys() {
+        let shift = VK_LSHIFT.0;
+        let ctrl = VK_LCONTROL.0;
+        // Win+Shift+T -> Ocr
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (shift, true), (0x54, true), (0x54, false), (shift, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::Ocr) });
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+        // Win+Shift+D -> DropShelf
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (shift, true), (0x44, true), (0x44, false), (shift, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::DropShelf) });
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+        // Win+Shift+N -> Scratchpad
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (shift, true), (0x4E, true), (0x4E, false), (shift, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::Scratchpad) });
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+        // Win+Ctrl+T -> StayOnTop (both Win-first and Ctrl-first)
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (ctrl, true), (0x54, true), (0x54, false), (ctrl, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::StayOnTop) });
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+        let v = run(&mut Machine::default(), &ALL, &[(ctrl, true), (LWIN, true), (0x54, true), (0x54, false), (LWIN, false), (ctrl, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::StayOnTop) });
+        assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None });
     }
 }

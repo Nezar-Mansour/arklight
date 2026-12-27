@@ -43,14 +43,14 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(What::Start) if self.st.cfg.modules.start_uses_arklight && self.has_launcher() => {
-                self.trigger_launcher();
+                self.trigger_launcher(None);
             }
             Act::Open(w) => {
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
             }
             Act::Toggle(What::Start) if self.st.cfg.modules.start_uses_arklight && self.has_launcher() => {
-                self.trigger_launcher();
+                self.trigger_launcher(None);
             }
             Act::Toggle(w) => {
                 if self.is_open(&w, at.monitor) && !self.soft {
@@ -190,6 +190,63 @@ impl App {
             Act::StashClear => {
                 let gone = self.st.stash.clear();
                 self.forget_pictures(gone);
+            }
+            Act::ShelfAdd(id) => {
+                if let Some(item) = self.st.stash.get(id).cloned() {
+                    let added = self.st.shelf.add_stash(&item);
+                    self.dirty |= topic::LISTS | topic::VIEW;
+                    self.open(What::Shelf, Some(at.monitor), None);
+                    if added == 0 {
+                        self.say("Drop Shelf", "Already staged on Drop Shelf");
+                    }
+                }
+            }
+            Act::ShelfRemove(id) => {
+                self.st.shelf.remove(id);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::ShelfCopyAll => self.copy_shelf(),
+            Act::ShelfZip => self.zip_shelf(),
+            Act::ShelfClear => {
+                self.st.shelf.clear();
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::OcrImage(path) => {
+                self.close(false);
+                self.say("Extracting text…", "Running offline Windows OCR");
+                jobs::ocr_file(&self.link, path);
+            }
+            Act::InstallCompanion(id) => {
+                if self.st.suite_busy.insert(id.clone()) {
+                    let name = smooth_core::suite::Companion::by_id(&id).map_or(id.as_str(), |c| c.name);
+                    self.say("Rust Suite", &format!("Downloading {name}…"));
+                    jobs::install_companion(&self.link, id);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::AiChatPick(provider) => {
+                let already = self.panel() == Some(&What::Widget(smooth_core::config::Island::AiChat));
+                self.st.ai_provider = provider;
+                self.dirty |= topic::VIEW | topic::EDIT;
+                if !already {
+                    self.open(What::Widget(smooth_core::config::Island::AiChat), Some(at.monitor), Some(at.from));
+                }
+                self.set_field(Some(Field::AiPrompt));
+            }
+            Act::AiChatStart { provider, resume } => {
+                let prompt = if resume {
+                    None
+                } else {
+                    let text = self.st.draft(Field::AiPrompt).trim().to_string();
+                    self.st.drafts.insert(Field::AiPrompt, TextBox::default());
+                    (!text.is_empty()).then_some(text)
+                };
+                self.close(false);
+                self.start_ai_chat(provider, prompt, resume);
+            }
+            Act::AiChatApp(provider) => {
+                self.close(false);
+                self.open_ai_app(provider);
             }
             Act::TodoDone(i) => {
                 if let Some(t) = self.st.todos.get_mut(i) {
@@ -540,6 +597,10 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::AiPrompt => {
+                let provider = self.st.ai_provider;
+                self.act(Act::AiChatStart { provider, resume: false }, self.keyboard());
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };

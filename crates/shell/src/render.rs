@@ -224,7 +224,7 @@ fn copy(st: &mut State) {
     put(StashKind::Files(vec![r"C:\Windows\notepad.exe".into(), r"C:\Windows\win.ini".into()]), 120, None);
     put(StashKind::Text("https://www.rust-lang.org/learn".into()), 50, None);
     if let Some(i) = st.stash.items.iter().find(|i| i.shot()) {
-        st.shot = Some(Shot { id: i.id, until: Instant::now() + Duration::from_secs(60), away: false });
+        st.shot = Some(Shot { id: i.id, until: Instant::now() + Duration::from_secs(60), away: false, is_download: false });
     }
 }
 

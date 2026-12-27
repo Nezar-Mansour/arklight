@@ -1708,6 +1708,9 @@ pub struct LauncherPrefs {
     /// Remembered top-left launcher origin in logical pixels (`None` = centered on screen).
     #[serde(default)]
     pub pos: Option<(f32, f32)>,
+    /// True after the user dismisses the Home Rust Suite companion recommendation card.
+    #[serde(default)]
+    pub dismissed_suite_tip: bool,
 }
 
 impl LauncherPrefs {
@@ -1720,6 +1723,88 @@ impl LauncherPrefs {
     pub fn save_async(&self) {
         save_in_background("prefs.json", serde_json::to_string_pretty(self).ok().map(|json| json + "\n"));
     }
+}
+
+// ---------- Instant Image Tools (Compress for Discord, Resize 50%, Beautify Frame) ----------
+
+fn unique_sibling(path: &Path, suffix: &str, ext: &str) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let first = parent.join(format!("{stem}{suffix}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=99 {
+        let cand = parent.join(format!("{stem}{suffix}_{n}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
+
+/// Re-encode an image to a Discord-friendly JPEG strictly under 8 MB, downscaling progressively if needed.
+pub fn compress_image_for_discord(path: &Path) -> Result<(PathBuf, u64), String> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+    const LIMIT: usize = 7_800_000;
+
+    let mut img = image::open(path).map_err(|e| format!("Could not open image: {e}"))?;
+    let mut best = Vec::new();
+    for step in 0..5 {
+        let rgb = img.to_rgb8();
+        let quality = if step == 0 { 84 } else { 76 };
+        let mut buf = Vec::new();
+        JpegEncoder::new_with_quality(&mut buf, quality)
+            .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        best = buf;
+        if best.len() <= LIMIT || img.width().max(img.height()) <= 960 {
+            break;
+        }
+        let nw = ((img.width() as f32 * 0.78).round() as u32).max(1);
+        let nh = ((img.height() as f32 * 0.78).round() as u32).max(1);
+        img = img.resize(nw, nh, FilterType::Triangle);
+    }
+    let dest = unique_sibling(path, "_compressed", "jpg");
+    std::fs::write(&dest, &best).map_err(|e| format!("Could not write compressed image: {e}"))?;
+    Ok((dest, best.len() as u64))
+}
+
+/// Resize an image to 50% of its original dimensions using high-quality Lanczos3 filtering.
+pub fn resize_image_half(path: &Path) -> Result<(PathBuf, u32, u32), String> {
+    use image::imageops::FilterType;
+    let img = image::open(path).map_err(|e| format!("Could not open image: {e}"))?;
+    let nw = (img.width() / 2).max(1);
+    let nh = (img.height() / 2).max(1);
+    let resized = img.resize_exact(nw, nh, FilterType::Lanczos3);
+    let dest = unique_sibling(path, "_50pct", "png");
+    resized.save(&dest).map_err(|e| format!("Could not save resized PNG: {e}"))?;
+    Ok((dest, nw, nh))
+}
+
+/// Wrap an existing image in Arklight's Liquid Glass studio gradient & rounded-shadow mockup frame.
+pub fn beautify_image_file(path: &Path, accent: smooth_shell::ShellColor) -> Result<PathBuf, String> {
+    let img = image::open(path).map_err(|e| format!("Could not open image: {e}"))?.to_rgba8();
+    let (w, h) = (img.width(), img.height());
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for px in img.pixels() {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    let framed = smooth_shell::beautify_pixels(
+        &smooth_platform::image::Pixels { w, h, bgra },
+        smooth_shell::Beautify::Aurora,
+        accent,
+    );
+    let mut rgba = Vec::with_capacity(framed.bgra.len());
+    for chunk in framed.bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+    }
+    let out_img = image::RgbaImage::from_raw(framed.w, framed.h, rgba)
+        .ok_or_else(|| "Could not assemble framed image".to_string())?;
+    let dest = unique_sibling(path, "_framed", "png");
+    out_img.save(&dest).map_err(|e| format!("Could not save framed PNG: {e}"))?;
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -1877,5 +1962,28 @@ mod tests {
         assert!(found2.iter().any(|h| h.name == "Zed" && h.exe == zed_direct));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_tools_compress_resize_and_beautify_files() {
+        let dir = std::env::temp_dir().join(format!("arklight-imgtools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.png");
+        let img = image::RgbaImage::from_pixel(80, 60, image::Rgba([40, 120, 220, 255]));
+        img.save(&src).unwrap();
+
+        let (comp, size) = compress_image_for_discord(&src).unwrap();
+        assert!(comp.is_file() && size > 0 && size < 7_800_000);
+
+        let (half, nw, nh) = resize_image_half(&src).unwrap();
+        assert!(half.is_file() && nw == 40 && nh == 30);
+
+        let framed = beautify_image_file(&src, smooth_shell::ShellColor::parse("#7aa2f7").unwrap()).unwrap();
+        assert!(framed.is_file());
+        let fimg = image::open(&framed).unwrap();
+        assert!(fimg.width() > 80 && fimg.height() > 60);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

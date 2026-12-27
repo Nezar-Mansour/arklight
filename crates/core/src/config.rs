@@ -93,6 +93,7 @@ pub enum Island {
     Disk,
     Network,
     Ai,
+    AiChat,
     Github,
     ScreenTime,
     Wallpaper,
@@ -109,6 +110,7 @@ impl Island {
         Island::Disk,
         Island::Network,
         Island::Ai,
+        Island::AiChat,
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
@@ -156,6 +158,12 @@ pub struct Modules {
     pub screenshot_flyin: bool,
     /// Intercept PrintScreen with Arklight's built-in Liquid Glass snipper & annotator.
     pub replace_printscreen: bool,
+    /// Watch `%USERPROFILE%\Downloads` and fly newly finished downloads into the Dynamic Island Pill.
+    pub downloads_flyin: bool,
+    /// Show live synced song lyrics (LRCLIB) in the Home media card and Media Pill.
+    pub live_lyrics: bool,
+    /// Enable the floating Dropover-style Drop Shelf (`Win+Shift+D`) for batching drags.
+    pub drop_shelf: bool,
     /// Route the Windows key & Start button to Arklight's Raycast-style GPUI launcher.
     pub start_uses_arklight: bool,
     /// Show live Pyroclast / Muse Glimmer (`:11437`) telemetry in the AI island & pill.
@@ -175,6 +183,9 @@ impl Default for Modules {
             alt_tab: true,
             screenshot_flyin: true,
             replace_printscreen: true,
+            downloads_flyin: true,
+            live_lyrics: true,
+            drop_shelf: true,
             start_uses_arklight: true,
             muse_pill: true,
             muse_url: "http://127.0.0.1:11437".into(),

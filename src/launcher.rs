@@ -53,7 +53,10 @@ pub(crate) fn is_sticky_mode(query: &str) -> bool {
         return true;
     }
     const PREFIXES: &[&str] = &[
-        "clip", "arke", "shell", "bar", "modules", "module", "vol", "volume", "audio", "sound", "mixer", "quick",
+        "clip", "arke", "shell", "bar", "modules", "module", "suite", "bundle", "companions", "rust-suite",
+        "note", "notes", "scratch", "scratchpad", "layout", "layouts", "workspace", "workspaces",
+        "shelf", "dropshelf", "drop", "ocr", "chat", "aichat",
+        "vol", "volume", "audio", "sound", "mixer", "quick",
         "bright", "brightness", "qs", "pick", "color", "colour", "usage", "ai", "muse", "limits", "timer", "focus",
         "pomodoro", "todo", "todos", "agenda", "task", "otp", "2fa", "code", "codes", "media", "now", "music",
         "playing", "glass", "fade", "opacity", "transparent", "ps", "kill", "tor", "torrent", "proj", "win",
@@ -257,6 +260,8 @@ pub(crate) struct Launcher {
     dragging_count: Option<usize>,
     /// Arke v0.14.0 active selection and open tabs snapshot.
     arke_state: arke::ArkeState,
+    /// Core Trio Rust companions not yet detected on this PC (checked once when opening).
+    suite_missing: Vec<&'static str>,
     /// Contextual Action Panel overlay (`Ctrl+K` / `Alt+Enter` / right-click).
     action_panel: Option<ActionPanelState>,
     /// Inline Argus process detail inspector.
@@ -358,6 +363,11 @@ impl Launcher {
             just_dragged: false,
             dragging_count: None,
             arke_state: arke::ArkeState::default(),
+            suite_missing: smooth_shell::suite_status_all()
+                .into_iter()
+                .filter(|s| !s.installed)
+                .map(|s| s.id)
+                .collect(),
             action_panel: None,
             inspector: None,
             rename_prompt: None,
@@ -464,6 +474,19 @@ pub(crate) fn show(cx: &mut App) {
     if !open {
         toggle(cx);
     }
+}
+
+/// Opens (or focuses) the launcher directly into a specific mode query (e.g. `"note "` from `Win+Shift+N`).
+pub(crate) fn open_with_query(cx: &mut App, query: &str) {
+    if cx.has_global::<LastLauncherMode>() {
+        cx.global_mut::<LastLauncherMode>().0 = Some((query.to_string(), Instant::now()));
+    }
+    if let Some(handle) = cx.global::<OpenWindow>().0
+        && handle.update(cx, |_, window, _| window.remove_window()).is_ok()
+    {
+        cx.global_mut::<OpenWindow>().0 = None;
+    }
+    toggle(cx);
 }
 
 pub(crate) fn toggle(cx: &mut App) {

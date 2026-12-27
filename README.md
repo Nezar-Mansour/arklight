@@ -6,25 +6,39 @@ Every shell module can be switched **ON or OFF independently** at runtime — vi
 
 ## Highlights (Launcher + Embedded Shell)
 
+### One-Line Rust Companion Suite Installer
+Arklight pairs natively with the **Core Rust Desktop Trio** — **[Arke](https://github.com/Koimsurai/Arke)** (File Manager), **[Argus](https://github.com/Ray-lea/Argus)** (Task Manager), and **[FrameRust](https://github.com/aliumutidiz/frame-rust)** (Live Wallpapers). Install everything from their official GitHub Releases in one command, or type `suite` inside Arklight (or open **Settings → Rust Suite**) at any time:
+
+```powershell
+irm https://raw.githubusercontent.com/Nezar-Mansour/arklight/main/scripts/install-suite.ps1 | iex
+```
+
 ### Arklight GPUI Launcher (`Alt+Space` or `Win`)
 - **Apps & Games**: Start menu + Store apps + Steam & Epic games with real icons, install-folder jumps, store links, and PCGamingWiki
 - **Arke Files, Archives & Tabs** ([Arke](https://github.com/Koimsurai/Arke)): instant file search, archive browsing (`pack.zip\`) & extraction, open tab/remote switcher (`arke`), active selection at top, dynamic Open With (VS Code, Cursor, Zed, RENotepad, etc.), rename, properties, Recycle Bin, and LLM explain/summarize
 - **Argus Processes (`ps` / `kill`)** ([Argus](https://github.com/Ray-lea/Argus)): live CPU/RAM/GPU usage, `ps mem`, `ps gpu`, `ps group`, inline inspector, restart, priority, and tree/bulk/admin kill
+- **Rust Companion Suite Hub (`suite`)**: live installed detection + 1-click official GitHub Release installers for Arke, Argus, and FrameRust, with contextual install cards if a tool isn't installed yet
+- **Persistent Scratchpad (`note` / `Win+Shift+N`)**: instant markdown notes & toggleable checklists (`- [ ]`) saved to `%APPDATA%\arklight\scratchpad.md`
+- **Multi-Monitor Window Layouts (`layout`)**: snapshot & restore open windows across every monitor (`layout save Coding`), plus instant **Stay-On-Top (`Win+Ctrl+T`)**
+- **Screenshots Grid (`ss` / `screenshots`) & Instant Image Tools**: multi-select (`Ctrl+Click` / `Shift+Click`), Explorer-grade multi-file drag-out, Pin Open (`Ctrl+P`), 60s Mode Memory, plus 1-click **Beautify Mockup Frame**, **Compress for Discord (< 8 MB)**, **Resize 50%**, and **Offline OCR**
 - **rustTorrent (`tor` / `torrent`)**: live torrent progress, speeds, pause/resume, and folder jumps via rtbit API
 - **Tier 3 Script Extensions**: drop JSON manifests into `%APPDATA%\arklight\extensions\*.json` (`copy`, `toast`, `open-url`, `run`)
 - **Calculator & Currency/Unit Converter**: `12*7+3`, `100 usd to eur`, `$100`, `5 km in mi`, `72 f in c`, `100 mbps to mb/s` (offline-cached ExchangeRate-API)
 - **Local LLM Chat (`? question`)**: streams from local Pyroclast / Muse Glimmer (`http://127.0.0.1:11437`, the first model it lists, override with `ARKLIGHT_LLM_URL` / `ARKLIGHT_LLM_MODEL`) with `Thinking…` status and Bing web-search tool calling
-- **Snippets (`;`), Emoji & Textmoji (`:`), Screenshots Grid (`screenshots`), Git Projects (`proj`), Windows (`win`), PhoneBox (`notify `)**
+- **Snippets (`;`), Emoji & Textmoji (`:`), Git Projects (`proj`), Windows (`win`), PhoneBox (`notify `)**
 
 ### Embedded Smooth DirectComposition Shell (Individually Toggleable)
+- **Native Liquid Glass Snipper (`PrintScreen`) & Offline OCR (`Win+Shift+T`)**: window-hover snapping, custom region + 8 resize handles, Arrow / Box / Pen / Highlight / Mosaic Blur tools, Arke-powered zero-Explorer Save popover, **1-Click Studio Beautifier Frame (`M`)**, **Pin Floating Screenshot On-Screen (`Ctrl+P`)** with aspect-locked resize & scroll opacity, and **Offline Windows OCR (`T` / `Win+Shift+T`)**
+- **Floating Drop Shelf (`Win+Shift+D` / `shelf`)**: Dropover-style staging glass shelf — drag files onto the Dynamic Island Pill from anywhere, stack across folders, then drag all out in one motion, copy, or bundle into a pure-Rust ZIP archive
+- **Live Downloads Fly-In**: zero-CPU `ReadDirectoryChangesW` watcher on `%USERPROFILE%\Downloads` that flies newly finished downloads straight into the Dynamic Island Pill for instant drag-out, staging, or reveal in Arke
+- **Dedicated Media Bar Pill (`Island::Media`) & Live Synced Lyrics**: album art, direct Prev / Play-Pause / Next controls, live 5-band WASAPI waveform, and time-synced **LRCLIB** song lyrics in both the Media Pill and Home Media card
 - **Floating Glass Bar & Islands** (`modules.bar`): wallpaper-adaptive live blur or solid glass, app dock with magnification & window previews, clock/weather/status island, CPU/RAM/Disk/Network/GitHub/Screen Time/Wallpaper islands
-- **Taskbar Replacement & Auto-Hide Hover Mode** (`modules.replace_taskbar`, `bar.hide = "always"`): cleanly replaces the Windows taskbar, hosts system tray icons, and arms an orphaned recovery guard (`--watch`). Turn on **Auto-Hide Bar (Hover Edge, Full-Space Apps)** from `shell`, right-click bar, or Settings → Modules to remove the bar strip completely so apps take 100% full screen space and reveal the bar on hover at the bottom or top edge. Instant **"Restore Windows Taskbar"** & `arklight --restore` anytime.
-- **Dynamic Island Center Pill** (`modules.pill`): countdown timers & Focus mode, incoming notifications, 2FA/OTP login code grabber, volume OSD, screenshot fly-in, and live **Muse Glimmer (`:11437`)** generation readout
-- **Dedicated Media Bar Pill** (`Island::Media`): always-accessible glass pill right on the bar with album art, track title/artist, direct **Previous / Play-Pause / Next / Switch Player** buttons, and a live 5-band WASAPI audio waveform (draggable along the bar & independently toggleable)
+- **Taskbar Replacement & Auto-Hide Hover Mode** (`modules.replace_taskbar`, `bar.hide = "always"`): cleanly replaces the Windows taskbar, hosts system tray icons, and arms an orphaned recovery guard (`--watch`). Instant **"Restore Windows Taskbar"** & `arklight --restore` anytime.
+- **Dynamic Island Center Pill** (`modules.pill`): countdown timers & Focus mode, incoming notifications, 2FA/OTP login code grabber, volume OSD, screenshot & downloads fly-in, and live **Muse Glimmer (`:11437`)** generation readout
 - **Quick Settings (`Win+A` / `quick` / `vol` / `bright`)**: Wi-Fi scan & connect, Bluetooth radios & battery levels, master volume + output device switcher + per-app WASAPI audio mixer, DDC/CI external monitor brightness, Windows power modes, and **Screen Color Picker (`pick`)**
-- **Unified Rich Clipboard & File Stash (`Win+V` / `clip`)**: password-manager-safe history capturing text, images, screenshots, `#rrggbb` color swatches, copied files, links, and 2FA codes — synced 1:1 between `Win+V` and Arklight's `clip` mode, with drag-out to any app and Snipping Tool markup
+- **Unified Rich Clipboard & File Stash (`Win+V` / `clip`)**: password-manager-safe history capturing text, images, screenshots, `#rrggbb` color swatches, copied files, links, and 2FA codes — synced 1:1 between `Win+V` and Arklight's `clip` mode, with multi-select & drag-out to any app
 - **Live `Alt+Tab` Window Switcher** (`modules.alt_tab`): live DWM window thumbnails with type-to-filter, number shortcuts, and `Delete` to close
-- **AI Limits & Local Muse Telemetry (`usage` / `muse`)**: live loopback telemetry from Pyroclast / Muse Glimmer (`:11437`, respects `game-mode.on`) alongside Claude Code status line (`--claude-statusline`), Codex, T3 Code, and custom JSON/HTTPS quota feeds
+- **AI Limits, AI Quick Chat Pill & Local Muse Telemetry (`usage` / `chat` / `Island::AiChat`)**: dual-ring AI icons (5-hour + weekly), optional **AI Quick Chat Pill** on the bar to start or continue interactive chats with **Antigravity (AGY)**, **Claude Code**, or **Codex** (in Windows Terminal inside your active Arke folder, or desktop app), alongside live loopback telemetry from Pyroclast / Muse Glimmer (`:11437`)
 - **Timers, Focus, To-Dos & `.ics` Calendars (`timer`, `focus`, `todo`, `otp`, `media`)**: natural-language quick-add (`todo standup 14:30`, `timer 10m`, `focus 25m`), `.ics` calendar feeds, and 2FA code pasting
 
 ## Keyboard Modes & Shortcuts
@@ -32,18 +46,28 @@ Every shell module can be switched **ON or OFF independently** at runtime — vi
 | Trigger | Action |
 | --- | --- |
 | `Alt+Space` / `Win` | Open Arklight GPUI palette (`Ctrl+Alt+Space` if taken; `Win` routes to Arklight when `start_uses_arklight` is ON) |
-| `Win+V` / `clip` | Unified rich clipboard & file stash |
+| `PrintScreen` | Liquid Glass Snipper (`T` OCR, `M` Beautify Frame, `Ctrl+P` Pin Floating Shot, `Ctrl+S` Arke Save) |
+| `Win+Shift+T` / `ocr` | Instant offline Windows OCR text capture from screen |
+| `Win+Shift+D` / `shelf` | Toggle Floating Drop Shelf (batch drag-out & ZIP bundle) |
+| `Win+Shift+N` / `note` | Open Instant Persistent Scratchpad (`scratchpad.md`) |
+| `Win+Ctrl+T` | Pin / unpin active window always-on-top |
+| `Win+V` / `clip` | Unified rich clipboard & file stash (multi-select & drag-out) |
 | `Win+A` / `quick` / `bright` | Quick Settings, DDC/CI brightness, Wi-Fi, Bluetooth, Power Mode |
 | `Win+1…9` | Focus or launch app on bar (`Win+Shift+1…9` for new window) |
 | `Alt+Tab` | Live DWM window switcher with type-to-filter |
-| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 17 modules (incl. Auto-Hide Bar & Media Pill) |
+| `suite` / `bundle` | Rust Companion Suite Hub (1-click install/launch Arke, Argus, FrameRust) |
+| `layout` | Named multi-monitor window layouts (`layout save Coding`) |
+| `ss` / `screenshots` | Visual screenshots grid with multi-select, drag-out & image tools |
+| `shell` / `bar` | Live `[ON]`/`[OFF]` toggle control center for all 21 shell modules |
 | `vol` / `audio` | Master volume (`vol 65`), mute, output devices & per-app mixer |
 | `pick` / `color` | Magnified live Screen Color Picker (`#rrggbb`) |
+| `chat` | Start or continue an interactive chat with Antigravity (AGY), Claude Code, or Codex |
 | `usage` / `muse` | Live Muse Glimmer `:11437` telemetry & AI account limits |
 | `timer` / `focus` | Start/pause/stop countdown timers & Focus mode (`timer 10m`, `focus 25m`) |
 | `todo` / `agenda` | Natural-language quick-add To-Dos & calendar events |
 | `otp` / `code` | Paste recent 2FA/OTP codes from notifications |
-| `media` / `now` | GSMTC Now Playing controls & player switcher |
+| `media` / `now` | GSMTC Now Playing controls, live synced lyrics & player switcher |
+| `Ctrl+P` | Pin launcher open across clicks & copy actions |
 | `Ctrl+K` / `Alt+Enter` / Right-click | Contextual Action Panel with live filtering |
 | `Esc` | Layered back / close |
 

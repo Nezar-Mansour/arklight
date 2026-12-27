@@ -121,6 +121,30 @@ impl Launcher {
                 .detach();
                 false
             }
+            actions::ActionOutcome::RefreshList => {
+                self.action_panel = None;
+                let selected_ix = self.state.read(cx).selected_index();
+                self.rebuild(cx);
+                self.pending_select = selected_ix;
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::ResetQueryTo(prefix) => {
+                self.action_panel = None;
+                self.set_query_text(prefix, window, cx);
+                cx.notify();
+                false
+            }
+            actions::ActionOutcome::DismissSuiteTip => {
+                self.action_panel = None;
+                let prefs = &mut cx.global_mut::<PrefsState>().0;
+                prefs.dismissed_suite_tip = true;
+                prefs.save_async();
+                self.rebuild(cx);
+                cx.notify();
+                toast("Hidden Rust Suite tip (type 'suite' anytime)", cx);
+                false
+            }
             actions::ActionOutcome::SetLauncherOpacity(op) => {
                 self.action_panel = None;
                 let selected_ix = self.state.read(cx).selected_index();

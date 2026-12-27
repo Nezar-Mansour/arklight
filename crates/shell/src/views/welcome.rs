@@ -12,7 +12,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(34.0, 30.0);
     let mut foot = a.cut_bottom(40.0);
-    for i in 0..3u8 {
+    for i in 0..4u8 {
         let on = i == step;
         ui.p.fill(rect(foot.x + i as f32 * 14.0 + if i > step { 14.0 } else { 0.0 }, foot.cy() - 3.5, if on { 21.0 } else { 7.0 }, 7.0), 3.5, if on { c.accent } else { c.track });
     }
@@ -54,7 +54,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(0)));
             ui.button(next, None, tr("Continue"), Kind::Primary, Act::Open(What::Welcome(2)));
         }
-        _ => {
+        2 => {
             head(ui, &mut a, tr("How deep should it go?"), tr("Everything here can be undone with one click."));
             let g = &st.cfg.general;
             type Row<'a> = (&'a str, &'a str, bool, Act);
@@ -76,6 +76,31 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 ui.toggle(r, pad, 16.0, on, t, act);
             }
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(1)));
+            ui.button(next, None, tr("Continue"), Kind::Primary, Act::Open(What::Welcome(3)));
+        }
+        _ => {
+            head(ui, &mut a, "Complete your Rust Suite", "Optional open-source Rust companions that supercharge Arklight.");
+            for comp in smooth_core::suite::CORE {
+                let installed = st.suite.iter().any(|s| s.id == comp.id && s.installed);
+                let busy = st.suite_busy.contains(comp.id);
+                let r = a.cut_top(60.0).inset(0.0, 4.0);
+                ui.card(r);
+                let mut q = r.inset(14.0, 0.0);
+                let btn_r = q.cut_right(96.0).center(92.0, 30.0);
+                if installed {
+                    ui.p.fill(btn_r, 15.0, c.good.alpha(0.18));
+                    ui.center("Installed", btn_r, 12.0, 600, c.good);
+                } else if busy {
+                    ui.p.fill(btn_r, 15.0, c.track);
+                    ui.center("Installing…", btn_r, 12.0, 600, c.dim);
+                } else {
+                    ui.button(btn_r, None, "Install", Kind::Primary, Act::InstallCompanion(comp.id.into()));
+                }
+                q.cut_right(8.0);
+                ui.text(comp.name, rect(q.x, q.y + 7.0, q.w, 20.0), 13.5, 600, c.text);
+                ui.text(comp.tagline, rect(q.x, q.y + 27.0, q.w, 18.0), 11.5, 400, c.dim);
+            }
+            ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(2)));
             ui.button(next, None, tr("Start"), Kind::Primary, Act::Close);
         }
     }

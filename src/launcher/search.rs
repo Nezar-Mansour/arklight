@@ -9,7 +9,7 @@ use super::{Launcher, is_shots_query};
 use crate::{
     Catalog, Entry, FrecencyState, Target, UpdateState, arke,
     catalog::{emoji_rows, one_line, ps_query, rank, sections, tier, tor_query},
-    extras, icons, integrations, launcher_prefs, shell_bridge, shell_modes, shell_snapshot,
+    extras, icons, integrations, launcher_prefs, layouts, scratchpad, shell_bridge, shell_modes, shell_snapshot,
     theme::{glass_entries, glass_query},
 };
 
@@ -110,6 +110,21 @@ impl Launcher {
                     self.shown.push(row.clone());
                     self.groups.push(("Update".into(), vec![row]));
                 }
+            if !launcher_prefs(cx).dismissed_suite_tip && !self.suite_missing.is_empty() {
+                let n = self.suite_missing.len();
+                let names: Vec<&str> = self
+                    .suite_missing
+                    .iter()
+                    .filter_map(|id| smooth_shell::SuiteCompanion::by_id(id).map(|c| c.name))
+                    .collect();
+                let row = Entry {
+                    label: format!("Complete your Rust Suite ({n} missing)").into(),
+                    detail: format!("Missing {} · Enter to install · Ctrl+K dismiss", names.join(", ")).into(),
+                    target: Target::SuitePrompt,
+                };
+                self.shown.push(row.clone());
+                self.groups.push(("Rust Suite".into(), vec![row]));
+            }
             if !sel.is_empty() {
                 self.shown.extend(sel.iter().cloned());
                 self.groups.push(("Selected in Arke".into(), sel));
@@ -125,6 +140,16 @@ impl Launcher {
             return;
         }
         if let Some(rest) = lower.strip_prefix("arke").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            if arke::arke_exe().is_none() {
+                let row = Entry {
+                    label: "Install Arke — Ultra-Fast Rust File Manager".into(),
+                    detail: "Unlocks instant PC-wide search, open tabs & zero-Explorer screenshot saves · Enter installs".into(),
+                    target: Target::SuiteApp { id: "arke".into(), installed: false, exe: None },
+                };
+                self.shown = vec![row.clone()];
+                self.groups = vec![("Rust Suite".into(), vec![row])];
+                return;
+            }
             let rest = rest.trim();
             let sel = self.arke_selection_entries();
             let tabs = self.arke_tab_entries();
@@ -153,6 +178,18 @@ impl Launcher {
             Some("Clipboard & Stash")
         } else if shell_modes::shell_query(&lower).is_some() {
             Some("Arklight × Smooth Modules")
+        } else if shell_modes::suite_query(&lower).is_some() {
+            Some("Rust Companion Suite")
+        } else if shell_modes::shelf_query(&lower).is_some() {
+            Some("Floating Drop Shelf")
+        } else if shell_modes::ocr_query(&lower).is_some() {
+            Some("Offline Screen OCR")
+        } else if shell_modes::chat_query(&lower).is_some() {
+            Some("AI Quick Chat (AGY · Claude · Codex)")
+        } else if scratchpad::query(&lower).is_some() {
+            Some("Persistent Scratchpad")
+        } else if layouts::query(&lower).is_some() {
+            Some("Window Layouts")
         } else if shell_modes::vol_query(&lower).is_some() {
             Some("Volume & Audio Mixer")
         } else if shell_modes::quick_query(&lower).is_some() {
@@ -207,6 +244,18 @@ impl Launcher {
             shell_modes::stash_entries(rest, &shell_snapshot(cx))
         } else if let Some(rest) = shell_modes::shell_query(&lower) {
             shell_modes::shell_entries(rest, &shell_snapshot(cx))
+        } else if let Some(rest) = shell_modes::suite_query(&lower) {
+            shell_modes::suite_entries(rest)
+        } else if shell_modes::shelf_query(&lower).is_some() {
+            shell_modes::shelf_entries(&shell_snapshot(cx))
+        } else if shell_modes::ocr_query(&lower).is_some() {
+            shell_modes::ocr_entries()
+        } else if let Some(rest) = shell_modes::chat_query(&lower) {
+            shell_modes::chat_entries(rest)
+        } else if let Some(rest) = scratchpad::query(&lower) {
+            scratchpad::entries(rest)
+        } else if let Some(rest) = layouts::query(&lower) {
+            layouts::entries(rest)
         } else if let Some(rest) = shell_modes::vol_query(&lower) {
             shell_modes::vol_entries(rest, &shell_snapshot(cx))
         } else if let Some(rest) = shell_modes::quick_query(&lower) {
@@ -237,8 +286,18 @@ impl Launcher {
                 detail: if off { "Game mode is on: the LLM is off".into() } else { "Enter to ask".into() },
                 target: Target::Ask(q.to_string()),
             }]
-        } else if ps_query(&lower).is_some() || tor_query(&lower).is_some() {
-            // Filled in by set_query from Argus / rtbit, and refreshed while the mode is open.
+        } else if ps_query(&lower).is_some() {
+            if integrations::argus_exe().is_none() {
+                vec![Entry {
+                    label: "Install Argus — Native Rust Task Manager".into(),
+                    detail: "Unlocks live process monitoring, tree kill & priority controls in ps mode · Enter installs".into(),
+                    target: Target::SuiteApp { id: "argus".into(), installed: false, exe: None },
+                }]
+            } else {
+                self.files.clone()
+            }
+        } else if tor_query(&lower).is_some() {
+            // Filled in by set_query from rtbit, and refreshed while the mode is open.
             self.files.clone()
         } else if let Some(text) = query.strip_prefix("notify ").or_else(|| query.strip_prefix("Notify ")) {
             vec![Entry {
@@ -377,6 +436,10 @@ impl Launcher {
             return;
         }
         if let Some(rest) = ps_query(&lower) {
+            if integrations::argus_exe().is_none() {
+                self.ps_loading = false;
+                return;
+            }
             let (rest, query) = (rest.to_string(), query.to_string());
             self.search = Some(cx.spawn(async move |this, cx| loop {
                 let q = rest.clone();
@@ -464,6 +527,8 @@ impl Launcher {
             || lower.starts_with('?')
             || lower.starts_with("notify ")
             || lower.starts_with("proj")
+            || scratchpad::query(&lower).is_some()
+            || layouts::query(&lower).is_some()
             || shell_modes::is_shell_mode(&lower);
         if query.trim().chars().count() < 2 || is_mode || extras::calc(query).is_some() {
             return;

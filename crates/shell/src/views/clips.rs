@@ -381,18 +381,70 @@ fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
 }
 pub fn shot_size(st: &State) -> (f32, f32) {
+    if st.shot.is_some_and(|s| s.is_download) {
+        return (SHOT_W, 174.0);
+    }
     let shape = shot_item(st).and_then(|i| i.picture).map_or(0.6, |p| p.h as f32 / p.w.max(1) as f32);
     (SHOT_W, SHOT_PAD + ((SHOT_W - 2.0 * SHOT_PAD) * shape).clamp(96.0, 250.0).round() + 8.0 + SHOT_FOOT + SHOT_PAD)
 }
-/// The pill, grown to show the screenshot: to be dragged away, drawn on, kept or deleted.
+/// The pill, grown to show the screenshot or newly finished download: drag anywhere, stage on shelf, OCR, or open.
 pub fn shot(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
+    let Some(shot_info) = st.shot else { return };
     let Some(i) = shot_item(st) else { return };
-    let Some(p) = i.face() else { return };
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
     let mut foot = a.cut_bottom(SHOT_FOOT);
     a.cut_bottom(8.0);
     ui.p.fill(a, 18.0, c.well);
+
+    if shot_info.is_download {
+        let path = match &i.kind {
+            StashKind::Files(f) => f.first().cloned().unwrap_or_default(),
+            StashKind::Image(p) => p.clone(),
+            _ => String::new(),
+        };
+        let mut inner = a.inset(14.0, 12.0);
+        let icon_r = inner.cut_left(58.0).center(48.0, 48.0);
+        if smooth_core::stash::is_picture(&path) {
+            if let Some(b) = st.icon(&format!("preview:{path}")) {
+                ui.p.image(&b, icon_r, 10.0, 1.0);
+            } else {
+                ui.picture(&IconRef::File(path.clone()), icon_r);
+            }
+        } else {
+            ui.picture(&IconRef::File(path.clone()), icon_r);
+        }
+        inner.cut_left(12.0);
+        let size_str = std::fs::metadata(&path).map(|m| bytes(m.len())).unwrap_or_default();
+        ui.text(&title(i), rect(inner.x, inner.y + 16.0, inner.w, 22.0), 14.5, 600, c.text);
+        let sub = if size_str.is_empty() {
+            "Downloaded · Drag anywhere".to_string()
+        } else {
+            format!("Downloaded · {size_str}")
+        };
+        ui.text(&sub, rect(inner.x, inner.y + 40.0, inner.w, 18.0), 12.0, 400, c.dim);
+
+        let s = ui.spot(a, &title(i), 18.0, Act::Url(path.clone()));
+        s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
+        s.take = Some(i.id);
+        let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
+        for (glyph, label, act) in [
+            (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
+            (keep.0, keep.1, Act::StashPin(i.id)),
+            (g::STASH, "Add to Drop Shelf", Act::ShelfAdd(i.id)),
+            (g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())),
+            (g::WINDOW, tr("Open"), Act::Url(path)),
+        ] {
+            ui.icon_button(foot.cut_right(34.0).center(32.0, 32.0), glyph, label, act).tip = Some(label.into());
+        }
+        foot.cut_left(8.0);
+        foot.cut_right(4.0);
+        ui.text("Drag anywhere", rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
+        ui.text("or drop on Shelf", rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+        return;
+    }
+
+    let Some(p) = i.face() else { return };
     if let Some(b) = st.icon(&format!("{BIG}{p}")) {
         let (w, h) = (b.w as f32, b.h as f32);
         let k = (a.w / w).min(a.h / h).min(2.0);
@@ -408,10 +460,12 @@ pub fn shot(ui: &mut Ui) {
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
         (keep.0, keep.1, Act::StashPin(i.id)),
+        (g::STASH, "Add to Drop Shelf", Act::ShelfAdd(i.id)),
+        (g::TEXT, "Extract Text (OCR)", Act::OcrImage(p.into())),
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
         (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
     ] {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+        ui.icon_button(foot.cut_right(34.0).center(32.0, 32.0), glyph, label, act).tip = Some(label.into());
     }
     foot.cut_left(8.0);
     foot.cut_right(4.0);

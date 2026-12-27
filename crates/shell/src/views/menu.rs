@@ -89,6 +89,9 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             let auto_hide = st.cfg.bar.hide == Hide::Always;
             vec![
                 i(g::APPS, "Arklight Modules", Act::Open(What::Settings(Page::Modules))),
+                i(g::DOWNLOAD, "Rust Companion Suite", Act::Open(What::Settings(Page::Suite))),
+                i(g::CODE, "AI Quick Chat (AGY · Claude · Codex)", Act::Open(What::Widget(smooth_core::config::Island::AiChat))),
+                i(g::STASH, "Drop Shelf (Win+Shift+D)", Act::Toggle(What::Shelf)),
                 i(
                     g::HIDE,
                     if auto_hide { "Keep bar always visible" } else { "Auto-hide bar (hover at edge)" },
@@ -120,6 +123,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             let mut v = vec![
                 i(g::PASTE, tr("Paste"), Act::Paste(*id)),
                 i(g::COPY, tr("Copy"), Act::StashCopy(*id)),
+                i(g::STASH, "Add to Drop Shelf", Act::ShelfAdd(*id)),
                 i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)),
                 None,
             ];
@@ -132,7 +136,12 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 }
                 StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
                 StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
+                    v.extend([
+                        i(g::WINDOW, tr("Open"), Act::Url(p.clone())),
+                        i(g::TEXT, "Extract Text (OCR)", Act::OcrImage(p.clone())),
+                        i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())),
+                        i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone())),
+                    ])
                 }
                 _ => {}
             }
