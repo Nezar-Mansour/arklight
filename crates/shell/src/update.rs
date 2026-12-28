@@ -11,8 +11,17 @@ use smooth_platform::web;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+/// True while an update is being downloaded, verified, or swapped in (from either GPUI or Smooth).
+/// Prevents `clean()` from deleting `arklight.new.exe` out from under an in-progress update!
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+pub fn busy() -> bool {
+    INSTALLING.load(SeqCst)
+}
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -38,8 +47,18 @@ fn old(exe: &Path) -> PathBuf {
 }
 /// Once nobody needs them any more.
 pub fn clean() {
+    if INSTALLING.load(SeqCst) {
+        return;
+    }
+    clean_at(&exe());
+}
+
+fn clean_at(exe: &Path) {
+    if INSTALLING.load(SeqCst) {
+        return;
+    }
     // The launcher's own updater, up to 1.0.2, left the old program as `arklight.exe.old`.
-    for f in [new(&exe()), old(&exe()), exe().with_extension("exe.old")] {
+    for f in [new(exe), old(exe), exe.with_extension("exe.old")] {
         let _ = std::fs::remove_file(f);
     }
 }
@@ -76,6 +95,16 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
 /// Fetch a release, check it and put it in place, and start it with `how` once this program has ended:
 /// that is all that is left to do when this has worked. Takes a while.
 pub fn install(r: &Release, trial: bool, how: &str, tell: impl FnMut(f32)) -> Result<(), String> {
+    if INSTALLING.swap(true, SeqCst) {
+        return Err("An update is already in progress".into());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INSTALLING.store(false, SeqCst);
+        }
+    }
+    let _guard = Guard;
     replace(&exe(), &bytes(r, tell)?, r, trial, how)
 }
 fn bytes(r: &Release, mut tell: impl FnMut(f32)) -> Result<Vec<u8>, String> {
@@ -100,7 +129,28 @@ fn bytes(r: &Release, mut tell: impl FnMut(f32)) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last = Some(e);
+                if !transient || attempt == 4 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool, how: &str) -> Result<(), String> {
+    if !exe.exists() {
+        return Err("Arklight was moved or deleted while running — reopen it from its current folder to update".into());
+    }
     let (new, old) = (new(exe), old(exe));
     let write = || {
         use std::io::Write;
@@ -109,20 +159,27 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool, how: &str) -> Res
         f.sync_all()
     };
     // A folder that belongs to administrators, for example.
-    write().map_err(|e| format!("Arklight cannot change its own file: {e}"))?;
+    write().map_err(|e| format!("Arklight cannot write update file: {e}"))?;
     if says(&new).as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
     }
+    if !new.exists() {
+        return Err("Antivirus removed the downloaded update file before it could be installed".into());
+    }
     let _ = std::fs::remove_file(&old);
     // Windows lets a program that is running be renamed, but not overwritten.
-    let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
+    let swapped = rename_with_retry(exe, &old).and_then(|_| {
+        rename_with_retry(&new, exe).inspect_err(|_| {
+            let _ = rename_with_retry(&old, exe);
+        })
+    });
     swapped.map_err(|e| format!("Arklight cannot change its own file: {e}"))?;
     let mut c = Command::new(&old);
     c.args(["--handover", &std::process::id().to_string(), &r.version.to_string(), how]).args(trial.then_some("--try"));
     c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
-        let _ = std::fs::rename(exe, &new);
-        let _ = std::fs::rename(&old, exe);
+        let _ = rename_with_retry(exe, &new);
+        let _ = rename_with_retry(&old, exe);
         e.to_string()
     })
 }
@@ -206,6 +263,21 @@ mod tests {
         assert!(replace(&exe, b"not a program", &r, false, "--background").is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn clean_never_deletes_new_exe_while_installing() {
+        let dir = std::env::temp_dir().join(format!("smooth-clean-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("arklight.exe");
+        let staged = new(&exe);
+        std::fs::write(&staged, "new binary").unwrap();
+        INSTALLING.store(true, SeqCst);
+        clean_at(&exe);
+        assert!(staged.exists(), "clean() must not delete staged update while INSTALLING is true");
+        INSTALLING.store(false, SeqCst);
+        clean_at(&exe);
+        assert!(!staged.exists(), "clean() removes staged file once idle");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

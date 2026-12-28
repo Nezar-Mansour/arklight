@@ -827,7 +827,7 @@ impl App {
                     self.after(Tick::Update, LOOK);
                 }
             }
-            Tick::Clean if self.st.update.busy() => {}
+            Tick::Clean if self.st.update.busy() || crate::update::busy() => {}
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
