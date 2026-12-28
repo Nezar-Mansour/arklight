@@ -97,6 +97,26 @@ pub(crate) fn each_process(mut f: impl FnMut(u32, HANDLE, String)) {
     }
 }
 
+/// Current physical RAM privately held by a process (matches Windows Task Manager & Argus
+/// "Memory (active private working set)"), rather than virtual commit (`PrivateUsage`).
+fn private_working_set(p: HANDLE) -> u64 {
+    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetProcessMemoryInfo(p, &mut ex2 as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32) }.is_ok() {
+        return ex2.PrivateWorkingSetSize as u64;
+    }
+    let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetProcessMemoryInfo(p, &mut ex as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32) }.is_ok() {
+        return (ex.PrivateUsage as u64).min(ex.WorkingSetSize as u64);
+    }
+    0
+}
+
 fn ft(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
@@ -141,10 +161,8 @@ impl Sampler {
         let now = Instant::now();
         let seconds = self.looked.map_or(1.0, |t| (now - t).as_secs_f64().max(0.001));
         each_process(|pid, p, exe| {
-            let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
             let (mut a, mut b, mut k, mut u) = Default::default();
             unsafe {
-                let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
                 let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
             }
             let used = Used { cpu: ft(k) + ft(u), net: if by == By::Network { traffic_of(p) } else { None } };
@@ -155,7 +173,7 @@ impl Sampler {
             }
             let cpu = old.map_or(0.0, |o| used.cpu.saturating_sub(o.cpu) as f32 / dt as f32);
             let net = old.and_then(|o| Some(used.net?.saturating_sub(o.net?) as f64 / seconds)).unwrap_or(0.0);
-            let memory = c.PrivateUsage as u64;
+            let memory = private_working_set(p);
             match out.iter_mut().find(|o| o.exe == exe) {
                 Some(o) => {
                     o.cpu += cpu;
@@ -259,6 +277,8 @@ mod tests {
         }
         let v = s.top(By::Memory);
         assert!(v.windows(2).all(|w| w[0].memory >= w[1].memory));
+        let me = v.iter().find(|p| p.exe.eq_ignore_ascii_case(&own)).expect("own process listed");
+        assert!(me.memory > 0 && me.memory < 4 << 30, "private working set should be realistic RAM, got {}", me.memory);
     }
 
     #[test]
