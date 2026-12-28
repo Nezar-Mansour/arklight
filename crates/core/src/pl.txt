@@ -492,3 +492,6 @@ Windows and the rest = Windows i pozostałe
 End {}? = Zakończyć {}?
 Ends every copy that runs. What is not saved is lost. = Kończy wszystkie uruchomione kopie. Niezapisane dane przepadną.
 No app to show = Brak aplikacji do pokazania
+Agents in quick chat = Agenci w szybkim czacie
+On the bar, in quick chat and in the launcher = Na pasku, w szybkim czacie i w launcherze
+One has to stay. The pill on the bar is switched off under Modules = Jeden musi zostać. Pigułkę na pasku wyłącza się w Modułach

@@ -8,6 +8,7 @@ use smooth_core::i18n::{plural, tr};
 use smooth_core::release::Version;
 use smooth_core::usage::seats;
 use smooth_core::{rect, Rect};
+use smooth_platform::ai_chat::AiProvider;
 use std::rc::Rc;
 
 pub const W: f32 = 880.0;
@@ -516,6 +517,18 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
         }
         Page::Ai => {
+            l.section(tr("Agents in quick chat"));
+            let shown = st.chat_agents();
+            for p in AiProvider::ALL {
+                let on = shown.contains(&p);
+                if on && shown.len() == 1 {
+                    l.row(p.name(), tr("One has to stay. The pill on the bar is switched off under Modules"), 0.0);
+                    continue;
+                }
+                let hidden: Vec<String> = AiProvider::ALL.into_iter().filter(|x| if *x == p { on } else { !shown.contains(x) }).map(|x| x.id().into()).collect();
+                let sub = if on { tr("On the bar, in quick chat and in the launcher") } else { tr("Hidden") };
+                l.switch(p.name(), sub, on, Act::Set(Rc::new(move |c| c.ai.hidden_chats = hidden.clone())));
+            }
             l.section("Local LLM");
             l.toggle("Muse Glimmer / Pyroclast (:11437)", &st.muse.short_label(), cfg.modules.muse_pill, |c| c.modules.muse_pill ^= true);
             l.section(tr("Where the numbers come from"));

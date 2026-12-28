@@ -44,7 +44,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
                 let body_h = if plans(st).next().is_none() && !st.cfg.modules.muse_pill { 210.0 } else { (muse_h + plans_height(st)).max(150.0) };
                 (404.0, (PAD * 2.0 + 34.0 + body_h).min(max).min(640.0))
             }
-            Island::AiChat => (416.0, 218.0),
+            Island::AiChat => (416.0, if st.chat_agents().len() > 1 { 218.0 } else { 174.0 }),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -378,22 +378,27 @@ fn plans_height(st: &State) -> f32 {
 fn ai_chat_panel(ui: &mut Ui, mut a: Rect) {
     use smooth_platform::ai_chat::AiProvider;
     let (st, c) = (ui.st, ui.c);
-    let provider = st.ai_provider;
+    let provider = st.chat_agent();
     let accent = provider_color(provider);
     let idx = AiProvider::ALL.iter().position(|p| *p == provider).unwrap_or(0);
 
     let mut head = a.cut_top(26.0);
     ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    head.cut_right(4.0);
+    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     ui.text("AI Quick Chat", head, 15.0, 600, c.text);
     a.cut_top(10.0);
 
-    // Provider selector: Antigravity | Claude Code | Codex
-    let segs: Vec<(String, bool, Act)> = AiProvider::ALL
+    // Provider selector: Antigravity | Claude Code | Codex, without the hidden ones.
+    let segs: Vec<(String, bool, Act)> = st
+        .chat_agents()
         .into_iter()
         .map(|p| (p.name().to_string(), p == provider, Act::AiChatPick(p)))
         .collect();
-    ui.segments(a.cut_top(34.0), &segs);
-    a.cut_top(10.0);
+    if segs.len() > 1 {
+        ui.segments(a.cut_top(34.0), &segs);
+        a.cut_top(10.0);
+    }
 
     // Status line showing cached CLI binary readiness (populated once when panel opens).
     let status = match &st.ai_cli[idx] {

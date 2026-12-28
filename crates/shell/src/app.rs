@@ -2600,6 +2600,7 @@ impl App {
         w.auto_hide_bar = st.cfg.bar.hide == Hide::Always;
         w.media_island = st.cfg.bar.order.contains(&Island::Media);
         w.ai_chat_island = st.cfg.bar.order.contains(&Island::AiChat);
+        w.chat_agents = st.chat_agents();
         w.win_key = st.cfg.general.win_key;
         w.media_keys = st.cfg.general.media_keys;
         w.do_not_disturb = st.cfg.alerts.do_not_disturb;

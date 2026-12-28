@@ -380,6 +380,8 @@ pub struct ShellSnapshot {
     pub auto_hide_bar: bool,
     pub media_island: bool,
     pub ai_chat_island: bool,
+    /// The agents that are not hidden.
+    pub chat_agents: Vec<os::ai_chat::AiProvider>,
     pub win_key: bool,
     pub media_keys: bool,
     pub do_not_disturb: bool,
@@ -422,6 +424,7 @@ impl Default for ShellSnapshot {
             auto_hide_bar: false,
             media_island: true,
             ai_chat_island: false,
+            chat_agents: os::ai_chat::AiProvider::ALL.to_vec(),
             win_key: true,
             media_keys: true,
             do_not_disturb: false,

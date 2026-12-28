@@ -145,6 +145,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.shelf.add_files((0..16).map(|n| format!(r"C:\Notes\page {n}.txt")).collect());
             What::Shelf
         }
+        "chat-one" => {
+            st.cfg.ai.hidden_chats = vec!["antigravity".into(), "codex".into()];
+            What::Widget(Island::AiChat)
+        }
         "switcher" => What::Switcher,
         "windows" => What::Windows("Notes".into()),
         "carried" => What::Carried(61),
@@ -681,5 +685,39 @@ mod tests {
             assert_eq!(known(0.0), known((size.1 - 100.0).max(0.0)), "{name}");
             assert!(!long.contains(&name.as_str()) || size.1 > 480.0 && !known(0.0).is_empty(), "{name} is long enough to tell");
         }
+    }
+
+    #[test]
+    fn agents_are_hidden_and_shown_again_in_the_settings() {
+        use os::ai_chat::AiProvider::*;
+        let gfx = gfx();
+        let mut st = demo(true, None, None);
+        let page = What::Settings(Page::Ai);
+        let press = |st: &mut State, name: &str| {
+            let size = scrolled(&gfx, st, &page).unwrap();
+            // The first one with this name: further down is where the limits come from.
+            let act = strip(&gfx, st, &page, size, 0.0).into_iter().find(|s| s.label == name).map(|s| s.act);
+            if let Some(Act::Set(f)) = act {
+                f(&mut st.cfg);
+            }
+            st.chat_agents()
+        };
+        let pill = |st: &State| {
+            let mut n = 0;
+            gfx.offscreen(200, 50, 1.0, |p| {
+                let mut ui = Ui::new(p, st, CTX);
+                views::draw(&mut ui, &What::Island(Island::AiChat));
+                n = ui.out.spots.len();
+            })
+            .unwrap();
+            n
+        };
+        assert_eq!(pill(&st), 3);
+        assert_eq!(press(&mut st, "Antigravity"), [Claude, Codex]);
+        assert_eq!(pill(&st), 2, "the bar follows");
+        assert_eq!(press(&mut st, "Claude Code"), [Codex]);
+        assert_eq!(press(&mut st, "Antigravity"), [Antigravity, Codex]);
+        assert_eq!(press(&mut st, "Claude Code"), [Antigravity, Claude, Codex]);
+        assert!(st.cfg.ai.hidden_chats.is_empty());
     }
 }

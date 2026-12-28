@@ -912,14 +912,18 @@ pub fn ocr_entries() -> Vec<Entry> {
 }
 
 /// `chat` / `aichat` mode: start a fresh or continued chat with Antigravity (AGY), Claude Code, or Codex.
-pub fn chat_entries(q: &str) -> Vec<Entry> {
+pub fn chat_entries(q: &str, snap: &ShellSnapshot) -> Vec<Entry> {
     let prompt = q.trim();
     let mut out = Vec::new();
+    let shown = |id: &str| snap.chat_agents.iter().any(|a| a.id() == id);
     for (id, name, desc) in [
         ("antigravity", "Antigravity (AGY)", "Google Antigravity interactive CLI"),
         ("claude", "Claude Code", "Anthropic Claude Code interactive CLI"),
         ("codex", "Codex", "OpenAI Codex interactive CLI"),
     ] {
+        if !shown(id) {
+            continue;
+        }
         let label = if prompt.is_empty() {
             format!("New {name} Chat")
         } else {
@@ -941,6 +945,9 @@ pub fn chat_entries(q: &str) -> Vec<Entry> {
     }
     if prompt.is_empty() {
         for (id, name) in [("antigravity", "Antigravity (AGY)"), ("claude", "Claude Code"), ("codex", "Codex")] {
+            if !shown(id) {
+                continue;
+            }
             out.push(Entry {
                 label: format!("Continue Last {name} Chat").into(),
                 detail: "Resumes the most recent CLI conversation".into(),
@@ -1177,6 +1184,16 @@ fn stash_display(item: &StashItem) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_mode_leaves_out_hidden_agents() {
+        let labels = |q: &str, snap: &ShellSnapshot| chat_entries(q, snap).iter().map(|e| e.label.to_string()).collect::<Vec<_>>();
+        let mut snap = ShellSnapshot::default();
+        assert_eq!(labels("hi", &snap).len(), 3);
+        snap.chat_agents.retain(|a| a.id() == "claude");
+        assert_eq!(labels("hi", &snap), ["Ask Claude Code: hi"]);
+        assert_eq!(labels("", &snap), ["New Claude Code Chat", "Continue Last Claude Code Chat", "Open AI Quick Chat Widget"]);
+    }
 
     #[test]
     fn shell_mode_prefix_matchers_avoid_false_positives() {

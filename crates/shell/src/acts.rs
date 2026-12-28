@@ -619,7 +619,7 @@ impl App {
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
             Field::AiPrompt => {
-                let provider = self.st.ai_provider;
+                let provider = self.st.chat_agent();
                 self.act(Act::AiChatStart { provider, resume: false }, self.keyboard());
             }
             Field::Todo | Field::Agenda => {
