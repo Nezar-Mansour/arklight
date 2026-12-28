@@ -242,32 +242,39 @@ fn more(ui: &mut Ui, a: &mut Rect, closed: &str, open: &str) {
 fn program(ui: &mut Ui, r: Rect, p: &Process, by: By) {
     let (st, c) = (ui.st, ui.c);
     let asked = st.ending.as_ref() == Some(&p.exe);
-    if asked {
-        ui.p.fill(r.inset(0.0, 2.0), 12.0, c.bad.alpha(0.16));
-    }
+    let row = r;
     let mut r = r.inset(8.0, 0.0);
     let icon = r.cut_left(26.0);
     r.cut_left(10.0);
     let x = r.cut_right(24.0).center(24.0, 24.0);
     r.cut_right(4.0);
+    let name = st.app_name(&p.exe);
+    let ask = tr("End {}?").replace("{}", &name);
+    let end = rect(r.right() - 54.0, r.y, 54.0, r.h).center(54.0, 26.0);
+    // The buttons also of what is out of sight: a long list is painted in strips, and those of the last one count.
+    if asked {
+        ui.spot(end, &ask, 13.0, Act::EndProgram(p.exe.clone())).tip = Some(tr("Ends every copy that runs. What is not saved is lost.").into());
+        // Where the first press was, so that pressing twice ends nothing.
+        ui.spot(x, tr("Cancel"), 12.0, Act::AskEnd(None));
+    } else if wins::endable(&p.exe) {
+        ui.spot(x, &ask, 12.0, Act::AskEnd(Some(p.exe.clone()))).tip = Some(tr("End task").into());
+    }
+    if !ui.p.sees(row) {
+        return;
+    }
     if p.exe.is_empty() {
         ui.p.icon(g::WINDOW, icon, 15.0, c.dim);
         ui.right(&speed(p.net), r.cut_right(74.0), 12.5, 600, c.text);
         return ui.text(tr("Windows and the rest"), r, 13.0, 400, c.text);
     }
     ui.picture(&IconRef::App(p.exe.clone()), icon.center(24.0, 24.0));
-    let name = st.app_name(&p.exe);
-    let ask = tr("End {}?").replace("{}", &name);
     if asked {
-        let b = r.cut_right(54.0).center(54.0, 26.0);
-        r.cut_right(8.0);
-        ui.p.fill(b, 13.0, c.bad);
-        ui.center(tr("End"), b, 12.5, 600, smooth_core::color::rgb(0xffffff));
-        ui.spot(b, &ask, 13.0, Act::EndProgram(p.exe.clone())).tip = Some(tr("Ends every copy that runs. What is not saved is lost.").into());
+        ui.p.fill(row.inset(0.0, 2.0), 12.0, c.bad.alpha(0.16));
+        r.cut_right(54.0 + 8.0);
+        ui.p.fill(end, 13.0, c.bad);
+        ui.center(tr("End"), end, 12.5, 600, smooth_core::color::rgb(0xffffff));
         ui.text(&ask, r, 13.0, 600, c.text);
-        // Where the first press was, so that pressing twice ends nothing.
         ui.p.icon(g::CLOSE, x, 11.0, c.text);
-        ui.spot(x, tr("Cancel"), 12.0, Act::AskEnd(None));
         return;
     }
     let (value, idle) = match by {
@@ -279,7 +286,6 @@ fn program(ui: &mut Ui, r: Rect, p: &Process, by: By) {
     ui.text(&name, r, 13.0, 400, c.text);
     if wins::endable(&p.exe) {
         ui.p.icon(g::CLOSE, x, 11.0, c.faint);
-        ui.spot(x, &ask, 12.0, Act::AskEnd(Some(p.exe.clone()))).tip = Some(tr("End task").into());
     }
 }
 
@@ -724,10 +730,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     };
     if let Some(by) = by {
         for p in &st.top {
-            let r = a.cut_top(PROGRAM);
-            if ui.p.sees(r) {
-                program(ui, r, p, by);
-            }
+            program(ui, a.cut_top(PROGRAM), p, by);
         }
         return;
     }

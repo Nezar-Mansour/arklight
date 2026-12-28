@@ -84,13 +84,22 @@ pub fn body(ui: &mut Ui) {
     for item in &st.shelf.items {
         let r = a.cut_top(ROW);
         let q = r.inset(2.0, 2.0);
+        let mut inner = q.inset(8.0, 0.0);
+        let x = inner.cut_right(28.0).center(26.0, 26.0);
+        inner.cut_right(4.0);
+        // The buttons also of what is out of sight: a long list is painted in strips, and those of the last one count.
+        ui.spot(x, "Remove from shelf", x.h / 2.0, Act::ShelfRemove(item.id));
+        let act = match &item.kind {
+            StashKind::Image(p) => Act::Reveal(p.clone()),
+            StashKind::Files(v) => v.first().map_or(Act::None, |p| Act::Reveal(p.clone())),
+            StashKind::Text(t) | StashKind::Code { code: t, .. } => Act::Copy(t.clone()),
+        };
+        ui.spot(rect(q.x, q.y, q.w - 36.0, q.h), &item.label, 12.0, act).take = Some(TAKE_SHELF_ALL);
         if !ui.p.sees(q) {
             continue;
         }
         ui.p.fill(q, 12.0, c.card);
-        let mut inner = q.inset(8.0, 0.0);
-        ui.icon_button(inner.cut_right(28.0).center(26.0, 26.0), g::CLOSE, "Remove from shelf", Act::ShelfRemove(item.id));
-        inner.cut_right(4.0);
+        ui.p.icon(g::CLOSE, x, 15.0, c.dim);
         let thumb = inner.cut_left(34.0).center(32.0, 32.0);
         draw_shelf_icon(ui, &item.kind, thumb);
         inner.cut_left(10.0);
@@ -102,15 +111,6 @@ pub fn body(ui: &mut Ui) {
         };
         ui.text(&item.label, rect(inner.x, inner.y + 5.0, inner.w, 19.0), 13.0, 600, c.text);
         ui.text(&sub, rect(inner.x, inner.y + 24.0, inner.w, 15.0), 11.5, 400, c.dim);
-
-        let hit_r = rect(q.x, q.y, q.w - 36.0, q.h);
-        let act = match &item.kind {
-            StashKind::Image(p) => Act::Reveal(p.clone()),
-            StashKind::Files(v) => v.first().map_or(Act::None, |p| Act::Reveal(p.clone())),
-            StashKind::Text(t) | StashKind::Code { code: t, .. } => Act::Copy(t.clone()),
-        };
-        let s = ui.spot(hit_r, &item.label, 12.0, act);
-        s.take = Some(TAKE_SHELF_ALL);
     }
 }
 
