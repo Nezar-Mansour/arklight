@@ -344,6 +344,8 @@ pub struct Ai {
     pub warn: bool,
     /// By account. For the others see `usage::seats`.
     pub accounts: BTreeMap<String, Seat>,
+    /// Agents that quick chat leaves out: `antigravity`, `claude`, `codex`.
+    pub hidden_chats: Vec<String>,
 }
 
 impl Default for General {
@@ -448,7 +450,17 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self {
+            t3: true,
+            codex: true,
+            sources: vec![],
+            number: Number::Fullest,
+            count: Count::Left,
+            detail: Detail::Rings,
+            warn: true,
+            accounts: BTreeMap::new(),
+            hidden_chats: vec![],
+        }
     }
 }
 impl Ai {

@@ -141,6 +141,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.update = new_version(true);
             What::Home
         }
+        "shelf" => {
+            st.shelf.add_files((0..16).map(|n| format!(r"C:\Notes\page {n}.txt")).collect());
+            What::Shelf
+        }
+        "chat-one" => {
+            st.cfg.ai.hidden_chats = vec!["antigravity".into(), "codex".into()];
+            What::Widget(Island::AiChat)
+        }
         "switcher" => What::Switcher,
         "windows" => What::Windows("Notes".into()),
         "carried" => What::Carried(61),
@@ -620,4 +628,96 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTX: Ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+
+    fn gfx() -> Rc<Gfx> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let how = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            std::mem::forget(CreateDispatcherQueueController(how).unwrap());
+        }
+        Gfx::new().unwrap()
+    }
+    /// What the scrolled part of a view is like, if it has one: its width and all of its height.
+    fn scrolled(gfx: &Rc<Gfx>, st: &State, w: &What) -> Option<(f32, f32)> {
+        let size = views::size(st, &gfx.shared, CTX, w);
+        let mut body = None;
+        gfx.offscreen(size.0 as u32, size.1 as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, st, CTX);
+            views::draw(&mut ui, w);
+            body = ui.out.body;
+        })
+        .unwrap();
+        body.map(|(a, h)| (a.w, h))
+    }
+    /// The clickable places as a strip of the scrolled part knows them that starts at `y`.
+    fn strip(gfx: &Rc<Gfx>, st: &State, w: &What, (width, height): (f32, f32), y: f32) -> Vec<Spot> {
+        let mut spots = vec![];
+        gfx.offscreen(width as u32, 480, 1.0, |p| {
+            p.inner(rect(0.0, -y, width, height), |p| {
+                let mut ui = Ui::new(p, st, CTX);
+                views::body(&mut ui, w);
+                spots = ui.out.spots;
+            })
+        })
+        .unwrap();
+        spots
+    }
+
+    /// Long lists are painted in strips, and what the last one says is taken for the whole list. A view that leaves
+    /// out the buttons it does not see has none that work further up.
+    #[test]
+    fn every_strip_of_a_list_knows_all_of_its_buttons() {
+        let gfx = gfx();
+        let pages = Page::ALL.into_iter().map(|p| format!("settings-{p:?}").to_lowercase());
+        let long = ["tasks-cpu", "tasks-memory", "tasks-network", "shelf"];
+        for name in long.into_iter().chain(["home", "month", "notes", "search", "clips", "wifi", "sound", "widget-ai"]).map(String::from).chain(pages) {
+            let mut st = demo(true, None, None);
+            let what = pick(&mut st, &name).unwrap().remove(0);
+            let Some(size) = scrolled(&gfx, &st, &what) else { continue };
+            let known = |y| strip(&gfx, &st, &what, size, y).iter().map(|s| (s.label.clone(), s.r)).collect::<Vec<_>>();
+            assert_eq!(known(0.0), known((size.1 - 100.0).max(0.0)), "{name}");
+            assert!(!long.contains(&name.as_str()) || size.1 > 480.0 && !known(0.0).is_empty(), "{name} is long enough to tell");
+        }
+    }
+
+    #[test]
+    fn agents_are_hidden_and_shown_again_in_the_settings() {
+        use os::ai_chat::AiProvider::*;
+        let gfx = gfx();
+        let mut st = demo(true, None, None);
+        let page = What::Settings(Page::Ai);
+        let press = |st: &mut State, name: &str| {
+            let size = scrolled(&gfx, st, &page).unwrap();
+            // The first one with this name: further down is where the limits come from.
+            let act = strip(&gfx, st, &page, size, 0.0).into_iter().find(|s| s.label == name).map(|s| s.act);
+            if let Some(Act::Set(f)) = act {
+                f(&mut st.cfg);
+            }
+            st.chat_agents()
+        };
+        let pill = |st: &State| {
+            let mut n = 0;
+            gfx.offscreen(200, 50, 1.0, |p| {
+                let mut ui = Ui::new(p, st, CTX);
+                views::draw(&mut ui, &What::Island(Island::AiChat));
+                n = ui.out.spots.len();
+            })
+            .unwrap();
+            n
+        };
+        assert_eq!(pill(&st), 3);
+        assert_eq!(press(&mut st, "Antigravity"), [Claude, Codex]);
+        assert_eq!(pill(&st), 2, "the bar follows");
+        assert_eq!(press(&mut st, "Claude Code"), [Codex]);
+        assert_eq!(press(&mut st, "Antigravity"), [Antigravity, Codex]);
+        assert_eq!(press(&mut st, "Claude Code"), [Antigravity, Claude, Codex]);
+        assert!(st.cfg.ai.hidden_chats.is_empty());
+    }
 }

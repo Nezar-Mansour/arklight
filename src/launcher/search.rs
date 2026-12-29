@@ -258,7 +258,7 @@ impl Launcher {
         } else if shell_modes::ocr_query(&lower).is_some() {
             shell_modes::ocr_entries()
         } else if let Some(rest) = shell_modes::typed_after(query, shell_modes::chat_query) {
-            shell_modes::chat_entries(rest)
+            shell_modes::chat_entries(rest, &shell_snapshot(cx))
         } else if let Some(rest) = shell_modes::typed_after(query, shell_modes::pad_query) {
             shell_modes::pad_entries(rest, &shell_snapshot(cx))
         } else if shell_modes::rec_query(&lower).is_some() {

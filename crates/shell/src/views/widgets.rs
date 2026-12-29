@@ -44,7 +44,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
                 let body_h = if plans(st).next().is_none() && !st.cfg.modules.muse_pill { 210.0 } else { (muse_h + plans_height(st)).max(150.0) };
                 (404.0, (PAD * 2.0 + 34.0 + body_h).min(max).min(640.0))
             }
-            Island::AiChat => (416.0, 218.0),
+            Island::AiChat => (416.0, if st.chat_agents().len() > 1 { 218.0 } else { 174.0 }),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -242,32 +242,39 @@ fn more(ui: &mut Ui, a: &mut Rect, closed: &str, open: &str) {
 fn program(ui: &mut Ui, r: Rect, p: &Process, by: By) {
     let (st, c) = (ui.st, ui.c);
     let asked = st.ending.as_ref() == Some(&p.exe);
-    if asked {
-        ui.p.fill(r.inset(0.0, 2.0), 12.0, c.bad.alpha(0.16));
-    }
+    let row = r;
     let mut r = r.inset(8.0, 0.0);
     let icon = r.cut_left(26.0);
     r.cut_left(10.0);
     let x = r.cut_right(24.0).center(24.0, 24.0);
     r.cut_right(4.0);
+    let name = st.app_name(&p.exe);
+    let ask = tr("End {}?").replace("{}", &name);
+    let end = rect(r.right() - 54.0, r.y, 54.0, r.h).center(54.0, 26.0);
+    // The buttons also of what is out of sight: a long list is painted in strips, and those of the last one count.
+    if asked {
+        ui.spot(end, &ask, 13.0, Act::EndProgram(p.exe.clone())).tip = Some(tr("Ends every copy that runs. What is not saved is lost.").into());
+        // Where the first press was, so that pressing twice ends nothing.
+        ui.spot(x, tr("Cancel"), 12.0, Act::AskEnd(None));
+    } else if wins::endable(&p.exe) {
+        ui.spot(x, &ask, 12.0, Act::AskEnd(Some(p.exe.clone()))).tip = Some(tr("End task").into());
+    }
+    if !ui.p.sees(row) {
+        return;
+    }
     if p.exe.is_empty() {
         ui.p.icon(g::WINDOW, icon, 15.0, c.dim);
         ui.right(&speed(p.net), r.cut_right(74.0), 12.5, 600, c.text);
         return ui.text(tr("Windows and the rest"), r, 13.0, 400, c.text);
     }
     ui.picture(&IconRef::App(p.exe.clone()), icon.center(24.0, 24.0));
-    let name = st.app_name(&p.exe);
-    let ask = tr("End {}?").replace("{}", &name);
     if asked {
-        let b = r.cut_right(54.0).center(54.0, 26.0);
-        r.cut_right(8.0);
-        ui.p.fill(b, 13.0, c.bad);
-        ui.center(tr("End"), b, 12.5, 600, smooth_core::color::rgb(0xffffff));
-        ui.spot(b, &ask, 13.0, Act::EndProgram(p.exe.clone())).tip = Some(tr("Ends every copy that runs. What is not saved is lost.").into());
+        ui.p.fill(row.inset(0.0, 2.0), 12.0, c.bad.alpha(0.16));
+        r.cut_right(54.0 + 8.0);
+        ui.p.fill(end, 13.0, c.bad);
+        ui.center(tr("End"), end, 12.5, 600, smooth_core::color::rgb(0xffffff));
         ui.text(&ask, r, 13.0, 600, c.text);
-        // Where the first press was, so that pressing twice ends nothing.
         ui.p.icon(g::CLOSE, x, 11.0, c.text);
-        ui.spot(x, tr("Cancel"), 12.0, Act::AskEnd(None));
         return;
     }
     let (value, idle) = match by {
@@ -279,7 +286,6 @@ fn program(ui: &mut Ui, r: Rect, p: &Process, by: By) {
     ui.text(&name, r, 13.0, 400, c.text);
     if wins::endable(&p.exe) {
         ui.p.icon(g::CLOSE, x, 11.0, c.faint);
-        ui.spot(x, &ask, 12.0, Act::AskEnd(Some(p.exe.clone()))).tip = Some(tr("End task").into());
     }
 }
 
@@ -372,22 +378,27 @@ fn plans_height(st: &State) -> f32 {
 fn ai_chat_panel(ui: &mut Ui, mut a: Rect) {
     use smooth_platform::ai_chat::AiProvider;
     let (st, c) = (ui.st, ui.c);
-    let provider = st.ai_provider;
+    let provider = st.chat_agent();
     let accent = provider_color(provider);
     let idx = AiProvider::ALL.iter().position(|p| *p == provider).unwrap_or(0);
 
     let mut head = a.cut_top(26.0);
     ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    head.cut_right(4.0);
+    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     ui.text("AI Quick Chat", head, 15.0, 600, c.text);
     a.cut_top(10.0);
 
-    // Provider selector: Antigravity | Claude Code | Codex
-    let segs: Vec<(String, bool, Act)> = AiProvider::ALL
+    // Provider selector: Antigravity | Claude Code | Codex, without the hidden ones.
+    let segs: Vec<(String, bool, Act)> = st
+        .chat_agents()
         .into_iter()
         .map(|p| (p.name().to_string(), p == provider, Act::AiChatPick(p)))
         .collect();
-    ui.segments(a.cut_top(34.0), &segs);
-    a.cut_top(10.0);
+    if segs.len() > 1 {
+        ui.segments(a.cut_top(34.0), &segs);
+        a.cut_top(10.0);
+    }
 
     // Status line showing cached CLI binary readiness (populated once when panel opens).
     let status = match &st.ai_cli[idx] {
@@ -724,10 +735,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     };
     if let Some(by) = by {
         for p in &st.top {
-            let r = a.cut_top(PROGRAM);
-            if ui.p.sees(r) {
-                program(ui, r, p, by);
-            }
+            program(ui, a.cut_top(PROGRAM), p, by);
         }
         return;
     }

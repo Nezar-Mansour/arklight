@@ -562,9 +562,8 @@ pub fn draw_provider_mark(ui: &mut Ui, cx: f32, cy: f32, provider: smooth_platfo
 
 /// Optional bar pill with 1-click chat buttons for Antigravity (AGY), Claude Code, and Codex.
 fn ai_chat_pill(f: &mut Flow, st: &State) {
-    use smooth_platform::ai_chat::AiProvider;
     f.gap(6.0);
-    for (idx, provider) in AiProvider::ALL.into_iter().enumerate() {
+    for (idx, provider) in st.chat_agents().into_iter().enumerate() {
         if idx > 0 {
             f.gap(4.0);
         }

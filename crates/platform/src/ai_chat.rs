@@ -46,6 +46,12 @@ impl AiProvider {
             _ => None,
         }
     }
+
+    /// The agents that quick chat offers. Never none: settings that hide them all hide nothing.
+    pub fn shown(hidden: &[String]) -> Vec<Self> {
+        let v: Vec<_> = Self::ALL.into_iter().filter(|p| !hidden.iter().any(|h| Self::from_id(h) == Some(*p))).collect();
+        if v.is_empty() { Self::ALL.to_vec() } else { v }
+    }
 }
 
 /// Locate the executable or `.cmd` shim for an AI CLI provider, skipping PowerShell `.ps1` shims
@@ -181,6 +187,14 @@ pub fn launch_cli(provider: AiProvider, prompt: Option<&str>, resume_last: bool,
 mod tests {
     use super::*;
 
+    #[test]
+    fn hidden_agents_are_left_out_but_never_all_of_them() {
+        let shown = |v: &[&str]| AiProvider::shown(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(shown(&[]), AiProvider::ALL);
+        assert_eq!(shown(&["codex", "unknown"]), [AiProvider::Antigravity, AiProvider::Claude]);
+        assert_eq!(shown(&["antigravity", "codex"]), [AiProvider::Claude]);
+        assert_eq!(shown(&["antigravity", "claude", "codex"]), AiProvider::ALL);
+    }
     #[test]
     fn builds_exact_cli_args_for_all_three_providers() {
         assert_eq!(build_cli_args(AiProvider::Antigravity, None, false), Vec::<String>::new());

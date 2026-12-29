@@ -612,6 +612,14 @@ impl State {
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
     }
+    pub fn chat_agents(&self) -> Vec<os::ai_chat::AiProvider> {
+        os::ai_chat::AiProvider::shown(&self.cfg.ai.hidden_chats)
+    }
+    /// Who quick chat asks: the one picked last, unless it has been hidden since.
+    pub fn chat_agent(&self) -> os::ai_chat::AiProvider {
+        let v = self.chat_agents();
+        if v.contains(&self.ai_provider) { self.ai_provider } else { v[0] }
+    }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
@@ -693,6 +701,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_chat_does_not_ask_a_hidden_agent() {
+        use os::ai_chat::AiProvider::*;
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        st.ai_provider = Codex;
+        assert_eq!(st.chat_agent(), Codex);
+        st.cfg.ai.hidden_chats = vec!["codex".into(), "antigravity".into()];
+        assert_eq!(st.chat_agent(), Claude);
+        st.cfg.ai.hidden_chats.clear();
+        assert_eq!(st.chat_agent(), Codex, "back as it was");
+    }
     #[test]
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
