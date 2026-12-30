@@ -87,6 +87,12 @@ pub enum Tick {
     TrayClick,
     /// Lightweight Bluetooth device & battery poll for connect/low-battery pills.
     Bluetooth,
+    /// Is the menu of a tray icon still open?
+    Guest,
+    /// Look at the icons on the desktop again.
+    Desk,
+    /// The pointer has left the sheet with the icons.
+    Fold,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -121,6 +127,45 @@ struct Passing {
 }
 fn seen(w: &wins::Win) -> Seen {
     Seen { window: w.hwnd, on_top: wins::on_top(w.hwnd), minimized: w.minimized }
+}
+
+/// The menu of a tray icon belongs to its app, which takes the keyboard for it. That is no reason to close
+/// the panel with the icon in it.
+pub struct Guest {
+    /// What was there before the menu.
+    known: Vec<isize>,
+    since: Instant,
+    seen: bool,
+}
+#[derive(Debug, PartialEq)]
+enum Stay {
+    Wait,
+    Keep,
+    Close,
+}
+impl Guest {
+    /// How long an app may take to show its menu.
+    const PATIENCE: Duration = Duration::from_millis(1500);
+
+    pub fn new(known: Vec<isize>) -> Self {
+        Self { known, since: Instant::now(), seen: false }
+    }
+    /// `moved_on`: another window has been turned to. `over`: the pointer is on the panel.
+    fn look(&mut self, popups: &[isize], waited: Duration, moved_on: bool, over: bool) -> Stay {
+        let menu = popups.iter().any(|p| !self.known.contains(p));
+        self.seen |= menu;
+        if menu {
+            Stay::Wait
+        } else if moved_on {
+            Stay::Close
+        } else if !self.seen && waited < Self::PATIENCE {
+            Stay::Wait
+        } else if over {
+            Stay::Keep
+        } else {
+            Stay::Close
+        }
+    }
 }
 
 pub struct Services {
@@ -203,7 +248,9 @@ pub struct App {
     said: (String, Instant),
     /// How many times in a row the screens could not be set up.
     failed: u32,
+    pub desk: crate::desk::Desk,
     pub tray_click: Option<(usize, Instant)>,
+    pub guest: Option<Guest>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
@@ -329,7 +376,9 @@ impl App {
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
+            desk: Default::default(),
             tray_click: None,
+            guest: None,
             starting: vec![],
             switch_all: vec![],
             resting: Resting::default(),
@@ -354,6 +403,7 @@ impl App {
         a.windows();
         a.build()?;
         a.take_over();
+        a.desk();
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
@@ -582,6 +632,9 @@ impl App {
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
+        if dirty & topic::ICONS != 0 {
+            self.desk.pictures(&self.st);
+        }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
             self.restyle();
@@ -744,6 +797,8 @@ impl App {
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
+            Tick::Desk => self.desk(),
+            Tick::Fold => self.desk.rest(self.motion),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft && self.shown.menu.is_none() {
@@ -831,7 +886,13 @@ impl App {
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
-            Tick::Display => self.rebuild(),
+            Tick::Display => {
+                self.rebuild();
+                if self.st.cfg.modules.desktop_icons {
+                    // Explorer moves the icons too, after a while.
+                    self.later(Tick::Desk, 1200);
+                }
+            }
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
@@ -848,18 +909,25 @@ impl App {
                     self.after(Tick::Bluetooth, 15_000);
                 }
             }
+            Tick::Guest => self.guest(),
         }
     }
 
     // What the system says.
 
     fn event(&mut self, e: Ev) {
+        if self.desk_event(&e) {
+            return;
+        }
         match e {
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
                 }
                 self.active = on;
+                if !on && self.guest.is_some() {
+                    return;
+                }
                 // Clicking anywhere else closes what is open.
                 if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
                     self.close(false);
@@ -912,6 +980,7 @@ impl App {
                 }
                 self.reserve();
                 self.after(Tick::Cover, 1500);
+                self.later(Tick::Desk, 2500);
             }
             Ev::Ending => {
                 self.screen_time();
@@ -946,7 +1015,8 @@ impl App {
             // Do not raise overlays over Arklight's own GPUI launcher or toast popups.
             let fg = wins::foreground();
             let own_fg = fg != 0 && wins::pid(util::hwnd(fg)) == std::process::id();
-            if !own_fg {
+            // Nor over the menu of a tray icon.
+            if !own_fg && self.guest.is_none() {
                 for s in &self.screens {
                     s.raise();
                 }
@@ -1188,6 +1258,14 @@ impl App {
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
+            Msg::Desk(i) => self.desk_read(i),
+            // Explorer needs a moment to give a new one its place.
+            Msg::DeskChanged => self.later(Tick::Desk, 350),
+            Msg::DeskMenu => {
+                self.desk.menu = false;
+                self.later(Tick::Fold, crate::desk::LINGER);
+                self.later(Tick::Desk, 350);
+            }
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
@@ -1510,7 +1588,7 @@ impl App {
         self.st.pal = pal;
     }
     /// Without transparency in Windows there is nothing to blur.
-    fn solid(&self) -> bool {
+    pub fn solid(&self) -> bool {
         !self.st.look.transparency
             || self.st.cfg.look.glass == Glass::Solid
             || matches!(self.st.cfg.look.material, Material::Oled | Material::CrispPixel)
@@ -1520,6 +1598,9 @@ impl App {
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| self.st.cfg.look.glass == Glass::Wallpaper);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
+        }
+        if self.desk.on() {
+            self.desk_build();
         }
         self.dirty = topic::ALL;
     }
@@ -1750,6 +1831,7 @@ impl App {
 
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
+        self.desk.settle();
         let front = wins::foreground();
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
@@ -1935,6 +2017,7 @@ impl App {
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         self.close_menu();
         self.cancel(Tick::Unhover);
+        self.guest = None;
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
@@ -1972,6 +2055,35 @@ impl App {
                     win::focus(h);
                 }
             }
+        }
+    }
+    /// Once the menu of a tray icon is gone, the panel gets the keyboard back or closes.
+    fn guest(&mut self) {
+        let Some(p) = &self.shown.panel else {
+            self.guest = None;
+            return;
+        };
+        let Some(s) = self.screen(p.monitor) else {
+            self.guest = None;
+            return;
+        };
+        let (input, front) = (s.input, wins::foreground());
+        let (x, y) = util::cursor();
+        let (x, y) = s.point(x - s.m.x, y - s.m.y);
+        let over = s.hit(&self.st, x, y).is_some();
+        let moved_on = front != input && front != self.before && wins::proper(front);
+        let Some(g) = &mut self.guest else { return };
+        match g.look(&wins::popups(), g.since.elapsed(), moved_on, over) {
+            Stay::Wait => self.later(Tick::Guest, 100),
+            Stay::Keep => {
+                self.guest = None;
+                if front != input && !self.run.hands_off {
+                    win::focus(input);
+                    // What was chosen in the menu may still open a window.
+                    wins::let_forward();
+                }
+            }
+            Stay::Close => self.close(front == input),
         }
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
@@ -2056,6 +2168,7 @@ impl App {
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
         self.close_menu();
+        self.guest = None;
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
         self.commit_field();
@@ -2380,6 +2493,11 @@ impl App {
             self.take_over();
             self.look_around();
         }
+        if was.modules.desktop_icons != now.modules.desktop_icons {
+            self.desk();
+        } else if was.modules.desktop_panel != now.modules.desktop_panel && self.desk.on() {
+            self.desk_build();
+        }
         if was.modules.muse_pill != now.modules.muse_pill {
             let _ = self.to.muse.send(os::muse::Cmd::Enable(now.modules.muse_pill));
         }
@@ -2481,6 +2599,9 @@ impl App {
         let _ = self.to.net.send(net::Cmd::Stop);
         let _ = self.to.muse.send(os::muse::Cmd::Stop);
         self.screens.clear();
+        os::desktop::stop_watch();
+        os::desktop::restore();
+        self.desk = Default::default();
         win::unhost(self.host);
         if !self.run.trial && self.st.cfg.modules.replace_taskbar {
             taskbar::give_back(Duration::from_secs(2));
@@ -2897,5 +3018,25 @@ mod bt_tests {
         let charged = vec![Bluetooth { name: "AirPods".into(), connected: true, battery: Some(50) }];
         assert!(bluetooth_alerts(&prev2, &charged, &mut low).is_empty());
         assert!(!low.contains("AirPods"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_stays_open_under_the_menu_of_a_tray_icon() {
+        let (soon, late) = (Duration::from_millis(100), Duration::from_secs(5));
+        let mut g = Guest::new(vec![1]);
+        // Not there yet, then open for as long as it likes.
+        assert_eq!(g.look(&[1], soon, false, true), Stay::Wait);
+        assert_eq!(g.look(&[1, 2], late, false, false), Stay::Wait);
+        // Gone: it depends on where the pointer is, and on what came forward.
+        assert_eq!(g.look(&[1], late, false, true), Stay::Keep);
+        assert_eq!(g.look(&[1], late, false, false), Stay::Close);
+        assert_eq!(g.look(&[1], late, true, true), Stay::Close);
+        // An app without a menu is not waited for forever.
+        assert_eq!(Guest::new(vec![]).look(&[], late, false, false), Stay::Close);
     }
 }

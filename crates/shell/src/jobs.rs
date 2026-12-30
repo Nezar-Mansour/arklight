@@ -99,6 +99,12 @@ pub enum Msg {
     WidgetClosed(String),
     /// User right-clicked a desktop widget to toggle always-on-top vs desktop layer.
     WidgetTogglePin,
+    /// The icons on the desktop, if Explorer could say.
+    Desk(Option<os::desktop::Icons>),
+    /// Something on the desktop is new, gone or has another name.
+    DeskChanged,
+    /// The menu of an icon on the desktop is gone.
+    DeskMenu,
     /// Command sent from Arklight's GPUI frontend.
     Bridge(crate::bridge::ShellCmd),
 }

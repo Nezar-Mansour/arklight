@@ -762,6 +762,8 @@ fn media_pill(f: &mut Flow, st: &State) {
 
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
+    // An icon that grows under the pointer needs no light behind it.
+    let glow = (!st.cfg.bar.magnify).then_some(11.0);
     f.gap(5.0);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
@@ -769,6 +771,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
+        s.glow = glow;
     });
     let n = st.tasks.len().min(ctx.apps);
     for t in &st.tasks[..n] {
@@ -782,6 +785,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             s.tip = Some(name.clone());
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
+            s.glow = glow;
             let icon = rect(r.cx() - ICON / 2.0, r.cy() - ICON / 2.0 - 1.0, ICON, ICON);
             let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
             let draw = match ui.st.icon(key) {

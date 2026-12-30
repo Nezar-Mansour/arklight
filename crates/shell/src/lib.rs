@@ -6,6 +6,7 @@ mod acts;
 mod app;
 pub mod bridge;
 mod clips;
+mod desk;
 mod desk_widgets;
 mod drop;
 mod guard;
@@ -74,7 +75,7 @@ pub fn start_text_drag(text: String, ui_thread: u32, on_done: impl FnOnce(bool) 
     smooth_platform::drag::start_detached(smooth_platform::drag::Load::Text(text), ui_thread, on_done)
 }
 
-use smooth_platform::{taskbar, util};
+use smooth_platform::{desktop, taskbar, util};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,6 +111,7 @@ pub fn dispatch_cli(args: &[String]) -> Option<i32> {
         }
         "--restore" => {
             taskbar::restore();
+            desktop::restore();
             Some(0)
         }
         "--claude-statusline" => {
@@ -142,6 +144,7 @@ pub fn start_shell(trial: bool, on_launcher: LauncherCallback) -> Result<Arc<She
         guard::alone();
         // Recover cleanly if a previous copy crashed while replace_taskbar was enabled.
         taskbar::give_back(PATIENCE);
+        desktop::restore();
     }
     let bridge = Arc::new(ShellBridge::new());
     let thread_bridge = bridge.clone();
@@ -161,10 +164,12 @@ pub fn start_shell(trial: bool, on_launcher: LauncherCallback) -> Result<Arc<She
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     taskbar::give_back(PATIENCE);
+                    desktop::restore();
                     let _ = std::fs::write(util::data_dir().join("shell-error.txt"), format!("{e}\n"));
                 }
                 Err(_) => {
                     taskbar::give_back(PATIENCE);
+                    desktop::restore();
                     let _ = std::fs::write(util::data_dir().join("shell-error.txt"), "Shell thread panicked; taskbar restored.\n");
                 }
             }

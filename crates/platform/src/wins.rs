@@ -100,6 +100,44 @@ fn on_taskbar(h: HWND) -> bool {
     }
 }
 
+/// Everything small that hangs over the windows just now: menus above all, those of Windows and those
+/// that apps draw themselves.
+pub fn popups() -> Vec<isize> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let mut r = RECT::default();
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+            let menu = IsWindowVisible(h).as_bool()
+                && !captioned(h)
+                && !click_through(ex)
+                && pid(h) != GetCurrentProcessId()
+                && GetWindowRect(h, &mut r).is_ok()
+                && r.right - r.left >= 24
+                && r.bottom - r.top >= 16
+                && class(h) != "tooltips_class32"
+                && !cloaked(h)
+                && !on_taskbar(h);
+            if menu {
+                (*(l.0 as *mut Vec<isize>)).push(id(h));
+            }
+        }
+        true.into()
+    }
+    let mut all: Vec<isize> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    all
+}
+fn captioned(h: HWND) -> bool {
+    WINDOW_STYLE(unsafe { GetWindowLongW(h, GWL_STYLE) } as u32).contains(WS_CAPTION)
+}
+/// A window somebody works in, or a dialog; not a menu, nor something nobody sees.
+pub fn proper(h: isize) -> bool {
+    let h = hwnd(h);
+    on_taskbar(h) || unsafe { IsWindowVisible(h).as_bool() } && captioned(h)
+}
+
 fn window_aumid(h: HWND) -> Option<String> {
     unsafe {
         let s: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;

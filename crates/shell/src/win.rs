@@ -197,7 +197,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Ending);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 != 0 => smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
+            WM_ENDSESSION if w.0 != 0 => {
+                smooth_platform::desktop::restore();
+                smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2));
+            }
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
                     return r;
@@ -286,6 +289,38 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
         Ok((id(show), id(input)))
+    }
+}
+/// The same for the desktop: above the wallpaper, below every program. Explorer's window is not made their
+/// owner, or ours would stand still whenever Explorer does.
+pub fn grounded(x: i32, y: i32, w: i32, h: i32, ground: isize) -> Result<(isize, isize)> {
+    let (show, input) = pair(x, y, w, h)?;
+    unsafe {
+        for h in [show, input] {
+            let _ = SetWindowPos(hwnd(h), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    lay_on(ground, &[show, input]);
+    Ok((show, input))
+}
+/// Put windows right above another one, if they are not there. "Show desktop" lifts it above everything.
+pub fn lay_on(ground: isize, all: &[isize]) {
+    unsafe {
+        let above = |h: HWND| GetWindow(h, GW_HWNDPREV).ok().filter(|h| !h.is_invalid());
+        let mut at = above(hwnd(ground));
+        let mut found = 0;
+        while let Some(h) = at.filter(|h| all.contains(&id(*h))) {
+            found += 1;
+            at = above(h);
+        }
+        if found == all.len() {
+            return;
+        }
+        // Behind a window that is always on top ours would become one too.
+        let after = at.filter(|h| GetWindowLongW(*h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0).unwrap_or(HWND_TOP);
+        for h in all {
+            let _ = SetWindowPos(hwnd(*h), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
     }
 }
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
