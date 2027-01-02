@@ -45,7 +45,10 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        Self::fitted(gfx, backdrop, (34.0 * scale).round(), (22.0 * scale).round(), strength)
+    }
+    /// For small pieces: `corner` has to be their radius, or the shadow sticks out at the corners.
+    pub fn fitted(gfx: &Rc<Gfx>, backdrop: Backdrop, reach: f32, corner: f32, strength: f32) -> Result<GlassStyle> {
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, strength);

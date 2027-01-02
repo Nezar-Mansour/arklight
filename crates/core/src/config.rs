@@ -173,6 +173,10 @@ pub struct Modules {
     pub drop_shelf: bool,
     /// Route the Windows key & Start button to Arklight's Raycast-style GPUI launcher.
     pub start_uses_arklight: bool,
+    /// Draw the icons on the desktop as glass tiles, in the places Explorer gives them.
+    pub desktop_icons: bool,
+    /// Collect them in one tile, which opens to a sheet of glass under the pointer.
+    pub desktop_panel: bool,
     /// Show live Pyroclast / Muse Glimmer (`:11437`) telemetry in the AI island & pill.
     pub muse_pill: bool,
     /// Loopback base URL for Pyroclast / Muse Glimmer telemetry.
@@ -209,6 +213,8 @@ impl Default for Modules {
             bluetooth_pill: true,
             drop_shelf: true,
             start_uses_arklight: true,
+            desktop_icons: false,
+            desktop_panel: false,
             muse_pill: true,
             muse_url: "http://127.0.0.1:11437".into(),
         }

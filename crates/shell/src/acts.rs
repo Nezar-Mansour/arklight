@@ -1,5 +1,5 @@
 //! Doing what was asked for.
-use crate::app::{App, Tick};
+use crate::app::{App, Guest, Tick};
 use crate::jobs;
 use crate::overlay::{grows_from, Slot};
 use crate::state::*;
@@ -588,7 +588,12 @@ impl App {
         if let (Some(t), Some(screen)) = (self.st.tray.get(i), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
+            let guest = (c == tray::Click::Right && self.shown.panel.is_some()).then(|| Guest::new(wins::popups()));
             tray::click(t, c, x, y);
+            if guest.is_some() {
+                self.guest = guest;
+                self.later(Tick::Guest, 100);
+            }
         }
     }
     pub fn copy(&self, t: &str) -> bool {

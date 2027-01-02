@@ -289,6 +289,10 @@ fn rows(l: &mut List, p: Page) {
                 cfg.modules.bluetooth_pill,
                 |c| c.modules.bluetooth_pill ^= true,
             );
+            l.toggle("Glass Desktop Icons", "Desktop icons as glass tiles that match the bar; turn off to rearrange them", cfg.modules.desktop_icons, |c| c.modules.desktop_icons ^= true);
+            if cfg.modules.desktop_icons {
+                l.toggle("Collect Desktop Icons", "All of them in one tile that opens when you point at it", cfg.modules.desktop_panel, |c| c.modules.desktop_panel ^= true);
+            }
             l.toggle("Live Muse Glimmer Telemetry (:11437)", "Shows local Pyroclast / Muse tok/s & status in AI island and pill", cfg.modules.muse_pill, |c| c.modules.muse_pill ^= true);
             l.section("Safety & Recovery");
             l.button("Windows Taskbar", "Restore the standard Windows taskbar immediately at any time", "Restore Taskbar", Act::RestoreTaskbar);
